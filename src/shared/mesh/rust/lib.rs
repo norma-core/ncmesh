@@ -5,6 +5,8 @@ pub mod address;
 #[cfg(target_family = "wasm")]
 pub mod browser;
 pub mod chunk;
+#[cfg(not(target_family = "wasm"))]
+pub mod cover;
 pub mod dns;
 mod introduction;
 #[cfg(any(test, target_family = "wasm"))]
@@ -1483,6 +1485,20 @@ impl RelayState {
             return Err(MeshError::Rejected);
         }
         u16::try_from(slot_idx).map_err(|_| MeshError::Rejected)
+    }
+
+    /// Clears every circuit bound from `client_path` and returns how many
+    /// there were. For a connection that is closed: nothing reaches the
+    /// client there any more.
+    pub fn release_path(&mut self, client_path: &EncodedPath) -> u32 {
+        unsafe {
+            sys::mesh_relay_release_path(
+                self.slots.as_mut_ptr(),
+                self.slots.len() as u32,
+                client_path.as_bytes().as_ptr(),
+                client_path.as_bytes().len() as u32,
+            )
+        }
     }
 
     /// Configures open-relay per-circuit and global `FORWARD` packet and byte rate limits.

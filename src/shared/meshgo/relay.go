@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -236,6 +235,15 @@ func (e *Endpoint) trunk(ctx context.Context, r *relay) {
 	for ctx.Err() == nil {
 		conn, err := d.DialContext(ctx, "tcp", r.addr.String())
 		if err == nil {
+			// A relay is reached like an HTTPS server: a TLS handshake
+			// follows the connection, inside the same timeout.
+			conn.SetDeadline(time.Now().Add(e.timers.tcpConnectTimeout()))
+			if err = tlsConnect(conn, e.timers); err != nil {
+				conn.Close()
+			}
+		}
+		if err == nil {
+			conn.SetDeadline(time.Time{})
 			e.pump(ctx, r, conn)
 		}
 		select {
@@ -271,7 +279,7 @@ func (e *Endpoint) pump(ctx context.Context, r *relay, conn net.Conn) {
 			if err := conn.SetReadDeadline(time.Now().Add(e.timers.tcpReadTimeout())); err != nil {
 				return
 			}
-			data, err := readFrame(reader)
+			data, err := readTLSFrame(reader)
 			if err != nil {
 				return
 			}
@@ -301,8 +309,7 @@ func (e *Endpoint) pump(ctx context.Context, r *relay, conn net.Conn) {
 			if err := conn.SetWriteDeadline(time.Now().Add(e.timers.tcpWriteTimeout())); err != nil {
 				return
 			}
-			frame := binary.AppendUvarint(nil, uint64(len(data)))
-			if _, err := conn.Write(append(frame, data...)); err != nil {
+			if _, err := conn.Write(tlsFrame(data)); err != nil {
 				return
 			}
 		}

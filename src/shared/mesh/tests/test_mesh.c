@@ -2090,6 +2090,21 @@ static void test_path_validation(void)
               tx_len == lba3 && memcmp(tx, pba3, lba3) == 0);
     }
 
+    /* 7. A has just chosen route 3. A newer record that B sent before it
+       followed arrives late on route 2: it is delivered and starts no probe
+       back to route 2. Once the hold is over, such a record does. */
+    for (int late = 0; late < 2; late++) {
+        CHECK(mesh_link_send(&lb, out, sizeof out, &n, data, sizeof data,
+                             now) == MESH_OK);
+        CHECK(mesh_hub_receive(&na, &la, 1, pool_a, 2, 2, out, n, pab2, lab2,
+                               pt, sizeof pt, &pt_len, reply, &reply_len,
+                               &event, &which, now) == MESH_OK);
+        CHECK(event == MESH_LINK_DATA && la.probing == (uint8_t)late);
+        CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_OK &&
+              tx_len == lab3 && memcmp(tx, pab3, lab3) == 0);
+        now += MESH_PATH_HOLD_MS;
+    }
+
     mesh_link_wipe(&la);
     mesh_link_wipe(&lb);
     CHECK(mesh_link_route(&la, tx, &tx_len) == MESH_REJECT);
@@ -3318,6 +3333,23 @@ static void test_relay_multihop(void)
     CHECK(charged_slot < 4);
     CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
                                  &charged_slot, now) == MESH_REJECT);
+
+    /* A closed connection gives up its slot: A's path can no longer charge
+       and its circuit leads nowhere, B's slot stays, and A can bind again. */
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 1);
+    CHECK(mesh_relay_release_path(slots, 4, p_ra, l_ra) == 0);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_forward_wrap(fwd, sizeof fwd, &wlen, peers_out.self_circuit,
+                                  frag, 160) == MESH_OK);
+    CHECK(mesh_relay_receive(&relay, slots, 4, 2, fwd, wlen, p_rb, l_rb, out,
+                             &out_len, dst, &dst_len, now + 10) == MESH_REJECT);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_rb, l_rb, 200,
+                                 &charged_slot, now + 10) == MESH_OK);
+    relay_client_bind(&relay, slots, 4, 2, p_ra, l_ra, id_a, id_b, &peers_out,
+                      now + 10);
+    CHECK(mesh_relay_charge_path(&relay, slots, 4, p_ra, l_ra, 200,
+                                 &charged_slot, now + 20) == MESH_OK);
 
     /* 4. `mesh_relay_peers_encode` <-> `mesh_relay_peers_decode` canonical round-trip. */
     memset(&peers_in, 0, sizeof peers_in);

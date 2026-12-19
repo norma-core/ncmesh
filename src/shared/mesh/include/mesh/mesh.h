@@ -1656,6 +1656,7 @@ mesh_status mesh_session_open(mesh_session *s, mesh_aggregate *aggregate,
 #define MESH_READY_WAIT_MS 250u
 #define MESH_PATH_MS 3000u        /* validation of a post-handshake route */
 #define MESH_PATH_WAIT_MS 250u    /* first wait before PATH_CHALLENGE resend */
+#define MESH_PATH_HOLD_MS 3000u   /* after a route change, no following a peer */
 #define MESH_REKEY_WAIT_MS 1000u  /* first wait before REKEY_REQUEST resend */
 #define MESH_DEFAULT_COOKIE_CAP 4096u
 #define MESH_DEFAULT_COOKIE_PER_MS 50u /* 50,000 cookie HMACs/sec (~1.5% of 1 core) */
@@ -2627,6 +2628,23 @@ mesh_status mesh_relay_charge_path(mesh_relay *r, mesh_relay_slot *slots,
                                    uint32_t slot_count, const uint8_t *path,
                                    uint32_t path_len, uint32_t bytes,
                                    uint32_t *out_slot_idx, uint64_t now);
+
+/* Clears every slot bound from `path[0..path_len)` and returns how many
+   there were. A relay calls it when the connection behind the path is closed:
+   nothing can reach the client there any more, and the client's next
+   connection needs room under the limit of slots for one node at one
+   address. */
+/*@ requires slot_count <= MESH_RELAY_MAX_SLOTS;
+    requires mesh_relay_slots_valid(slots, slot_count);
+    requires 1 <= path_len <= MESH_PATH_MAX_SIZE;
+    requires \valid_read(path + (0 .. path_len - 1));
+    requires \separated(slots + (0 .. slot_count - 1),
+                        path + (0 .. path_len - 1));
+    assigns slots[0 .. slot_count - 1];
+    ensures mesh_relay_slots_valid(slots, slot_count);
+    ensures \result <= slot_count; */
+uint32_t mesh_relay_release_path(mesh_relay_slot *slots, uint32_t slot_count,
+                                 const uint8_t *path, uint32_t path_len);
 
 /* ------------------------------------ decentralized peer key exchange */
 
