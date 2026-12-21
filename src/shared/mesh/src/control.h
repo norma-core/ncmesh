@@ -105,7 +105,6 @@ struct RawPresence {
     struct gremlin_bytes client;
     struct gremlin_bytes home;
     uint32_t slot;
-    struct gremlin_bytes direct;
     uint64_t sequence;
 };
 struct RawQuery {
@@ -180,6 +179,7 @@ struct RawBind {
     struct gremlin_bytes tag;
     struct gremlin_bytes peer;
     uint32_t reports;
+    struct gremlin_bytes token;
 };
 struct RawForward {
     uint32_t ttl;
@@ -300,7 +300,6 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawPresence, client),
     offsetof(struct RawPresence, home),
     offsetof(struct RawPresence, slot),
-    offsetof(struct RawPresence, direct),
     offsetof(struct RawPresence, sequence),
     sizeof(struct RawQuery), _Alignof(struct RawQuery),
     offsetof(struct RawQuery, ttl),
@@ -364,6 +363,7 @@ static const size_t mesh_control_layout[] = {
     offsetof(struct RawBind, tag),
     offsetof(struct RawBind, peer),
     offsetof(struct RawBind, reports),
+    offsetof(struct RawBind, token),
     sizeof(struct RawForward), _Alignof(struct RawForward),
     offsetof(struct RawForward, ttl),
     offsetof(struct RawForward, circuit),

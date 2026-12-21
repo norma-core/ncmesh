@@ -24,6 +24,16 @@
   the neighbor with the largest share. Remove stale endpoint mappings and retire silent TCP sockets before redial.
 - Refresh table counts on the maintenance tick even with statistics logging disabled.
   Back off transient socket errors and propagate fatal listener errors.
+- A UDP listener takes each packet out of its QUIC cover before `handle_datagram` and
+  puts the cover back in `send_to_peer` (`ncmesh::cover`). Answer a greeting without
+  per-client crypto state, at a bounded rate, with a reply no larger than the request.
+  Send every datagram `Outgoing::datagrams` yields: a packet may leave in two parts.
+  Drop a plain datagram before it touches the flow table. Close a TCP client that does
+  not open with a ClientHello. A client counts as connected after its handshake, inside
+  a timeout. When `--tls-cert`/`--tls-key` are configured on `--tcp-listen`, peek the
+  `ClientHello`: connections carrying the native cover HMAC tag enter `cover::tls_accept_hello`,
+  and all other TLS clients fall through to real TLS 1.3 + HTTP/WebSocket (`src/ws.rs`,
+  answering non-WS HTTPS requests with `404` and rejecting federation packets on WS).
 - Run DTLS and SCTP only in the `src/webrtc.rs` worker. WebRTC clients choose the ICE
   password, so STUN proves nothing about the source. Keep the admission rate and the
   send allowance until SCTP opens, pin one address before SCTP sends its cookie, and never

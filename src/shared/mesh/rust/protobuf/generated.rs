@@ -805,7 +805,6 @@ pub struct Presence<'a> {
     pub client: &'a [u8],
     pub home: &'a [u8],
     pub slot: u32,
-    pub direct: &'a [u8],
     pub sequence: u64,
 }
 #[repr(C)]
@@ -815,7 +814,6 @@ struct RawPresence {
     client: Span,
     home: Span,
     slot: u32,
-    direct: Span,
     sequence: u64,
 }
 unsafe extern "C" {
@@ -829,7 +827,6 @@ impl<'a> Presence<'a> {
             client: self.client.into(),
             home: self.home.into(),
             slot: self.slot,
-            direct: self.direct.into(),
             sequence: self.sequence,
         };
         write_message(&mut raw, mesh_pb_write_Presence)
@@ -844,7 +841,6 @@ impl<'a> Presence<'a> {
             client: raw.client.borrow(input)?,
             home: raw.home.borrow(input)?,
             slot: raw.slot,
-            direct: raw.direct.borrow(input)?,
             sequence: raw.sequence,
         })
     }
@@ -1297,6 +1293,7 @@ pub struct Bind<'a> {
     pub tag: &'a [u8],
     pub peer: &'a [u8],
     pub reports: u32,
+    pub token: &'a [u8],
 }
 #[repr(C)]
 #[derive(Default)]
@@ -1307,6 +1304,7 @@ struct RawBind {
     tag: Span,
     peer: Span,
     reports: u32,
+    token: Span,
 }
 unsafe extern "C" {
     fn mesh_pb_write_Bind(m: *mut RawBind, dst: *mut u8, cap: usize) -> usize;
@@ -1321,6 +1319,7 @@ impl<'a> Bind<'a> {
             tag: self.tag.into(),
             peer: self.peer.into(),
             reports: self.reports,
+            token: self.token.into(),
         };
         write_message(&mut raw, mesh_pb_write_Bind)
     }
@@ -1336,6 +1335,7 @@ impl<'a> Bind<'a> {
             tag: raw.tag.borrow(input)?,
             peer: raw.peer.borrow(input)?,
             reports: raw.reports,
+            token: raw.token.borrow(input)?,
         })
     }
 }
@@ -1610,7 +1610,6 @@ fn check_control_layouts() {
         offset_of!(RawPresence, client),
         offset_of!(RawPresence, home),
         offset_of!(RawPresence, slot),
-        offset_of!(RawPresence, direct),
         offset_of!(RawPresence, sequence),
         size_of::<RawQuery>(),
         align_of::<RawQuery>(),
@@ -1685,6 +1684,7 @@ fn check_control_layouts() {
         offset_of!(RawBind, tag),
         offset_of!(RawBind, peer),
         offset_of!(RawBind, reports),
+        offset_of!(RawBind, token),
         size_of::<RawForward>(),
         align_of::<RawForward>(),
         offset_of!(RawForward, ttl),

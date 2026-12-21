@@ -106,6 +106,18 @@ test-wasm: | $(BUILD)/tmp
 	$(WASM_LD) --no-entry --export=main --allow-undefined -z stack-size=1048576 \
 		-o $(WASM_OUT)/test_mesh.wasm $(WASM_OUT)/*.o
 	node tests/wasm_run.mjs $(WASM_OUT)/test_mesh.wasm
+	$(WASM_CC) $(WASM_CFLAGS) -Wall -Wextra -Wconversion -Werror \
+		-c tests/wasm_crypto_parity.c -o $(WASM_OUT)/wasm_crypto_parity.o
+	$(WASM_LD) --no-entry --allow-undefined -z stack-size=1048576 \
+		--export=p_buf --export=p_buf_len --export=p_sha384 --export=p_sha384_2 \
+		--export=p_hmac_sha384 --export=p_aead_seal --export=p_aead_open \
+		--export=p_equal --export=p_wipe --export=p_random \
+		--export=p_kem_keygen --export=p_kem_identity --export=p_kem_encaps \
+		--export=p_kem_decaps --export=p_sign_public_key --export=p_sign --export=p_verify \
+		-o $(WASM_OUT)/crypto_parity.wasm \
+		$(WASM_OUT)/backend_wasm.o $(WASM_OUT)/awslc_*.o $(WASM_OUT)/wasm_host.o \
+		$(WASM_OUT)/wasm_crypto_parity.o
+	MESH_WASM_CRYPTO=$(WASM_OUT)/crypto_parity.wasm node --test tests/wasm_crypto_parity.mjs
 
 # First: three processes on loopback connect all three pairs on one socket
 # each, migrate one peer's UDP port mid-session, and exchange messages.
@@ -186,7 +198,7 @@ prove-trunk:
 TAMARIN ?= tamarin-prover
 TAMARIN_RTS ?= -N8 -M16G
 TAMARIN_DERIV_TIMEOUT ?= 90
-SYMBOLIC_MODELS ?= handshake path relay lifecycle enroll introduction stream observations federation trunk neighbor
+SYMBOLIC_MODELS ?= handshake path relay handover lifecycle enroll introduction stream observations federation trunk neighbor
 
 symbolic: | $(BUILD)/tmp
 	@: > $(BUILD)/symbolic.log
@@ -210,6 +222,8 @@ symbolic: | $(BUILD)/tmp
 				witnesses="private_introduction_completes public_keys_reconstruct_contact" ;; \
 			handshake) required="session_root_secrecy directional_traffic_key_secrecy verification_key_not_sent encapsulation_key_not_sent fresh_encapsulation_per_session"; \
 				witnesses="honest_run_exists control_late_decryption_key_loss" ;; \
+			handover) required="token_secrecy token_issued_before_move handover_requires_new_path_return_routability off_path_attacker_cannot_hijack_circuit stale_token_cannot_pull_circuit_back old_network_observer_cannot_hijack_after_clean_handover released_token_cannot_be_handed_over"; \
+				witnesses="handover_preserves_circuit_and_rotates_token udp_retry_after_lost_peers_recovers_rotated_token control_on_path_observer_can_hijack_before_rotation" ;; \
 		esac; \
 		for lemma in $$required; do \
 			grep -Eq "^[[:space:]]*$$lemma \(all-traces\): verified" $(BUILD)/$$m.symbolic.log || \

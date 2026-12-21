@@ -562,6 +562,7 @@ const (
 	wireBind_Tag        gremlin.ProtoWireNumber = 4
 	wireBind_Peer       gremlin.ProtoWireNumber = 5
 	wireBind_Reports    gremlin.ProtoWireNumber = 6
+	wireBind_Token      gremlin.ProtoWireNumber = 7
 )
 
 type BindReader struct {
@@ -573,6 +574,7 @@ type BindReader struct {
 	dataTag        []byte
 	dataPeer       []byte
 	dataReports    RelayReports
+	dataToken      []byte
 
 	offsetNode       int
 	offsetNonce      int
@@ -580,6 +582,7 @@ type BindReader struct {
 	offsetTag        int
 	offsetPeer       int
 	offsetReports    int
+	offsetToken      int
 
 	parsedNode       bool
 	parsedNonce      bool
@@ -587,6 +590,7 @@ type BindReader struct {
 	parsedTag        bool
 	parsedPeer       bool
 	parsedReports    bool
+	parsedToken      bool
 }
 
 func NewBindReader() *BindReader {
@@ -732,6 +736,29 @@ func (m *BindReader) readReports() RelayReports {
 	return entry
 }
 
+func (m *BindReader) GetToken() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readToken()
+}
+
+func (m *BindReader) readToken() []byte {
+	if m.parsedToken {
+		return m.dataToken
+	}
+	wOffset := m.offsetToken
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataToken = entry
+	m.parsedToken = true
+	return entry
+}
+
 func (m *BindReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -755,6 +782,8 @@ func (m *BindReader) Unmarshal(data []byte) error {
 			m.offsetPeer = offset
 		case wireBind_Reports:
 			m.offsetReports = offset
+		case wireBind_Token:
+			m.offsetToken = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -776,6 +805,7 @@ func (m *BindReader) ToStruct() *Bind {
 	res.Tag = m.GetTag()
 	res.Peer = m.GetPeer()
 	res.Reports = m.GetReports()
+	res.Token = m.GetToken()
 
 	return res
 }
@@ -794,6 +824,7 @@ type Bind struct {
 	Tag        []byte       `json:"tag,omitempty"`
 	Peer       []byte       `json:"peer,omitempty"`
 	Reports    RelayReports `json:"reports,omitempty"`
+	Token      []byte       `json:"token,omitempty"`
 }
 
 func (s *Bind) Marshal() []byte {
@@ -832,6 +863,9 @@ func (s *Bind) MarshalTo(res *gremlin.Writer) {
 	if s.Reports != 0 {
 		res.AppendInt32(wireBind_Reports, int32(s.Reports))
 	}
+	if len(s.Token) != 0 {
+		res.AppendBytes(wireBind_Token, s.Token)
+	}
 }
 
 func (s *Bind) Copy() *Bind {
@@ -845,6 +879,7 @@ func (s *Bind) Copy() *Bind {
 	res.Tag = s.Tag
 	res.Peer = s.Peer
 	res.Reports = s.Reports
+	res.Token = s.Token
 
 	return res
 }
@@ -896,29 +931,28 @@ func (s *Bind) XXX_PbContentSize() int {
 		size += entrySize
 	}
 
+	if len(s.Token) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Token)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireBind_Token)
+		size += entrySize
+	}
+
 	return size
 }
 
 const (
 	wireCandidate_Circuit gremlin.ProtoWireNumber = 1
-	wireCandidate_Ip      gremlin.ProtoWireNumber = 2
-	wireCandidate_Port    gremlin.ProtoWireNumber = 3
 )
 
 type CandidateReader struct {
 	buf *gremlin.Reader
 
 	dataCircuit []byte
-	dataIp      []byte
-	dataPort    uint32
 
 	offsetCircuit int
-	offsetIp      int
-	offsetPort    int
 
 	parsedCircuit bool
-	parsedIp      bool
-	parsedPort    bool
 }
 
 func NewCandidateReader() *CandidateReader {
@@ -948,52 +982,6 @@ func (m *CandidateReader) readCircuit() []byte {
 	return entry
 }
 
-func (m *CandidateReader) GetIp() []byte {
-	if m == nil {
-		return nil
-	}
-	return m.readIp()
-}
-
-func (m *CandidateReader) readIp() []byte {
-	if m.parsedIp {
-		return m.dataIp
-	}
-	wOffset := m.offsetIp
-
-	var entry []byte
-	if wOffset > 0 {
-		entry = m.buf.ReadBytes(wOffset)
-	}
-
-	m.dataIp = entry
-	m.parsedIp = true
-	return entry
-}
-
-func (m *CandidateReader) GetPort() uint32 {
-	if m == nil {
-		return 0
-	}
-	return m.readPort()
-}
-
-func (m *CandidateReader) readPort() uint32 {
-	if m.parsedPort {
-		return m.dataPort
-	}
-	wOffset := m.offsetPort
-
-	var entry uint32
-	if wOffset > 0 {
-		entry = m.buf.ReadUint32(wOffset)
-	}
-
-	m.dataPort = entry
-	m.parsedPort = true
-	return entry
-}
-
 func (m *CandidateReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -1007,10 +995,6 @@ func (m *CandidateReader) Unmarshal(data []byte) error {
 		switch tag {
 		case wireCandidate_Circuit:
 			m.offsetCircuit = offset
-		case wireCandidate_Ip:
-			m.offsetIp = offset
-		case wireCandidate_Port:
-			m.offsetPort = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -1027,8 +1011,6 @@ func (m *CandidateReader) ToStruct() *Candidate {
 	}
 	res := &Candidate{}
 	res.Circuit = m.GetCircuit()
-	res.Ip = m.GetIp()
-	res.Port = m.GetPort()
 
 	return res
 }
@@ -1042,8 +1024,6 @@ func (s *CandidateReader) SourceBytes() []byte {
 
 type Candidate struct {
 	Circuit []byte `json:"circuit,omitempty"`
-	Ip      []byte `json:"ip,omitempty"`
-	Port    uint32 `json:"port,omitempty"`
 }
 
 func (s *Candidate) Marshal() []byte {
@@ -1067,12 +1047,6 @@ func (s *Candidate) MarshalTo(res *gremlin.Writer) {
 	if len(s.Circuit) != 0 {
 		res.AppendBytes(wireCandidate_Circuit, s.Circuit)
 	}
-	if len(s.Ip) != 0 {
-		res.AppendBytes(wireCandidate_Ip, s.Ip)
-	}
-	if s.Port != 0 {
-		res.AppendUint32(wireCandidate_Port, s.Port)
-	}
 }
 
 func (s *Candidate) Copy() *Candidate {
@@ -1081,8 +1055,6 @@ func (s *Candidate) Copy() *Candidate {
 	}
 	res := &Candidate{}
 	res.Circuit = s.Circuit
-	res.Ip = s.Ip
-	res.Port = s.Port
 
 	return res
 }
@@ -1100,19 +1072,6 @@ func (s *Candidate) XXX_PbContentSize() int {
 		size += entrySize
 	}
 
-	if len(s.Ip) != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeBytes(s.Ip)
-		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wireCandidate_Ip)
-		size += entrySize
-	}
-
-	if s.Port != 0 {
-		var entrySize = 0
-		entrySize = gremlin.SizeTag(wireCandidate_Port) + gremlin.SizeUint32(s.Port)
-		size += entrySize
-	}
-
 	return size
 }
 
@@ -1123,6 +1082,7 @@ const (
 	wirePeers_Port       gremlin.ProtoWireNumber = 4
 	wirePeers_Peer       gremlin.ProtoWireNumber = 5
 	wirePeers_Candidates gremlin.ProtoWireNumber = 6
+	wirePeers_Token      gremlin.ProtoWireNumber = 7
 )
 
 type PeersReader struct {
@@ -1134,6 +1094,7 @@ type PeersReader struct {
 	dataPort       uint32
 	dataPeer       []byte
 	dataCandidates []*CandidateReader
+	dataToken      []byte
 
 	offsetNonce      int
 	offsetCircuit    int
@@ -1141,6 +1102,7 @@ type PeersReader struct {
 	offsetPort       int
 	offsetPeer       int
 	offsetCandidates []int
+	offsetToken      int
 
 	parsedNonce      bool
 	parsedCircuit    bool
@@ -1148,6 +1110,7 @@ type PeersReader struct {
 	parsedPort       bool
 	parsedPeer       bool
 	parsedCandidates bool
+	parsedToken      bool
 }
 
 func NewPeersReader() *PeersReader {
@@ -1303,6 +1266,29 @@ func (m *PeersReader) readCandidates() []*CandidateReader {
 	return entry
 }
 
+func (m *PeersReader) GetToken() []byte {
+	if m == nil {
+		return nil
+	}
+	return m.readToken()
+}
+
+func (m *PeersReader) readToken() []byte {
+	if m.parsedToken {
+		return m.dataToken
+	}
+	wOffset := m.offsetToken
+
+	var entry []byte
+	if wOffset > 0 {
+		entry = m.buf.ReadBytes(wOffset)
+	}
+
+	m.dataToken = entry
+	m.parsedToken = true
+	return entry
+}
+
 func (m *PeersReader) Unmarshal(data []byte) error {
 	m.buf = gremlin.NewReader(data)
 	offset := 0
@@ -1326,6 +1312,8 @@ func (m *PeersReader) Unmarshal(data []byte) error {
 			m.offsetPeer = offset
 		case wirePeers_Candidates:
 			m.offsetCandidates = append(m.offsetCandidates, offset)
+		case wirePeers_Token:
+			m.offsetToken = offset
 		}
 
 		offset, err = m.buf.SkipData(offset, wire)
@@ -1360,6 +1348,7 @@ func (m *PeersReader) ToStruct() *Peers {
 		}
 		res.Candidates = structData
 	}
+	res.Token = m.GetToken()
 
 	return res
 }
@@ -1378,6 +1367,7 @@ type Peers struct {
 	Port       uint32       `json:"port,omitempty"`
 	Peer       []byte       `json:"peer,omitempty"`
 	Candidates []*Candidate `json:"candidates,omitempty"`
+	Token      []byte       `json:"token,omitempty"`
 }
 
 func (s *Peers) Marshal() []byte {
@@ -1420,6 +1410,9 @@ func (s *Peers) MarshalTo(res *gremlin.Writer) {
 			entry.MarshalTo(res)
 		}
 	}
+	if len(s.Token) != 0 {
+		res.AppendBytes(wirePeers_Token, s.Token)
+	}
 }
 
 func (s *Peers) Copy() *Peers {
@@ -1438,6 +1431,7 @@ func (s *Peers) Copy() *Peers {
 			res.Candidates[i] = s.Candidates[i].Copy()
 		}
 	}
+	res.Token = s.Token
 
 	return res
 }
@@ -1492,6 +1486,13 @@ func (s *Peers) XXX_PbContentSize() int {
 
 			entrySize += listEntrySize
 		}
+		size += entrySize
+	}
+
+	if len(s.Token) != 0 {
+		var entrySize = 0
+		entrySize = gremlin.SizeBytes(s.Token)
+		entrySize += gremlin.SizeUint64(uint64(entrySize)) + gremlin.SizeTag(wirePeers_Token)
 		size += entrySize
 	}
 

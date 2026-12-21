@@ -1,6 +1,7 @@
 pub mod federation;
 mod settings;
 mod webrtc;
+mod ws;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,15 +14,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
+use ncmesh::cover;
 use ncmesh::dns::{Dns, Hosts};
 use ncmesh::store::DurableStore;
 use ncmesh::{
     EncodedPath, MonotonicClock, NodeId, RELAY_MAX_SLOTS, RELAY_TCP_IDLE_TIMEOUT, RelayCandidate,
     RelayDatagramKind, RelayHop, RelayLink, RelayPeers, RelayRateLimits, RelayState,
     RelayTransport, RelayTrunkHeader, SigningSeed, UDP_CAP, canonicalize_socket_addr, random_bytes,
-    read_relay_tcp_frame, relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode,
-    relay_peers_encode, relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
-    write_relay_tcp_frame,
+    relay_forward_unwrap_ttl, relay_forward_wrap_ttl, relay_peers_decode, relay_peers_encode,
+    relay_trunk_decode, relay_trunk_encode, relay_trunk_step,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -32,6 +33,8 @@ use crate::federation::{
 };
 use crate::webrtc::BoundWebRtcListener;
 pub use crate::webrtc::WEBRTC_CERT_SHA256;
+pub use crate::ws::TlsConfig;
+use crate::ws::WsServer;
 
 const MAX_TCP_RELAY_CONNECTIONS: usize = 1024;
 const TCP_CLIENT_TX_QUEUE: usize = 128;
@@ -72,6 +75,8 @@ pub struct RelayConfig {
     pub allowed_relay_ids: Vec<NodeId>,
     /// Enable automatic transitive relay discovery and peering via gossip.
     pub enable_gossip: bool,
+    /// Optional real TLS 1.3 + WebSocket (`wss://`) configuration multiplexed on `--tcp-listen`.
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for RelayConfig {
@@ -95,6 +100,7 @@ impl Default for RelayConfig {
             peer_tcp_relays: Vec::new(),
             allowed_relay_ids: Vec::new(),
             enable_gossip: true,
+            tls: None,
         }
     }
 }
@@ -118,6 +124,12 @@ impl RelayConfig {
         }
         if self.work_interval_ms == 0 {
             bail!("--work-interval-ms must be >= 1");
+        }
+        if let Some(tls) = &self.tls {
+            if self.tcp_listen_addrs.is_empty() {
+                bail!("--tls-cert/--tls-key requires at least one --tcp-listen address");
+            }
+            tls.validate()?;
         }
         Ok(())
     }
@@ -196,7 +208,31 @@ struct BoundUdpSocket {
     socket: Arc<UdpSocket>,
     local_addr: SocketAddr,
     socket_id: [u8; 16],
+    /// Set on a mesh UDP listener. A WebRTC socket carries real DTLS.
+    cover: Option<Arc<SocketCover>>,
 }
+
+/// The QUIC shape of one UDP listener's traffic.
+struct SocketCover {
+    state: Mutex<cover::Cover>,
+    started: std::time::Instant,
+}
+
+impl SocketCover {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(cover::Cover::new(settings::Cover::flows())),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
+/// Room for one covered datagram and a byte that shows it was too long.
+const UDP_RX_BUF: usize = cover::UDP_DATAGRAM_CAP + 1;
 
 impl BoundUdpSocket {
     fn encode_client_path(&self, peer_addr: SocketAddr) -> Result<EncodedPath, ncmesh::MeshError> {
@@ -210,7 +246,56 @@ impl BoundUdpSocket {
             }
             (_, dst) => dst,
         };
-        self.socket.send_to(payload, target).await
+        let Some(shape) = &self.cover else {
+            return self.socket.send_to(payload, target).await;
+        };
+        let mut wire = [0u8; cover::OUT_CAP];
+        let out = shape
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outgoing(dst_remote, payload, shape.now_ms(), &mut wire);
+        let mut sent = Ok(0);
+        for datagram in out.datagrams(&wire) {
+            sent = self.socket.send_to(datagram, target).await;
+        }
+        sent
+    }
+
+    /// Takes the mesh packet out of a received datagram and moves it to the
+    /// front of `buf`. Answers a greeting. Returns `None` when the datagram
+    /// carried no mesh packet.
+    async fn uncover(
+        &self,
+        peer_addr: SocketAddr,
+        buf: &mut [u8; UDP_RX_BUF],
+        len: usize,
+    ) -> Option<usize> {
+        let Some(shape) = &self.cover else {
+            return Some(len);
+        };
+        let seen = shape
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .incoming(peer_addr, &buf[..len], shape.now_ms());
+        match seen {
+            cover::Incoming::Packet(std::borrow::Cow::Borrowed(packet)) => {
+                let (at, n) = (len - packet.len(), packet.len());
+                buf.copy_within(at..at + n, 0);
+                Some(n)
+            }
+            // A packet that arrived in two parts.
+            cover::Incoming::Packet(std::borrow::Cow::Owned(packet)) => {
+                buf[..packet.len()].copy_from_slice(&packet);
+                Some(packet.len())
+            }
+            cover::Incoming::Reply(reply) => {
+                let _ = self.socket.send_to(&reply[..], peer_addr).await;
+                None
+            }
+            cover::Incoming::Ignore => None,
+        }
     }
 }
 
@@ -260,7 +345,7 @@ enum InboundEvent {
         sock_idx: usize,
         peer_addr: SocketAddr,
         len: usize,
-        buf: [u8; UDP_CAP + 1],
+        buf: [u8; UDP_RX_BUF],
     },
     TcpConnected {
         tcp_idx: usize,
@@ -311,13 +396,14 @@ pub struct RelayServer {
     sockets: Vec<BoundUdpSocket>,
     tcp_listeners: Vec<BoundTcpListener>,
     tcp_clients: HashMap<(usize, SocketAddr), TcpClientHandle>,
+    ws_server: Option<Arc<WsServer>>,
     webrtc_listeners: Vec<BoundWebRtcListener>,
     /// Connection ID of each open data channel.
     webrtc_clients: HashMap<(usize, SocketAddr), u64>,
     outbound_tcp_trunks: HashMap<SocketAddr, OutboundTcpTrunk>,
     out_tcp_in_tx: mpsc::Sender<OutboundTcpFrame>,
     out_tcp_in_rx: Option<mpsc::Receiver<OutboundTcpFrame>>,
-    live_clients: Vec<(NodeId, u16, Option<SocketAddr>)>,
+    live_clients: Vec<(NodeId, u16)>,
     state: RelayState,
     federation: FederationEngine,
     trunk_budgets: HashMap<NodeId, ncmesh::TrunkBudget>,
@@ -414,10 +500,10 @@ async fn write_tcp_packets(
     let mut writer = BufWriter::with_capacity(32 * 1024, writer);
     while let Some(first) = out_rx.recv().await {
         tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-            write_relay_tcp_frame(&mut writer, &first).await?;
+            cover::write_tls_frame(&mut writer, &first).await?;
             for _ in 0..31 {
                 let Ok(more) = out_rx.try_recv() else { break };
-                write_relay_tcp_frame(&mut writer, &more).await?;
+                cover::write_tls_frame(&mut writer, &more).await?;
             }
             writer.flush().await
         })
@@ -426,25 +512,61 @@ async fn write_tcp_packets(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tcp_client_worker(
     tcp_idx: usize,
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer_addr: SocketAddr,
     conn_id: u64,
     ip_permit: TcpIpPermit,
     permit: tokio::sync::OwnedSemaphorePermit,
     ev_tx: mpsc::Sender<InboundEvent>,
+    ws_server: Option<Arc<WsServer>>,
+    stats: Arc<AtomicRelayStats>,
 ) {
     use tokio::io::BufReader;
 
+    let _ip_permit = ip_permit;
+    let _permit = permit;
     let peer_canon = canonicalize_socket_addr(peer_addr);
     let _ = stream.set_nodelay(true);
-    let (raw_reader, raw_writer) = stream.into_split();
+
+    enum AcceptedTcp {
+        Cover(TcpStream),
+        WebSocket(ws::WsReader, ws::WsWriter),
+    }
+
+    // A client opens like a TLS client, inside a timeout. When real TLS +
+    // WebSocket is enabled on this listener, ClientHellos carrying the native
+    // cover tag enter the cover frame loop and all others fall through to real
+    // TLS 1.3 + HTTP/WebSocket.
+    let accepted = tokio::time::timeout(settings::Cover::handshake_timeout(), async {
+        match ws_server {
+            None => {
+                cover::tls_accept(&mut stream).await?;
+                Ok::<_, io::Error>(Some(AcceptedTcp::Cover(stream)))
+            }
+            Some(ws) => {
+                let peek = cover::tls_peek_hello(&mut stream).await?;
+                if peek.is_cover() {
+                    cover::tls_accept_hello(&mut stream, peek).await?;
+                    Ok(Some(AcceptedTcp::Cover(stream)))
+                } else {
+                    match ws::accept_websocket(stream, peek.into_raw(), &ws).await? {
+                        Some((reader, writer)) => Ok(Some(AcceptedTcp::WebSocket(reader, writer))),
+                        None => Ok(None),
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let Ok(Ok(Some(accepted))) = accepted else {
+        return;
+    };
 
     let (out_tx, mut out_rx) = mpsc::channel::<Box<[u8]>>(TCP_CLIENT_TX_QUEUE);
 
-    let _ip_permit = ip_permit;
-    let _permit = permit;
     if ev_tx
         .send(InboundEvent::TcpConnected {
             tcp_idx,
@@ -458,32 +580,72 @@ async fn tcp_client_worker(
         return;
     }
 
-    let read_packets = async {
-        let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
-        let mut buf = [0u8; UDP_CAP];
-        while let Ok(Ok(Some(len))) = tokio::time::timeout(
-            RELAY_TCP_IDLE_TIMEOUT,
-            read_relay_tcp_frame(&mut reader, &mut buf),
-        )
-        .await
-        {
-            if ev_tx
-                .send(InboundEvent::TcpPacket {
-                    tcp_idx,
-                    peer_addr: peer_canon,
-                    len,
-                    buf,
-                })
+    match accepted {
+        AcceptedTcp::Cover(stream) => {
+            let (raw_reader, raw_writer) = stream.into_split();
+            let read_packets = async {
+                let mut reader = BufReader::with_capacity(32 * 1024, raw_reader);
+                let mut buf = [0u8; UDP_CAP];
+                while let Ok(Ok(Some(len))) = tokio::time::timeout(
+                    RELAY_TCP_IDLE_TIMEOUT,
+                    cover::read_tls_frame(&mut reader, &mut buf),
+                )
                 .await
-                .is_err()
-            {
-                break;
+                {
+                    if ev_tx
+                        .send(InboundEvent::TcpPacket {
+                            tcp_idx,
+                            peer_addr: peer_canon,
+                            len,
+                            buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = read_packets => {},
+                _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
             }
         }
-    };
-    tokio::select! {
-        _ = read_packets => {},
-        _ = write_tcp_packets(raw_writer, &mut out_rx) => {},
+        AcceptedTcp::WebSocket(mut reader, writer) => {
+            let (pong_tx, mut pong_rx) =
+                mpsc::channel::<Vec<u8>>(settings::WebSocket::pong_queue());
+            let read_packets = async {
+                let mut buf = [0u8; UDP_CAP];
+                while let Ok(Ok(Some(len))) = tokio::time::timeout(
+                    RELAY_TCP_IDLE_TIMEOUT,
+                    ws::read_ws_frame(&mut reader, &mut buf, &pong_tx),
+                )
+                .await
+                {
+                    // WebSocket only carries client traffic, never inter-relay federation.
+                    if is_federation_packet(&buf[..len]) {
+                        stats.rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if ev_tx
+                        .send(InboundEvent::TcpPacket {
+                            tcp_idx,
+                            peer_addr: peer_canon,
+                            len,
+                            buf,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = read_packets => {},
+                _ = ws::write_ws_packets(writer, &mut out_rx, &mut pong_rx, TCP_WRITE_TIMEOUT) => {},
+            }
+        }
     }
     let _ = ev_tx
         .send(InboundEvent::TcpDisconnected {
@@ -507,12 +669,13 @@ fn spawn_outbound_tcp_trunk(
             if out_rx.is_closed() {
                 return;
             }
-            let stream = match tokio::time::timeout(
+            // A trunk opens like a TLS client too, inside the connect timeout.
+            let dialed = tokio::time::timeout(
                 TCP_TRUNK_CONNECT_TIMEOUT,
-                TcpStream::connect(peer_addr),
+                cover::connect(peer_addr, cover::server_name()),
             )
-            .await
-            {
+            .await;
+            let stream = match dialed {
                 Ok(Ok(s)) => s,
                 _ => {
                     tokio::time::sleep(TCP_TRUNK_RECONNECT_DELAY).await;
@@ -531,7 +694,7 @@ fn spawn_outbound_tcp_trunk(
                 let mut rx_buf = [0u8; UDP_CAP];
                 while let Ok(Ok(Some(len))) = tokio::time::timeout(
                     RELAY_TCP_IDLE_TIMEOUT,
-                    read_relay_tcp_frame(&mut reader, &mut rx_buf),
+                    cover::read_tls_frame(&mut reader, &mut rx_buf),
                 )
                 .await
                 {
@@ -616,8 +779,15 @@ impl RelayServer {
                 socket: Arc::new(sock),
                 local_addr,
                 socket_id,
+                cover: Some(SocketCover::new()),
             });
         }
+
+        let ws_server = config
+            .tls
+            .as_ref()
+            .map(|tls| WsServer::new(tls).map(Arc::new))
+            .transpose()?;
 
         let mut tcp_listeners = Vec::with_capacity(config.tcp_listen_addrs.len());
         for addr in &config.tcp_listen_addrs {
@@ -678,6 +848,7 @@ impl RelayServer {
             sockets,
             tcp_listeners,
             tcp_clients: HashMap::new(),
+            ws_server,
             webrtc_listeners,
             webrtc_clients: HashMap::new(),
             outbound_tcp_trunks: HashMap::new(),
@@ -774,19 +945,12 @@ impl RelayServer {
         }
     }
 
-    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16, Option<SocketAddr>)> {
-        let mut out = Vec::new();
-        for snap in self.state.live_slots(now_ms) {
-            let is_udp = snap
-                .client_path
-                .decode()
-                .ok()
-                .and_then(|d| self.resolve_listener_by_id(&d.socket_id))
-                .is_some_and(|l| matches!(l, ListenerRef::Udp(_)));
-            let direct_opt = is_udp.then_some(snap.direct_addr);
-            out.push((snap.node_id, snap.slot_idx, direct_opt));
-        }
-        out
+    fn collect_live_local_clients(&self, now_ms: u64) -> Vec<(NodeId, u16)> {
+        self.state
+            .live_slots(now_ms)
+            .into_iter()
+            .map(|snap| (snap.node_id, snap.slot_idx))
+            .collect()
     }
 
     fn ensure_outbound_tcp_connector(&mut self, peer_addr: SocketAddr) {
@@ -967,19 +1131,17 @@ impl RelayServer {
             if out.len() >= max_count {
                 break;
             }
-            if let Some(bridge) = self.bridges.get_or_insert(
-                rec.home_short,
-                rec.slot_idx,
-                rec.direct_addr,
-                now_ms,
-                |cid| state_ref.has_circuit(cid, now_ms),
-            ) && !out
-                .iter()
-                .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
+            if let Some(bridge) =
+                self.bridges
+                    .get_or_insert(rec.home_short, rec.slot_idx, now_ms, |cid| {
+                        state_ref.has_circuit(cid, now_ms)
+                    })
+                && !out
+                    .iter()
+                    .any(|c: &RelayCandidate| c.circuit_id == bridge.vcid)
             {
                 out.push(RelayCandidate {
                     circuit_id: bridge.vcid,
-                    direct_addr: bridge.direct_addr,
                 });
             }
         }
@@ -1028,6 +1190,7 @@ impl RelayServer {
             let msg = RelayPeers {
                 nonce: pending.bind_nonce,
                 self_circuit: pending.self_circuit,
+                self_token: pending.self_token,
                 self_addr: pending.client_addr,
                 peer_id: pending.target_peer_id,
                 candidates: cands,
@@ -1295,6 +1458,14 @@ impl RelayServer {
         } else {
             None
         };
+        let handover_prev = if bind_nonce_opt.is_some()
+            && self.state.find_slot_by_path(&client_path, now).is_none()
+        {
+            ncmesh::relay_bind_token(datagram)
+                .and_then(|tok| self.state.find_slot_by_token(&tok, now))
+        } else {
+            None
+        };
 
         self.state.set_trace_hop(ingress);
         let Ok((mut out_len, dst_path)) = self.state.receive(datagram, &client_path, tx_buf, now)
@@ -1314,15 +1485,24 @@ impl RelayServer {
 
         // 5. On successful client BIND: publish presence to HRW Rendezvous shards and augment
         //    PEERS with remote multi-hop Virtual Bridge Circuits (or initiate an async HRW query).
+        //    Any superseded TCP connection from a circuit hand-over is retired AFTER Peers is
+        //    queued on the new socket so the old FIN does not race ahead of Peers.
+        let mut retire_tcp = None;
         if let Some(bind_nonce) = bind_nonce_opt {
             if let Some(slot_snap) = self.state.find_slot_by_path(&client_path, now) {
-                // Only a UDP client's observed address can accept direct packets.
-                let direct_opt =
-                    matches!(src_listener, ListenerRef::Udp(_)).then_some(slot_snap.direct_addr);
+                if let Some((prev_slot, prev_path)) = handover_prev
+                    && prev_slot == slot_snap.slot_idx
+                    && prev_path != client_path
+                    && self.state.find_slot_by_path(&prev_path, now).is_none()
+                    && let Ok(prev_dec) = prev_path.decode()
+                    && let Some(ListenerRef::Tcp(old_tcp_idx)) =
+                        self.resolve_listener_by_id(&prev_dec.socket_id)
+                {
+                    retire_tcp = Some((old_tcp_idx, canonicalize_socket_addr(prev_dec.remote)));
+                }
                 self.federation.publish_local_client_presence(
                     slot_snap.node_id,
                     slot_snap.slot_idx,
-                    direct_opt,
                     now,
                 );
             }
@@ -1346,10 +1526,18 @@ impl RelayServer {
                         client_listener: target_listener,
                         client_addr: decoded_dst.remote,
                         self_circuit: peers_msg.self_circuit,
+                        self_token: peers_msg.self_token,
                         bind_nonce,
                         target_peer_id: peers_msg.peer_id,
                         deadline_ms: now.saturating_add(PENDING_BIND_LOOKUP_TIMEOUT_MS),
                     });
+                    if let Some(old_key) = retire_tcp
+                        && self.tcp_clients.remove(&old_key).is_some()
+                    {
+                        self.stats
+                            .active_tcp_conns
+                            .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+                    }
                     self.flush_federation_io(now).await;
                     return;
                 }
@@ -1364,6 +1552,13 @@ impl RelayServer {
             kind,
         )
         .await;
+        if let Some(old_key) = retire_tcp
+            && self.tcp_clients.remove(&old_key).is_some()
+        {
+            self.stats
+                .active_tcp_conns
+                .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
+        }
     }
 
     async fn refresh_seeds(&mut self) {
@@ -1400,7 +1595,7 @@ impl RelayServer {
         } else {
             self.live_clients = self.collect_live_local_clients(now);
             self.live_clients
-                .sort_unstable_by_key(|(id, slot, _)| (id.0, *slot));
+                .sort_unstable_by_key(|(id, slot)| (id.0, *slot));
             self.live_clients.len()
         };
         self.stats
@@ -1516,7 +1711,8 @@ impl RelayServer {
             && self.config.peer_tcp_relays.is_empty()
         {
             let sock = Arc::clone(&self.sockets[0].socket);
-            let mut rx_buf = [0u8; UDP_CAP + 1];
+            let mut rx_buf = [0u8; UDP_RX_BUF];
+            let listener = self.sockets[0].clone();
             let mut udp_retry = None;
             loop {
                 tokio::select! {
@@ -1527,12 +1723,14 @@ impl RelayServer {
                     res = sock.recv_from(&mut rx_buf), if udp_retry.is_none() => {
                         match res {
                             Ok((len, peer_addr)) => {
-                                self.handle_datagram(
-                                    ListenerRef::Udp(0),
-                                    peer_addr,
-                                    &rx_buf[..len],
-                                    &mut tx_buf,
-                                ).await;
+                                if let Some(len) = listener.uncover(peer_addr, &mut rx_buf, len).await {
+                                    self.handle_datagram(
+                                        ListenerRef::Udp(0),
+                                        peer_addr,
+                                        &rx_buf[..len],
+                                        &mut tx_buf,
+                                    ).await;
+                                }
                             }
                             Err(err) => {
                                 warn!("UDP recv_from error: {err}");
@@ -1564,12 +1762,17 @@ impl RelayServer {
 
             for (idx, bound) in self.sockets.iter().enumerate() {
                 let sock = Arc::clone(&bound.socket);
+                let listener = bound.clone();
                 let sender = ev_tx.clone();
                 tasks.spawn(async move {
-                    let mut buf = [0u8; UDP_CAP + 1];
+                    let mut buf = [0u8; UDP_RX_BUF];
                     loop {
                         match sock.recv_from(&mut buf).await {
                             Ok((len, peer_addr)) => {
+                                let Some(len) = listener.uncover(peer_addr, &mut buf, len).await
+                                else {
+                                    continue;
+                                };
                                 let ev = InboundEvent::UdpPacket {
                                     sock_idx: idx,
                                     peer_addr,
@@ -1600,6 +1803,7 @@ impl RelayServer {
                     let ip_lim = Arc::clone(&tcp_ip_limiter);
                     let id_gen = Arc::clone(&next_conn_id);
                     let stats_ref = Arc::clone(&self.stats);
+                    let ws_ref = self.ws_server.clone();
                     acceptors.spawn(async move {
                         let mut workers = tokio::task::JoinSet::new();
                         let mut delay = Duration::ZERO;
@@ -1631,6 +1835,8 @@ impl RelayServer {
                                                 ip_permit,
                                                 permit,
                                                 sender.clone(),
+                                                ws_ref.clone(),
+                                                Arc::clone(&stats_ref),
                                             ));
                                         }
                                         Err(_) => {
@@ -1716,6 +1922,14 @@ impl RelayServer {
                                     && existing.conn_id == conn_id
                                 {
                                     self.tcp_clients.remove(&(tcp_idx, peer_addr));
+                                    // Nothing reaches the client on this
+                                    // connection any more, and its next one
+                                    // needs the room.
+                                    if let Ok(path) =
+                                        self.tcp_listeners[tcp_idx].encode_client_path(peer_addr)
+                                    {
+                                        self.state.release_path(&path);
+                                    }
                                     self.stats
                                         .active_tcp_conns
                                         .store(self.tcp_clients.len() as u64, Ordering::Relaxed);
@@ -1828,7 +2042,7 @@ mod tests {
         let now = server.now_ms();
         server
             .bridges
-            .get_or_insert([1; 8], 1, None, now, |_| false)
+            .get_or_insert([1; 8], 1, now, |_| false)
             .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = client.local_addr().unwrap();
@@ -1873,7 +2087,10 @@ mod tests {
             lim.try_acquire(addr).unwrap(),
             sem.clone().try_acquire_owned().unwrap(),
             tx,
+            None,
+            Arc::new(AtomicRelayStats::default()),
         ));
+        cover::tls_connect(&mut client, "").await.unwrap();
         let Some(InboundEvent::TcpConnected { tx: out, .. }) = rx.recv().await else {
             panic!()
         };
@@ -1899,12 +2116,13 @@ mod tests {
         let (otx, mut orx) = mpsc::channel(10);
         let task = spawn_outbound_tcp_trunk(l.local_addr().unwrap(), rx, otx);
         let (mut client, _) = l.accept().await.unwrap();
+        cover::tls_accept(&mut client).await.unwrap();
         tx.send(vec![1; 5].into_boxed_slice()).await.unwrap();
         let mut buf = [0; UDP_CAP];
         assert_eq!(
             timeout(
                 Duration::from_secs(2),
-                read_relay_tcp_frame(&mut client, &mut buf)
+                cover::read_tls_frame(&mut client, &mut buf)
             )
             .await
             .unwrap()
@@ -1966,6 +2184,7 @@ mod tests {
         let task = tokio::spawn(server.run(std::future::pending()));
         timeout(Duration::from_secs(2), async {
             let mut client = TcpStream::connect(addr).await.unwrap();
+            cover::tls_connect(&mut client, "").await.unwrap();
             while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -1994,6 +2213,7 @@ mod tests {
             let _ = rx.await;
         }));
         let mut client = TcpStream::connect(addr).await.unwrap();
+        cover::tls_connect(&mut client, "").await.unwrap();
         timeout(Duration::from_secs(2), async {
             while stats.active_tcp_conns.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;

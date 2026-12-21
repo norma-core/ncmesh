@@ -93,7 +93,7 @@ public struct NcmeshSettings: Sendable, Equatable {
             tunnelExtensionBundleIdentifier: String = "net.normacore.ncmesh.desktop.tunnel",
             appGroupIdentifier: String = "group.net.normacore.ncmesh.desktop",
             vpnProfileDescription: String = "ncmesh Mesh VPN",
-            versionString: String = "0.1.6",
+            versionString: String = "0.3.0",
             stateDirectoryName: String = "ncmesh-vpn",
             stateDirectoryOverridePath: String? = nil,
             seedDirectoryPosixPermissions: Int = 0o700,

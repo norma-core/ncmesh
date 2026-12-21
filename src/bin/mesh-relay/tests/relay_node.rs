@@ -8,7 +8,8 @@ use ncmesh::{
     extract_single_chunk_message, random_bytes, relay_bind_encode, relay_challenge_check,
     relay_forward_unwrap, relay_forward_wrap, relay_hello_encode, relay_peers_decode,
 };
-use tokio::net::UdpSocket;
+// Bare sockets here speak the QUIC cover, as every peer does.
+use ncmesh::cover::Socket as UdpSocket;
 use tokio::sync::oneshot;
 
 async fn bind_client_to_relay(
@@ -141,7 +142,6 @@ async fn live_udp_relay_discovery_handshake_direct_upgrade_and_close() {
     let peers_a = bind_client_to_relay(&sock_a, relay_addr, &pk_a.node_id(), &pk_b.node_id()).await;
     assert_eq!(peers_a.self_addr, addr_a);
     assert_eq!(peers_a.candidates.len(), 1);
-    assert_eq!(peers_a.candidates[0].direct_addr, addr_b);
     assert_eq!(peers_a.candidates[0].circuit_id, peers_b.self_circuit);
 
     let epoch = Instant::now();
@@ -240,10 +240,9 @@ async fn live_udp_relay_discovery_handshake_direct_upgrade_and_close() {
         }
     }
 
-    // Now probe B's discovered direct UDP route and migrate off the relay!
-    let direct_ab =
-        EncodedPath::from_sockets(&sid_a, 1, addr_a, peers_a.candidates[0].direct_addr, &[])
-            .unwrap();
+    // Now probe B's direct UDP route (from B's self-observed address, exchanged
+    // post-handshake in encrypted ENDPOINT_HINTS) and migrate off the relay!
+    let direct_ab = EncodedPath::from_sockets(&sid_a, 1, addr_a, peers_b.self_addr, &[]).unwrap();
     hub_a.probe_path(idx_ab, &direct_ab, now_ms()).unwrap();
 
     let mut migrated_a = false;
@@ -509,6 +508,291 @@ impl SpawnedRelay {
         }
         self.join.await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn a_tcp_client_that_reconnects_gets_a_circuit_each_time() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let relay = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("reconnect")),
+    )
+    .await;
+    let tcp = relay.tcp_addr.unwrap();
+    let id = |byte: &str| NodeId::from_hex(&byte.repeat(48)).unwrap();
+    let (self_id, peer_id) = (id("07"), id("08"));
+
+    // A relay allows one node two circuits from one address. Each closed
+    // connection must give its circuit up, or the third one gets none.
+    let mut circuits = Vec::new();
+    for _ in 0..4 {
+        let mut stream = ncmesh::cover::connect(tcp, "mesh.normacore.dev")
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.split();
+        let mut reader = BufReader::new(reader);
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).unwrap();
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(&self_id, &nonce, &mut hello);
+        ncmesh::cover::write_tls_frame(&mut writer, &hello)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut rx = [0u8; UDP_CAP];
+        let read = ncmesh::cover::read_tls_frame(&mut reader, &mut rx);
+        let len = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        relay_challenge_check(&rx[..len], &self_id, &nonce).unwrap();
+        let mut bind = [0u8; RELAY_BIND_SIZE];
+        relay_bind_encode(&rx[..len], &self_id, &nonce, &peer_id, &mut bind).unwrap();
+        ncmesh::cover::write_tls_frame(&mut writer, &bind)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut answer = [0u8; UDP_CAP];
+        let read = ncmesh::cover::read_tls_frame(&mut reader, &mut answer);
+        let len = tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .expect("the relay gave this connection no circuit")
+            .unwrap()
+            .unwrap();
+        let peers = relay_peers_decode(&answer[..len], &nonce).unwrap();
+        assert!(!circuits.contains(&peers.self_circuit));
+        circuits.push(peers.self_circuit);
+
+        drop(stream);
+        let closed = async {
+            while relay.stats.active_tcp_conns.load(Ordering::Relaxed) != 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap();
+    }
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn circuit_handover_moves_tcp_and_udp_circuits_in_place() {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let relay = SpawnedRelay::start(
+        RelayConfig {
+            listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            tcp_listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            enable_gossip: false,
+            slots: 64,
+            per_ip: 8,
+            ..RelayConfig::default()
+        },
+        Some(TestTempDir::new("handover")),
+    )
+    .await;
+    let tcp = relay.tcp_addr.unwrap();
+    let udp = relay.udp_addr.unwrap();
+    let id = |byte: &str| NodeId::from_hex(&byte.repeat(48)).unwrap();
+    let (id_a, id_b) = (id("0a"), id("0b"));
+
+    // Helper: connect TCP and bind (optionally handing over `token`).
+    async fn tcp_bind(
+        tcp: SocketAddr,
+        self_id: &NodeId,
+        peer_id: &NodeId,
+        token: Option<&[u8; 16]>,
+    ) -> (tokio::net::TcpStream, RelayPeers) {
+        let mut stream = ncmesh::cover::connect(tcp, "mesh.normacore.dev")
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.split();
+        let mut reader = BufReader::new(reader);
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).unwrap();
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(self_id, &nonce, &mut hello);
+        ncmesh::cover::write_tls_frame(&mut writer, &hello)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut rx = [0u8; UDP_CAP];
+        let len = tokio::time::timeout(
+            Duration::from_secs(2),
+            ncmesh::cover::read_tls_frame(&mut reader, &mut rx),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        relay_challenge_check(&rx[..len], self_id, &nonce).unwrap();
+        let mut bind_buf = [0u8; ncmesh::RELAY_BIND_MAX_SIZE];
+        let bind =
+            ncmesh::relay_bind_handover(&rx[..len], self_id, &nonce, peer_id, token, &mut bind_buf)
+                .unwrap();
+        ncmesh::cover::write_tls_frame(&mut writer, bind)
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut answer = [0u8; UDP_CAP];
+        let len = tokio::time::timeout(
+            Duration::from_secs(2),
+            ncmesh::cover::read_tls_frame(&mut reader, &mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let peers = relay_peers_decode(&answer[..len], &nonce).unwrap();
+        (stream, peers)
+    }
+
+    // 1. TCP handover: keep old sockets open (simulating a DPI-frozen 5-tuple)
+    //    and move the same circuit across 5 consecutive connections, past the
+    //    2-per-IP-node slot cap. The relay must keep the circuit ID and retire
+    //    each superseded TCP connection.
+    let mut kept_tcp = Vec::new();
+    let (s0, p0) = tcp_bind(tcp, &id_a, &id_b, None).await;
+    let orig_cid = p0.self_circuit;
+    let mut cur_tok = p0.self_token.expect("relay must issue a handover token");
+    kept_tcp.push(s0);
+
+    for _ in 0..4 {
+        let (s_next, p_next) = tcp_bind(tcp, &id_a, &id_b, Some(&cur_tok)).await;
+        assert_eq!(p_next.self_circuit, orig_cid);
+        let next_tok = p_next.self_token.expect("handover must rotate token");
+        assert_ne!(next_tok, cur_tok);
+        cur_tok = next_tok;
+        kept_tcp.push(s_next);
+    }
+    let retired = async {
+        while relay.stats.active_tcp_conns.load(Ordering::Relaxed) != 1 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), retired)
+        .await
+        .expect("superseded TCP connections were not retired on handover");
+
+    // Helper: bind UDP (optionally handing over `token`).
+    async fn udp_bind_ho(
+        sock: &ncmesh::cover::Socket,
+        udp: SocketAddr,
+        self_id: &NodeId,
+        peer_id: &NodeId,
+        token: Option<&[u8; 16]>,
+    ) -> RelayPeers {
+        let mut nonce = [0u8; 16];
+        random_bytes(&mut nonce).unwrap();
+        let mut hello = [0u8; RELAY_HELLO_SIZE];
+        relay_hello_encode(self_id, &nonce, &mut hello);
+        sock.send_to(&hello, udp).await.unwrap();
+        let mut rx = [0u8; UDP_CAP];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        relay_challenge_check(&rx[..len], self_id, &nonce).unwrap();
+        let mut bind_buf = [0u8; ncmesh::RELAY_BIND_MAX_SIZE];
+        let bind =
+            ncmesh::relay_bind_handover(&rx[..len], self_id, &nonce, peer_id, token, &mut bind_buf)
+                .unwrap();
+        sock.send_to(bind, udp).await.unwrap();
+        let mut answer = [0u8; UDP_CAP];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        relay_peers_decode(&answer[..len], &nonce).unwrap()
+    }
+
+    // Client B on UDP forwards to `orig_cid` and reaches A's newest TCP socket.
+    let sock_b = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+    let _ = udp_bind_ho(&sock_b, udp, &id_b, &id_a, None).await;
+    let mut probe = [0u8; ncmesh::ENROLL_HELLO_SIZE];
+    ncmesh::enroll_probe_encode(&[9u8; 16], &id_b, &id_a, &mut probe);
+    let mut fwd = [0u8; UDP_CAP];
+    let flen = ncmesh::relay_forward_wrap(&orig_cid, &probe, &mut fwd).unwrap();
+    sock_b.send_to(&fwd[..flen], udp).await.unwrap();
+
+    let latest = kept_tcp.last_mut().unwrap();
+    let (reader, _) = latest.split();
+    let mut reader = BufReader::new(reader);
+    let mut rx = [0u8; UDP_CAP];
+    let len = tokio::time::timeout(
+        Duration::from_secs(2),
+        ncmesh::cover::read_tls_frame(&mut reader, &mut rx),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let (_, inner) = ncmesh::relay_forward_unwrap(&rx[..len]).unwrap();
+    assert_eq!(inner, &probe);
+    drop(kept_tcp);
+
+    // 2. UDP handover: keep every old UDP socket bound and move the same
+    //    circuit across 5 consecutive ephemeral ports, past the 2-per-IP cap.
+    let mut kept_udp = Vec::new();
+    let u0 = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+    let up0 = udp_bind_ho(&u0, udp, &id_a, &id_b, None).await;
+    let udp_cid = up0.self_circuit;
+    let first_udp_tok = up0
+        .self_token
+        .expect("UDP relay must issue a handover token");
+    let mut udp_tok = first_udp_tok;
+    kept_udp.push(u0);
+
+    for _ in 0..4 {
+        let u_next = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+        let up_next = udp_bind_ho(&u_next, udp, &id_a, &id_b, Some(&udp_tok)).await;
+        assert_eq!(up_next.self_circuit, udp_cid);
+        let next_tok = up_next.self_token.expect("UDP handover must rotate token");
+        assert_ne!(next_tok, udp_tok);
+        udp_tok = next_tok;
+        kept_udp.push(u_next);
+    }
+
+    // Stale token on the old UDP socket cannot pull `udp_cid` back off `latest_u`.
+    let stale_up = udp_bind_ho(&kept_udp[0], udp, &id_a, &id_b, Some(&first_udp_tok)).await;
+    assert_ne!(stale_up.self_circuit, udp_cid);
+
+    // Retrying Bind on the newest UDP socket with a stale token hits find_exact
+    // and idempotently returns the current rotated token.
+    let retry_up = udp_bind_ho(
+        kept_udp.last().unwrap(),
+        udp,
+        &id_a,
+        &id_b,
+        Some(&first_udp_tok),
+    )
+    .await;
+    assert_eq!(retry_up.self_circuit, udp_cid);
+    assert_eq!(retry_up.self_token, Some(udp_tok));
+
+    let flen = ncmesh::relay_forward_wrap(&udp_cid, &probe, &mut fwd).unwrap();
+    sock_b.send_to(&fwd[..flen], udp).await.unwrap();
+    let latest_u = kept_udp.last().unwrap();
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), latest_u.recv_from(&mut rx))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, inner) = ncmesh::relay_forward_unwrap(&rx[..len]).unwrap();
+    assert_eq!(inner, &probe);
+
+    relay.shutdown().await;
 }
 
 #[tokio::test]
@@ -1455,6 +1739,190 @@ async fn faster_two_relay_route_replaces_a_live_direct_path() {
     stop_exit.send(()).unwrap();
     assert!(entry_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
     assert!(exit_task.await.unwrap().unwrap().trunk_forwards_sent > 0);
+}
+
+#[tokio::test]
+async fn stranger_bind_never_discloses_peer_ip_and_paired_peers_upgrade_via_hints() {
+    use ncmesh::service::{MeshService, MeshServiceConfig, PeerConfig, TransportKind};
+    use ncmesh::store::DurableStore;
+    use std::sync::Arc;
+
+    let relay_a = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr_ra = relay_a.local_addrs()[0];
+    let relay_b = RelayServer::bind(RelayConfig {
+        listen_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        peer_relays: vec![addr_ra],
+        stats_interval: Duration::ZERO,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr_rb = relay_b.local_addrs()[0];
+
+    let (stop_a, rx_a) = oneshot::channel();
+    let (stop_b, rx_b) = oneshot::channel();
+    let task_ra = tokio::spawn(relay_a.run(async {
+        let _ = rx_a.await;
+    }));
+    let task_rb = tokio::spawn(relay_b.run(async {
+        let _ = rx_b.await;
+    }));
+
+    // Start two paired non-relay-only peers with ZERO initial direct_addrs,
+    // plus one relay_only peer, all bound to relay_a.
+    let dir_a = TestTempDir::new("priv-a");
+    let dir_b = TestTempDir::new("priv-b");
+    let dir_ro = TestTempDir::new("priv-ro");
+    let identity = |dir: &TestTempDir| {
+        DurableStore::open(dir.path())
+            .unwrap()
+            .load_or_generate_identity()
+            .unwrap()
+            .1
+    };
+    let (pk_a, pk_b, pk_ro) = (identity(&dir_a), identity(&dir_b), identity(&dir_ro));
+
+    // Add 30 ms one-way delay on the relay hop for a and b so Direct (0 ms)
+    // clearly beats Relayed (60 ms RTT) under quality hysteresis.
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let delayed_ra = front.local_addr().unwrap();
+    let (proxy_stop, mut proxy_stop_rx) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        let mut back_by_client: std::collections::HashMap<SocketAddr, Arc<UdpSocket>> =
+            std::collections::HashMap::new();
+        let mut back_tasks = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = &mut proxy_stop_rx => break,
+                res = front.recv_from(&mut buf) => {
+                    let Ok((n, client)) = res else { break; };
+                    let data = buf[..n].to_vec();
+                    let back = if let Some(existing) = back_by_client.get(&client) {
+                        Arc::clone(existing)
+                    } else {
+                        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        let back_rx = Arc::clone(&sock);
+                        let front_tx = Arc::clone(&front);
+                        back_tasks.push(tokio::spawn(async move {
+                            let mut rbuf = [0u8; 2048];
+                            while let Ok((rn, from)) = back_rx.recv_from(&mut rbuf).await {
+                                if from != addr_ra {
+                                    continue;
+                                }
+                                let rpkt = rbuf[..rn].to_vec();
+                                let f = Arc::clone(&front_tx);
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                    let _ = f.send_to(&rpkt, client).await;
+                                });
+                            }
+                        }));
+                        back_by_client.insert(client, Arc::clone(&sock));
+                        sock
+                    };
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let _ = back.send_to(&data, addr_ra).await;
+                    });
+                }
+            }
+        }
+        for h in back_tasks {
+            h.abort();
+        }
+    });
+
+    let mut cfg_a = MeshServiceConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.relays = vec![delayed_ra];
+    cfg_a.use_default_relays = false;
+    cfg_a.peers = vec![PeerConfig {
+        public_key: pk_b,
+        name: None,
+        direct_addr: None,
+    }];
+    let mut cfg_b = MeshServiceConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.relays = vec![delayed_ra];
+    cfg_b.use_default_relays = false;
+    cfg_b.peers = vec![PeerConfig {
+        public_key: pk_a,
+        name: None,
+        direct_addr: None,
+    }];
+    let mut cfg_ro = MeshServiceConfig::new(dir_ro.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_ro.relays = vec![addr_ra];
+    cfg_ro.use_default_relays = false;
+    cfg_ro.relay_only = true;
+
+    let (a, _ev_a, svc_a) = MeshService::start(cfg_a).await.unwrap();
+    let (b, _ev_b, svc_b) = MeshService::start(cfg_b).await.unwrap();
+    let (ro, _ev_ro, svc_ro) = MeshService::start(cfg_ro).await.unwrap();
+
+    // 1. Paired non-relay-only peers still upgrade to Direct UDP via encrypted ENDPOINT_HINTS,
+    //    even though relays never include peer IPs in PEERS.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let a_direct = a
+                .peer_status(pk_b.node_id())
+                .await
+                .is_some_and(|s| matches!(s.transport, Some(TransportKind::Direct(_))));
+            let b_direct = b
+                .peer_status(pk_a.node_id())
+                .await
+                .is_some_and(|s| matches!(s.transport, Some(TransportKind::Direct(_))));
+            if a_direct && b_direct {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("paired peers must upgrade to Direct UDP via encrypted ENDPOINT_HINTS");
+
+    // 2. An unauthenticated stranger querying BIND(peer = X) on both local relay_a
+    //    and federated relay_b receives only opaque circuit IDs — the wire Candidate
+    //    schema carries no peer IP or port at all (and raw wire bytes never contain
+    //    either peer's port).
+    let stranger_sock = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
+    let stranger_id = NodeId([0xee; 48]);
+    for target_id in [pk_a.node_id(), pk_ro.node_id()] {
+        for relay_addr in [addr_ra, addr_rb] {
+            let peers = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let resp =
+                        bind_client_to_relay(&stranger_sock, relay_addr, &stranger_id, &target_id)
+                            .await;
+                    if !resp.candidates.is_empty() {
+                        return resp;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("stranger BIND should resolve candidate circuit");
+            assert!(!peers.candidates.is_empty());
+            assert_eq!(peers.self_addr, stranger_sock.local_addr().unwrap());
+        }
+    }
+
+    a.shutdown().await;
+    b.shutdown().await;
+    ro.shutdown().await;
+    svc_a.await.unwrap();
+    svc_b.await.unwrap();
+    svc_ro.await.unwrap();
+    let _ = proxy_stop.send(());
+    let _ = proxy_task.await;
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    task_ra.await.unwrap().unwrap();
+    task_rb.await.unwrap().unwrap();
 }
 
 fn probe() -> Vec<u8> {

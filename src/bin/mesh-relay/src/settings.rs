@@ -117,3 +117,59 @@ impl WebRtc {
         Duration::from_secs(1)
     }
 }
+
+/// The QUIC and TLS shape of relay traffic (`ncmesh::cover`).
+pub(crate) struct Cover;
+
+impl Cover {
+    /// Addresses a UDP socket remembers the last form and activity of.
+    /// Forgetting one costs at most a greeting.
+    pub(crate) const fn flows() -> usize {
+        65_536
+    }
+
+    /// Time a TCP client has to finish its TLS handshake.
+    pub(crate) const fn handshake_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+}
+
+/// Real TLS 1.3 + RFC 6455 WebSocket multiplexing on `--tcp-listen`.
+pub(crate) struct WebSocket;
+
+impl WebSocket {
+    /// Fixed HTTP request path accepted for WebSocket upgrades on `--tcp-listen`.
+    pub(crate) const fn path() -> &'static str {
+        "/"
+    }
+
+    /// Maximum bytes read for an HTTP/1.1 WebSocket upgrade header block.
+    pub(crate) const fn max_http_header_bytes() -> usize {
+        4096
+    }
+
+    /// RFC 6455 control frame payload limit (Ping, Pong, Close).
+    pub(crate) const fn max_control_payload() -> usize {
+        125
+    }
+
+    /// Bounded queue of outbound Pong replies per WebSocket connection.
+    pub(crate) const fn pong_queue() -> usize {
+        8
+    }
+
+    /// Maximum outbound relay frames batched before flushing one TLS write.
+    pub(crate) const fn write_batch() -> usize {
+        32
+    }
+
+    /// Outbound TLS write buffer size per WebSocket connection.
+    pub(crate) const fn write_buffer_bytes() -> usize {
+        32 * 1024
+    }
+
+    /// Maximum RFC 6455 continuation frames allowed for a single <= 1200 B message.
+    pub(crate) const fn max_fragments() -> usize {
+        16
+    }
+}

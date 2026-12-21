@@ -29,7 +29,9 @@ equal share. Direct neighbors always come first.
 
 A relay verifies client return-routability with `HELLO` / `CHALLENGE` cookies,
 maintains 30-second circuit bindings capped per client IP (`--per-ip`, 64 by
-default), and returns peer circuits and observed UDP addresses in `PEERS`.
+default), and returns peer circuits in `PEERS` (never disclosing other clients'
+IP addresses; each requester only receives its own observed address in
+`self_addr` to share with paired peers inside encrypted `ENDPOINT_HINTS`).
 Federated relays use signed link-state advertisements and rendezvous lookups to
 route opaque datagrams across up to three inter-relay trunks within the
 1,200-byte cap.
@@ -108,6 +110,15 @@ inbound/outbound in your server firewall. `mesh-relay` bridges asymmetrically
 across UDP and TCP (`TCP <-> mesh-relay <-> UDP`), so a peer on a UDP-blocked
 firewall can communicate directly with a peer on UDP/LTE. Every relay
 control and forwarded session datagram fits in `<= 1,200` bytes.
+
+Peers reach the relay in the shape of HTTPS: QUIC on UDP and TLS 1.3 on TCP.
+Use port `443` for both to match. Each UDP datagram carries 9 more bytes for
+the QUIC header, so allow UDP payloads of 1,209 bytes. A path that cannot
+carry that still works: once probes show that large datagrams do not arrive,
+a packet that does not fit goes as two datagrams of at most 613 bytes. A path
+needs an MTU of 641 bytes for IPv4 and 661 for IPv6. Peers and relays from
+0.1 send plain packets, which 0.2 drops, so the two do not work together.
+Upgrade relays and peers at the same time.
 
 ## WebRTC for browsers
 

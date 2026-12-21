@@ -39,24 +39,28 @@ export function tempDir(t) {
 }
 
 /** A relay on UDP and WebRTC: `{ udp: 'ip:port', webrtc: 'webrtc://…' }`. */
-export async function startRelay(t) {
+export async function startRelay(t, extraArgs = []) {
   // Firefox will not pair its network address with a loopback relay.
   const host = (firefox && Object.values(networkInterfaces()).flat()
     .find((a) => a.family === 'IPv4' && !a.internal)?.address) || '127.0.0.1';
   const child = spawn(RELAY, [
     '--listen', '127.0.0.1:0', '--webrtc-listen', `${host}:0`, '--stats-interval-secs', '0',
+    ...extraArgs,
   ], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, RUST_LOG: 'info' } });
   t.after(() => child.kill('SIGKILL'));
   let udp;
   let webrtc;
+  let tcp;
+  const wantTcp = extraArgs.includes('--tcp-listen');
   for await (const line of createInterface({ input: child.stderr })) {
     udp ??= /listening on UDP (\S+)/.exec(line)?.[1];
     webrtc ??= /webrtc:\/\/\S+/.exec(line)?.[0];
-    if (udp && webrtc) break;
+    tcp ??= /listening on TCP (\S+)/.exec(line)?.[1];
+    if (udp && webrtc && (!wantTcp || tcp)) break;
   }
-  assert.ok(udp && webrtc, 'the relay printed no addresses');
+  assert.ok(udp && webrtc && (!wantTcp || tcp), 'the relay printed no addresses');
   child.stderr.resume();
-  return { process: child, udp, webrtc };
+  return { process: child, udp, webrtc, tcp };
 }
 
 /**

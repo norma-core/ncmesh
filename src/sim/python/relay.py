@@ -214,6 +214,7 @@ class Bind:
     tag: typing.Optional[bytes] = None
     peer: typing.Optional[bytes] = None
     reports: RelayReports = RelayReports(0)
+    token: typing.Optional[bytes] = None
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -239,6 +240,10 @@ class Bind:
             res += 1 + bytes_len_size + bytes_len
         if self.reports != RelayReports(0):
             res += 1 + (((self.reports.value | 1).bit_length() + 6) // 7)
+        if self.token is not None and len(self.token) > 0:
+            bytes_len = len(self.token)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
         return res
 
     def encode(self) -> bytes:
@@ -263,6 +268,8 @@ class Bind:
             target.append_bytes(b'*', self.peer)
         if self.reports != RelayReports(0):
             target.append_int32(b'0', self.reports.value)
+        if self.token is not None and len(self.token) > 0:
+            target.append_bytes(b':', self.token)
 
 
 class BindReader:
@@ -273,6 +280,7 @@ class BindReader:
         self._tag: typing.Optional[memoryview] = None
         self._peer: typing.Optional[memoryview] = None
         self._reports: RelayReports = RelayReports(0)
+        self._token: typing.Optional[memoryview] = None
 
         if not src:
             return
@@ -306,6 +314,10 @@ class BindReader:
                     result = self._buf.read_int32(offset)
                     offset += result.size
                     self._reports = RelayReports(result.value)
+                case 7:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._token = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -327,13 +339,14 @@ class BindReader:
     def get_reports(self) -> RelayReports:
         return self._reports
 
+    def get_token(self) -> memoryview:
+        return self._token if self._token is not None else memoryview(b'')
+
 
 @dataclasses.dataclass
 class Candidate:
     # fields
     circuit: typing.Optional[bytes] = None
-    ip: typing.Optional[bytes] = None
-    port: int = 0
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -341,12 +354,6 @@ class Candidate:
             bytes_len = len(self.circuit)
             bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
             res += 1 + bytes_len_size + bytes_len
-        if self.ip is not None and len(self.ip) > 0:
-            bytes_len = len(self.ip)
-            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
-            res += 1 + bytes_len_size + bytes_len
-        if self.port != 0:
-            res += 1 + gremlin.sizes.size_varint(self.port)
         return res
 
     def encode(self) -> bytes:
@@ -361,17 +368,11 @@ class Candidate:
     def encode_to(self, target: typing.Union[gremlin.Writer, gremlin.StreamingWriter]):
         if self.circuit is not None and len(self.circuit) > 0:
             target.append_bytes(b'\n', self.circuit)
-        if self.ip is not None and len(self.ip) > 0:
-            target.append_bytes(b'\x12', self.ip)
-        if self.port != 0:
-            target.append_uint32(b'\x18', self.port)
 
 
 class CandidateReader:
     def __init__(self, src: memoryview):
         self._circuit: typing.Optional[memoryview] = None
-        self._ip: typing.Optional[memoryview] = None
-        self._port: int = 0
 
         if not src:
             return
@@ -385,25 +386,11 @@ class CandidateReader:
                     result = self._buf.read_bytes_view(offset)
                     offset += result.size
                     self._circuit = result.value
-                case 2:
-                    result = self._buf.read_bytes_view(offset)
-                    offset += result.size
-                    self._ip = result.value
-                case 3:
-                    result = self._buf.read_uint32(offset)
-                    offset += result.size
-                    self._port = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
     def get_circuit(self) -> memoryview:
         return self._circuit if self._circuit is not None else memoryview(b'')
-
-    def get_ip(self) -> memoryview:
-        return self._ip if self._ip is not None else memoryview(b'')
-
-    def get_port(self) -> int:
-        return self._port
 
 
 @dataclasses.dataclass
@@ -415,6 +402,7 @@ class Peers:
     port: int = 0
     peer: typing.Optional[bytes] = None
     candidates: list[Candidate | None] | None = None
+    token: typing.Optional[bytes] = None
 
     def calc_protobuf_size(self) -> int:
         res = 0
@@ -445,6 +433,10 @@ class Peers:
                 else:
                     res += 1
 
+        if self.token is not None and len(self.token) > 0:
+            bytes_len = len(self.token)
+            bytes_len_size = ((bytes_len | 1).bit_length() + 6) // 7
+            res += 1 + bytes_len_size + bytes_len
         return res
 
     def encode(self) -> bytes:
@@ -476,6 +468,8 @@ class Peers:
                 else:
                     target.append_bytes_size_with_tag(b'2', 0)
 
+        if self.token is not None and len(self.token) > 0:
+            target.append_bytes(b':', self.token)
 
 
 class PeersReader:
@@ -486,6 +480,7 @@ class PeersReader:
         self._port: int = 0
         self._peer: typing.Optional[memoryview] = None
         self._candidates_bufs: list[memoryview] | None = None
+        self._token: typing.Optional[memoryview] = None
 
         if not src:
             return
@@ -522,6 +517,10 @@ class PeersReader:
                         self._candidates_bufs = []
                     self._candidates_bufs.append(result.value)
 
+                case 7:
+                    result = self._buf.read_bytes_view(offset)
+                    offset += result.size
+                    self._token = result.value
                 case _:
                     offset = self._buf.skip_data(offset, tag.wire)
 
@@ -548,6 +547,9 @@ class PeersReader:
             return result
         return []
 
+
+    def get_token(self) -> memoryview:
+        return self._token if self._token is not None else memoryview(b'')
 
 
 @dataclasses.dataclass

@@ -1,5 +1,5 @@
 //! Relay endpoint normalization, background DNS resolution, reachability probing
-//! (TCP connect / stateless UDP `RELAY_HELLO`), and live circuit metric correlation.
+//! (TCP connect / QUIC-covered stateless UDP `RELAY_HELLO`), and live circuit metric correlation.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -7,9 +7,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use ncmesh::cover::{Cover, Incoming, OUT_CAP, UDP_DATAGRAM_CAP};
 use ncmesh::service::TransportKind;
 use ncmesh::{
-    DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, NodeId, RELAY_HELLO_SIZE, UDP_CAP,
+    DEFAULT_RELAY_HOSTS, DEFAULT_TCP_RELAY_HOSTS, NodeId, RELAY_HELLO_SIZE,
     canonicalize_socket_addr, random_bytes, relay_challenge_check, relay_hello_encode,
 };
 use tokio::net::{TcpStream, UdpSocket};
@@ -564,6 +565,8 @@ async fn probe_udp_family(targets: Vec<SocketAddr>, timeout_dur: Duration) -> Op
         "[::]:0"
     };
     let sock = UdpSocket::bind(bind_addr).await.ok()?;
+    let mut cover = Cover::new(targets.len().max(1));
+    let mut wire_out = [0u8; OUT_CAP];
 
     // Use a random ephemeral probe NodeId + nonce so stateless RELAY_HELLO never touches
     // any live MeshService relay binding.
@@ -582,7 +585,15 @@ async fn probe_udp_family(targets: Vec<SocketAddr>, timeout_dur: Duration) -> Op
     let started = Instant::now();
     let mut sent_targets: Vec<SocketAddr> = Vec::with_capacity(targets.len());
     for target in targets {
-        if sock.send_to(&hello, target).await.is_ok() {
+        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let out = cover.outgoing(target, &hello, now_ms, &mut wire_out);
+        let mut sent_any = false;
+        for dgram in out.datagrams(&wire_out) {
+            if sock.send_to(dgram, target).await.is_ok() {
+                sent_any = true;
+            }
+        }
+        if sent_any {
             sent_targets.push(target);
         }
     }
@@ -590,7 +601,7 @@ async fn probe_udp_family(targets: Vec<SocketAddr>, timeout_dur: Duration) -> Op
         return None;
     }
 
-    let mut buf = [0u8; UDP_CAP];
+    let mut buf = [0u8; UDP_DATAGRAM_CAP];
     let deadline = started + timeout_dur;
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -600,14 +611,24 @@ async fn probe_udp_family(targets: Vec<SocketAddr>, timeout_dur: Duration) -> Op
         match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
                 let canon_from = canonicalize_socket_addr(from);
-                if sent_targets.contains(&canon_from)
-                    && relay_challenge_check(&buf[..n], &probe_id, &nonce).is_ok()
-                {
-                    return Some(
-                        u64::try_from(started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX)
-                            .max(1),
-                    );
+                if !sent_targets.contains(&canon_from) {
+                    continue;
+                }
+                let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match cover.incoming(canon_from, &buf[..n], now_ms) {
+                    Incoming::Packet(packet)
+                        if relay_challenge_check(&packet, &probe_id, &nonce).is_ok() =>
+                    {
+                        return Some(
+                            u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX)
+                                .max(1),
+                        );
+                    }
+                    Incoming::Reply(reply) => {
+                        let _ = sock.send_to(&reply, from).await;
+                    }
+                    Incoming::Packet(_) | Incoming::Ignore => {}
                 }
             }
             Ok(Err(err))
@@ -818,16 +839,16 @@ mod tests {
         let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let blackhole_addr = blackhole.local_addr().unwrap();
         let blackhole_task = tokio::spawn(async move {
-            let mut buf = [0u8; UDP_CAP];
+            let mut buf = [0u8; UDP_DATAGRAM_CAP];
             while blackhole.recv_from(&mut buf).await.is_ok() {}
         });
 
-        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder = ncmesh::cover::Socket::bind("127.0.0.1:0").await.unwrap();
         let responder_addr = responder.local_addr().unwrap();
         let responder_task = tokio::spawn(async move {
             let mut relay = RelayState::new(16, 4, 64, 1, 0).unwrap();
-            let mut rx = [0u8; UDP_CAP];
-            let mut tx = [0u8; UDP_CAP];
+            let mut rx = [0u8; ncmesh::UDP_CAP];
+            let mut tx = [0u8; ncmesh::UDP_CAP];
             while let Ok((n, from)) = responder.recv_from(&mut rx).await {
                 if let Ok(path) =
                     EncodedPath::from_sockets(&[1u8; 16], 1, responder_addr, from, &[])
