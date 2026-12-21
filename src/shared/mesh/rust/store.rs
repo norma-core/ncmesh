@@ -988,6 +988,8 @@ fn write_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(unix))]
+    use std::time::Duration;
 
     #[test]
     fn saved_contact_requires_both_keys() {
@@ -1186,6 +1188,132 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct RestoreMode<'a> {
+        path: &'a Path,
+        mode: u32,
+        armed: bool,
+    }
+
+    #[cfg(unix)]
+    impl<'a> RestoreMode<'a> {
+        fn make_unreadable(path: &'a Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path,
+                mode,
+                armed: true,
+            }
+        }
+
+        fn restore(mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            self.armed = false;
+            fs::set_permissions(self.path, fs::Permissions::from_mode(self.mode)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_seed_fails_and_never_makes_a_new_identity() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = DurableStore::open(dir.path()).unwrap();
+        let (_, first_pk) = store.load_or_generate_identity().unwrap();
+        let seed_path = store.seed_path();
+        let pub_path = store.public_key_path();
+        let seed_before = fs::read(&seed_path).unwrap();
+        let pub_before = fs::read(&pub_path).unwrap();
+        drop(store);
+
+        let guard = RestoreMode::make_unreadable(&seed_path);
+        let store = DurableStore::open(dir.path()).unwrap();
+        let err = store
+            .load_or_generate_identity()
+            .err()
+            .expect("unreadable seed must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+        assert_eq!(fs::read(&pub_path).unwrap(), pub_before);
+
+        guard.restore();
+        assert_eq!(fs::read(&seed_path).unwrap(), seed_before);
+        let (_, again_pk) = store.load_or_generate_identity().unwrap();
+        assert!(again_pk == first_pk);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_floor_is_an_error_not_zero() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
+        let store = DurableStore::open(dir.path()).unwrap();
+        store.raise_floor(&peer, 7).unwrap();
+        let floor_path = store.peers_dir.join(format!("{peer}.floor"));
+        drop(store);
+
+        let store = DurableStore::open(dir.path()).unwrap();
+        let guard = RestoreMode::make_unreadable(&floor_path);
+
+        let err = store
+            .load_floor(&peer)
+            .expect_err("unreadable floor must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        let err = store
+            .raise_floor(&peer, 3)
+            .expect_err("raise_floor on unreadable file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        guard.restore();
+        assert_eq!(fs::read(&floor_path).unwrap(), 7u64.to_be_bytes());
+        assert_eq!(store.load_floor(&peer).unwrap(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_sequence_file_never_restarts_the_counter() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let peer = NodeId([0x42; sys::MESH_ID_SIZE]);
+        let store = DurableStore::open(dir.path()).unwrap();
+        let _ = store.reserve_next_seq(&peer).unwrap();
+        let _ = store.reserve_next_seq(&peer).unwrap();
+        let last = store.reserve_next_seq(&peer).unwrap();
+        let seq_path = store.peers_dir.join(format!("{peer}.seq"));
+        drop(store);
+
+        let store = DurableStore::open(dir.path()).unwrap();
+        let guard = RestoreMode::make_unreadable(&seq_path);
+
+        let err = store
+            .reserve_next_seq(&peer)
+            .expect_err("unreadable sequence file must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+
+        guard.restore();
+        let next = store.reserve_next_seq(&peer).unwrap();
+        assert!(next > last, "expected {next} > {last}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn reject_symlinked_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -1193,5 +1321,179 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("other"), path).unwrap();
         assert!(DurableStore::open(dir.path()).is_err());
         assert!(!dir.path().join("other").exists());
+    }
+
+    fn peer_id() -> NodeId {
+        SigningSeed::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .node_id()
+    }
+
+    #[test]
+    fn second_writer_is_refused_until_the_first_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DurableStore::open(dir.path()).unwrap();
+        let err = DurableStore::open(dir.path()).err().expect("second writer");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        DurableStore::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn identity_survives_a_non_ascii_state_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("каталог-状态-データ");
+        let store = DurableStore::open(&state).unwrap();
+        let (_, first) = store.load_or_generate_identity().unwrap();
+        assert!(state.join(ROOT_CRYPTO_SEED_FILE).is_file());
+        assert!(state.join("identity.pub").is_file());
+        drop(store);
+        let store = DurableStore::open(&state).unwrap();
+        let (_, again) = store.load_or_generate_identity().unwrap();
+        assert!(first == again);
+    }
+
+    // A foreign reader without delete sharing can block the replacement on
+    // Windows. Either way the floor must stay valid and no staging file remain.
+    #[test]
+    fn floor_overwrite_while_a_reader_holds_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DurableStore::open(dir.path()).unwrap();
+        let peer = peer_id();
+        store.raise_floor(&peer, 5).unwrap();
+        let path = store.peers_dir.join(format!("{peer}.floor"));
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(
+                windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                    | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            );
+        }
+        let mut reader = opts.open(&path).unwrap();
+        let mut held = [0u8; 8];
+        io::Read::read_exact(&mut reader, &mut held).unwrap();
+        assert_eq!(u64::from_be_bytes(held), 5);
+
+        let raised = store.raise_floor(&peer, 7);
+        #[cfg(not(windows))]
+        raised.as_ref().unwrap();
+        drop(reader);
+
+        let expected = if raised.is_ok() { 7 } else { 5 };
+        assert_eq!(store.load_floor(&peer).unwrap(), expected);
+        let on_disk = u64::from_be_bytes(fs::read(&path).unwrap().try_into().unwrap());
+        assert_eq!(on_disk, expected);
+
+        store.raise_floor(&peer, 9).unwrap();
+        assert_eq!(store.load_floor(&peer).unwrap(), 9);
+        // Opening a store sweeps staging files, so look before reopening.
+        let staged: Vec<_> = fs::read_dir(&store.peers_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(staged.is_empty(), "left staged files: {staged:?}");
+        drop(store);
+        let store = DurableStore::open(dir.path()).unwrap();
+        assert_eq!(store.load_floor(&peer).unwrap(), 9);
+    }
+
+    // Windows cannot lock a seed directory, so only the age marks a file as abandoned.
+    #[cfg(not(unix))]
+    #[test]
+    fn staged_seeds_are_removed_only_when_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let fresh = shared.join("..crypto_seed.0123456789abcdef.tmp");
+        let old = shared.join("..crypto_seed.fedcba9876543210.tmp");
+        let foreign = shared.join("..crypto_seed.backup.tmp");
+        for path in [&fresh, &old, &foreign] {
+            fs::write(path, [1; 32]).unwrap();
+        }
+        assert!(is_staged_seed(&old.file_name().unwrap().to_string_lossy()));
+        assert!(is_staged_seed(
+            &fresh.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!is_staged_seed(
+            &foreign.file_name().unwrap().to_string_lossy()
+        ));
+        let aged =
+            std::time::SystemTime::now() - SeedStore::stale_age() - Duration::from_secs(3600);
+        for path in [&old, &foreign] {
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(aged).unwrap();
+        }
+
+        let store = DurableStore::open_with_seed_dir(&state, &shared).unwrap();
+        store.load_or_generate_identity().unwrap();
+        assert!(fresh.exists());
+        assert!(!old.exists());
+        assert!(foreign.exists());
+        assert!(store.seed_path().is_file());
+    }
+
+    #[cfg(windows)]
+    fn link_file(target: &Path, link: &Path) {
+        if let Err(err) = std::os::windows::fs::symlink_file(target, link) {
+            if err.raw_os_error() == Some(1314) {
+                panic!(
+                    "creating Windows file symlink failed with ERROR_PRIVILEGE_NOT_HELD (1314): \
+                     enable Developer Mode or grant SeCreateSymbolicLinkPrivilege: {err}"
+                );
+            }
+            panic!("symlink_file({target:?}, {link:?}) failed: {err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_symlinked_seed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.seed");
+        fs::write(&target, [7; 32]).unwrap();
+        let store = DurableStore::open(dir.path().join("state")).unwrap();
+        link_file(&target, &store.seed_path());
+        assert!(store.load_or_generate_identity().is_err());
+        assert!(!store.public_key_path().exists());
+        assert!(fs::read(&target).unwrap() == [7; 32]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_symlinked_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.lock");
+        fs::write(&target, b"").unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        link_file(&target, &state.join(STORE_LOCK_FILE));
+        assert!(DurableStore::open(&state).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_junction_seed_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let junction = dir.path().join("junction");
+        fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert!(DurableStore::open_with_seed_dir(dir.path().join("state"), &junction).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 }

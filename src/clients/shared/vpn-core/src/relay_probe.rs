@@ -632,12 +632,13 @@ async fn probe_udp_family(targets: Vec<SocketAddr>, timeout_dur: Duration) -> Op
                 }
             }
             Ok(Err(err))
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::Interrupted
-                ) =>
+                if ncmesh::stream::udp_datagram_error(&err)
+                    || matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
             {
                 continue;
             }
