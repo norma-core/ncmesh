@@ -126,7 +126,7 @@ struct PeersView: View {
                             isPulsing: store.vpnEnabled,
                             size: 8
                         )
-                        Text(store.vpnEnabled ? "This Mac is Online" : "Live Mesh Offline")
+                        Text(store.vpnEnabled ? "This Mac is Online" : "Local Mesh Offline")
                             .font(DS.Typography.bodyRowSemibold)
                             .foregroundStyle(DS.Colors.primaryText)
                     }
@@ -343,7 +343,6 @@ struct PeersView: View {
                 HopTopologyView(
                     peer: peer,
                     vpnEnabled: store.vpnEnabled,
-                    isLiveStreamEnabled: store.isLiveStreamEnabled,
                     selectedHopIndex: store.selectedHopIndex,
                     onSelectHop: { idx in store.selectHop(idx) }
                 )

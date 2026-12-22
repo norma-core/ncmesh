@@ -50,7 +50,6 @@ public final class VpnStore {
     public var eventFilter: EventFilter = .all
     public var peerSearchQuery: String = ""
     public var scenario: DemoScenario = .healthy
-    public var isLiveStreamEnabled: Bool = true
 
     // MARK: - Tunnel & Routing State
 
@@ -322,11 +321,11 @@ public final class VpnStore {
         case .liveLocal:
             if vpnEnabled {
                 if let port = localListenPort {
-                    return "Live Mesh · UDP :\(port) · \(formattedUptime)"
+                    return "Local Mesh · UDP :\(port) · \(formattedUptime)"
                 }
-                return "Live Mesh · \(formattedUptime)"
+                return "Local Mesh · \(formattedUptime)"
             }
-            return lastEngineError == nil ? "Live Mesh stopped" : "Live Mesh error"
+            return lastEngineError == nil ? "Local Mesh stopped" : "Local Mesh error"
         case .preview, .systemExtension:
             if vpnEnabled {
                 return "\(posture.interfaceName) · MTU \(posture.mtuBytes) · \(formattedUptime)"
@@ -366,7 +365,7 @@ public final class VpnStore {
             return "Connected · Relay-Only"
         }
         if engineMode == .liveLocal {
-            return "Online · Live Mesh"
+            return "Online · Local Mesh"
         }
         return "Online · Direct & Relayed"
     }
@@ -374,7 +373,7 @@ public final class VpnStore {
     public var extensionStatusLabel: String {
         switch engineMode {
         case .liveLocal:
-            return vpnEnabled ? "Live Mesh (no utun)" : "Live Mesh Stopped"
+            return vpnEnabled ? "Local Mesh (no utun)" : "Local Mesh Stopped"
         case .systemExtension:
             return vpnEnabled ? "\(posture.interfaceName) Active" : "\(posture.interfaceName) Offline"
         case .preview:
@@ -499,7 +498,7 @@ public final class VpnStore {
             }
             let statusLine = lastEngineError.map { "error: \($0)" } ?? "status: \(vpnEnabled ? "running" : "stopped")"
             return [
-                "ncmesh-macos \(settings.bundle.versionString) · Live Mesh (in-process ncmesh-vpn-core)",
+                "ncmesh-macos \(settings.bundle.versionString) · Local Mesh (in-process ncmesh-vpn-core)",
                 "seed: [PRIVATE 0600 — omitted]",
                 "local: \(localIdentity.shortId) · overlay: \(localIdentity.ipv6) · udp: \(localListenAddress.isEmpty ? "unbound" : localListenAddress)",
                 statusLine
@@ -580,7 +579,7 @@ public final class VpnStore {
     public func heartbeatTick() {
         switch engineMode {
         case .preview:
-            guard isLiveStreamEnabled, vpnEnabled else { return }
+            guard vpnEnabled else { return }
             let rates = PreviewScenarioEngine.tickTelemetry(
                 peers: &peers,
                 uptimeSeconds: &uptimeSeconds,
@@ -592,13 +591,9 @@ public final class VpnStore {
             upMbps = rates.upMbps
             syncDerivedPreviewCounts()
         case .liveLocal:
-            if isLiveStreamEnabled {
-                pollLiveBackendSnapshot()
-            }
+            pollLiveBackendSnapshot()
         case .systemExtension:
-            if isLiveStreamEnabled {
-                pollSystemExtensionStatus()
-            }
+            pollSystemExtensionStatus()
         }
     }
 
@@ -720,7 +715,7 @@ public final class VpnStore {
                     self.relays = []
                     self.logEvent(
                         kind: .security,
-                        title: "Live Mesh engine failed to start",
+                        title: "Local Mesh engine failed to start",
                         detail: error.localizedDescription,
                         tone: .error
                     )
@@ -1094,10 +1089,6 @@ public final class VpnStore {
             logEvent(kind: notice.kind, title: notice.title, detail: notice.detail, tone: notice.tone)
         }
         syncDerivedPreviewCounts()
-    }
-
-    public func toggleLiveStream() {
-        isLiveStreamEnabled.toggle()
     }
 
     public func selectPeer(_ peerId: String) {

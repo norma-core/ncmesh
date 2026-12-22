@@ -8,6 +8,8 @@
     <string>ncmesh</string>
     <key>CFBundleExecutable</key>
     <string>NcmeshApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>net.normacore.ncmesh.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>

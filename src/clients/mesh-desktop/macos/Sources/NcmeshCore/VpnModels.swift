@@ -84,7 +84,7 @@ public enum EngineMode: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .liveLocal: return "Live Mesh (ncmesh \(NcmeshSettings.standard.bundle.versionString))"
+        case .liveLocal: return "Local Mesh (In-Process)"
         case .systemExtension: return "System Extension (\(NcmeshSettings.standard.tunnel.defaultInterfaceName))"
         case .preview: return "Demo Scenarios (Mock)"
         }
@@ -92,7 +92,7 @@ public enum EngineMode: String, CaseIterable, Identifiable, Sendable {
 
     public var shortLabel: String {
         switch self {
-        case .liveLocal: return "Live Mesh"
+        case .liveLocal: return "Local Mesh"
         case .systemExtension: return "System Extension"
         case .preview: return "Demo Scenarios"
         }

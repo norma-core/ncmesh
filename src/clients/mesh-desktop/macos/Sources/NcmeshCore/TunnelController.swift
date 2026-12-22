@@ -124,6 +124,30 @@ public final class TunnelController {
         return box.value
     }
 
+    private static func savePreferences(_ manager: NETunnelProviderManager) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            manager.saveToPreferences { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private static func loadPreferences(_ manager: NETunnelProviderManager) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            manager.loadFromPreferences { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     /// Read-only check of whether the `ncmesh Mesh VPN` profile is already installed and its current status.
     /// Does NOT save preferences or trigger any OS permission prompt.
     public func detectInstalledManagerStatus() async -> (installed: Bool, status: NEVPNStatus) {
@@ -185,8 +209,8 @@ public final class TunnelController {
                     }
                 }
                 if needsSave {
-                    try await existing.saveToPreferences()
-                    try await existing.loadFromPreferences()
+                    try await Self.savePreferences(existing)
+                    try await Self.loadPreferences(existing)
                 }
                 self.manager = existing
                 self.onStatusChange?(existing.connection.status)
@@ -204,14 +228,14 @@ public final class TunnelController {
             created.localizedDescription = settings.bundle.vpnProfileDescription
             created.isEnabled = true
 
-            try await created.saveToPreferences()
-            try await created.loadFromPreferences()
+            try await Self.savePreferences(created)
+            try await Self.loadPreferences(created)
             self.manager = created
             self.onStatusChange?(created.connection.status)
             return .ready
         } catch {
             return .needsApproval(
-                "System Extension or VPN entitlement not active yet (\(error.localizedDescription)). Approve in System Settings → General → Login Items & Extensions → Network Extensions or use Live Mesh / Demo Scenarios mode."
+                "System Extension or VPN entitlement not active yet (\(error.localizedDescription)). Approve in System Settings → General → Login Items & Extensions → Network Extensions or use Local Mesh / Demo Scenarios mode."
             )
         }
     }
@@ -317,8 +341,8 @@ public final class TunnelController {
                 config["host_occupied_cidrs"] = hostCidrs
                 proto.providerConfiguration = config
                 manager.protocolConfiguration = proto
-                try? await manager.saveToPreferences()
-                try? await manager.loadFromPreferences()
+                try? await Self.savePreferences(manager)
+                try? await Self.loadPreferences(manager)
             }
         }
         var options: [String: NSObject] = [

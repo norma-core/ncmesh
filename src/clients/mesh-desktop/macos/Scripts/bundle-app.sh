@@ -17,13 +17,20 @@ export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-/tmp/ncmesh
 
 "${SCRIPT_DIR}/build-rust.sh" "${BUILD_CONFIG}"
 
+SWIFT_CMD=(swift)
+SWIFT_EXTRA_FLAGS=()
+if [[ "$(uname -m)" == "x86_64" ]] && arch -arm64 true 2>/dev/null; then
+  SWIFT_CMD=(arch -arm64 swift)
+  SWIFT_EXTRA_FLAGS+=(--triple arm64-apple-macosx14.0)
+fi
+
 echo "==> Building SwiftPM executable NcmeshApp (${BUILD_CONFIG})"
 (
   cd "${MACOS_DIR}"
-  swift build --disable-sandbox -c "${BUILD_CONFIG}" --product NcmeshApp
+  "${SWIFT_CMD[@]}" build --disable-sandbox "${SWIFT_EXTRA_FLAGS[@]}" -c "${BUILD_CONFIG}" --product NcmeshApp
 )
 
-BIN_DIR="$(cd "${MACOS_DIR}" && swift build --disable-sandbox -c "${BUILD_CONFIG}" --show-bin-path)"
+BIN_DIR="$(cd "${MACOS_DIR}" && "${SWIFT_CMD[@]}" build --disable-sandbox "${SWIFT_EXTRA_FLAGS[@]}" -c "${BUILD_CONFIG}" --show-bin-path)"
 EXEC_PATH="${BIN_DIR}/NcmeshApp"
 if [[ ! -x "${EXEC_PATH}" ]]; then
   echo "ERROR: Expected executable not found at ${EXEC_PATH}" >&2
@@ -40,6 +47,12 @@ mkdir -p "${MACOS_BIN_DIR}" "${RESOURCES_DIR}"
 
 cp "${EXEC_PATH}" "${MACOS_BIN_DIR}/NcmeshApp"
 chmod +x "${MACOS_BIN_DIR}/NcmeshApp"
+ICON_PATH="${MACOS_DIR}/AppResources/AppIcon.icns"
+if [[ ! -f "${ICON_PATH}" ]]; then
+  echo "ERROR: Expected app icon not found at ${ICON_PATH} (run ./Scripts/generate-icon.sh)" >&2
+  exit 1
+fi
+cp "${ICON_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
 cp "${MACOS_DIR}/AppResources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "${CONTENTS_DIR}/Info.plist"

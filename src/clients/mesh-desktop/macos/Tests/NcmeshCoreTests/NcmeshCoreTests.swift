@@ -1095,7 +1095,7 @@ struct LiveFFIBridgeTests {
         }
         #expect(!store.localListenAddress.isEmpty)
         #expect(store.localListenPort != nil)
-        #expect(store.menuBarSubtitle.contains("Live Mesh"))
+        #expect(store.menuBarSubtitle.contains("Local Mesh"))
         #expect(store.menuBarSubtitle.contains("UDP :"))
         #expect(!store.menuBarSubtitle.contains("utun"))
 
@@ -1416,7 +1416,7 @@ struct LiveFFIBridgeTests {
         #expect(store.localListenAddress == "[::]:49990")
         #expect(store.localListenPort == "49990")
         #expect(store.localListenSummary == "UDP :49990")
-        #expect(store.menuBarSubtitle == "Live Mesh · UDP :49990 · 00:00:42")
+        #expect(store.menuBarSubtitle == "Local Mesh · UDP :49990 · 00:00:42")
         #expect(store.underlayLabel == "UDP :49990")
 
         // Also check IPv4 and unbracketed bare IPv6 edge cases.
@@ -2459,7 +2459,7 @@ struct SysxHardeningTests {
         await store2.waitForPendingOperations()
 
         #expect(store2.engineMode == .liveLocal)
-        #expect(store2.extensionStatusLabel == "Live Mesh (no utun)")
+        #expect(store2.extensionStatusLabel == "Local Mesh (no utun)")
         #expect(store2.backgroundExtensionStatus == .disconnected)
         disconnectedController.simulateStatusChange(.connected)
         #expect(store2.engineMode == .liveLocal)
@@ -2524,6 +2524,54 @@ struct SysxHardeningTests {
         #expect(store.posture.interfaceName == "utun12")
         #expect(store.posture.interfaceModeLabel == "utun12 (System Ext)")
         #expect(backend.operations.contains("stop"))
+        await store.shutdownAsync()
+    }
+
+    @Test("EngineMode labels and toolbar/sidebar status strings match egui Local Mesh parity")
+    @MainActor
+    func engineModeLabelsAndToolbarStatusParity() async {
+        // Mode menu titles & short labels align with egui desktop (`c4a4151`)
+        #expect(EngineMode.liveLocal.title == "Local Mesh (In-Process)")
+        #expect(EngineMode.liveLocal.shortLabel == "Local Mesh")
+        #expect(EngineMode.systemExtension.shortLabel == "System Extension")
+        #expect(EngineMode.preview.shortLabel == "Demo Scenarios")
+
+        let backend = RecordingBackend(snapshotJson: makeStubSnapshotJson(listenAddr: "[::]:47620"))
+        let store = VpnStore(
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { _ in backend },
+            autoDetectSystemExtension: false
+        )
+        await store.waitForPendingOperations()
+
+        // Connected Local Mesh status strings (single unambiguous status pill + honest no-utun footer)
+        #expect(store.windowStatusLabel == "Online · Local Mesh")
+        #expect(store.extensionStatusLabel == "Local Mesh (no utun)")
+        #expect(store.menuBarSubtitle == "Local Mesh · UDP :47620 · 00:00:42")
+        #expect(store.diagnosticsBundle.contains("Local Mesh") || store.diagnosticsBundle == "stub-diagnostics")
+        #expect(!store.windowStatusLabel.localizedCaseInsensitiveContains("protected"))
+        #expect(!store.windowStatusLabel.contains("Live Mesh"))
+        #expect(!store.extensionStatusLabel.contains("Live Mesh"))
+        #expect(!store.menuBarSubtitle.contains("Live Mesh"))
+
+        // Heartbeat tick polls backend directly without a separate paused-stream toggle
+        let snapshotsBeforeTick = backend.operations.filter { $0 == "snapshotJson" }.count
+        store.heartbeatTick()
+        await store.waitForPendingOperations()
+        let snapshotsAfterTick = backend.operations.filter { $0 == "snapshotJson" }.count
+        #expect(snapshotsAfterTick > snapshotsBeforeTick)
+
+        // Disconnected state reflects honest offline/stopped labels
+        backend.snapshotJsonValue = makeStubSnapshotJson(running: false, listenAddr: "[::]:47620")
+        store.toggleVpn()
+        await store.waitForPendingOperations()
+        #expect(backend.operations.contains("stop"))
+        #expect(!store.vpnEnabled)
+        #expect(store.windowStatusLabel == "Offline")
+        #expect(store.extensionStatusLabel == "Local Mesh Stopped")
+        #expect(store.menuBarSubtitle == "Local Mesh stopped")
+
         await store.shutdownAsync()
     }
 }

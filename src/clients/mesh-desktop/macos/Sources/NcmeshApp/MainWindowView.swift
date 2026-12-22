@@ -19,9 +19,8 @@ struct MainWindowView: View {
         .navigationSubtitle(store.localIdentity.hostname)
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
-                connectDisconnectButton
-                liveStreamButton
                 modeAndScenarioMenu
+                connectDisconnectButton
                 SemanticPill(
                     text: store.windowStatusLabel,
                     tone: store.connectionStatusTone,
@@ -168,23 +167,6 @@ struct MainWindowView: View {
         }
     }
 
-    private var liveStreamButton: some View {
-        Button {
-            store.toggleLiveStream()
-        } label: {
-            SemanticPill(
-                text: store.isLiveStreamEnabled ? "Live" : "Paused",
-                tone: store.isLiveStreamEnabled ? .ok : .neutral,
-                showDot: true,
-                isPulsing: store.isLiveStreamEnabled && store.vpnEnabled,
-                horizontalPadding: 10,
-                verticalPadding: 4
-            )
-        }
-        .buttonStyle(.plain)
-        .help(store.isLiveStreamEnabled ? "Pause live telemetry updates" : "Resume live telemetry updates")
-    }
-
     private var modeAndScenarioMenu: some View {
         Menu {
             Section("Engine") {
@@ -315,7 +297,7 @@ struct MainWindowView: View {
                 }
                 .buttonStyle(SecondaryActionButtonStyle(compact: true))
             }
-            Button("Return to Live Mesh") {
+            Button("Return to Local Mesh") {
                 store.setEngineMode(.liveLocal)
             }
             .buttonStyle(PrimaryActionButtonStyle(compact: true))
@@ -328,7 +310,7 @@ struct MainWindowView: View {
     private var backgroundExtensionBanner: some View {
         HStack(spacing: DS.space12) {
             StatusDotView(tone: .ok, size: 8)
-            Text("System Extension (utun) is connected in the background while Dashboard is viewing Live Mesh.")
+            Text("System Extension (utun) is connected in the background while Dashboard is viewing Local Mesh.")
                 .font(DS.Typography.meta)
                 .foregroundStyle(DS.Colors.primaryText)
                 .lineLimit(2)

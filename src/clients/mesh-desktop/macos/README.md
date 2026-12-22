@@ -23,7 +23,7 @@ and `ncmesh` (`src/shared/mesh/` is untouched).
 ## Runtime Modes
 
 - **System Extension** — Connects to `MeshTunnelExtension` (`ncmesh Mesh VPN`), routing `utunN` L3 packets and `*.mesh` split DNS through the macOS kernel. On launch, the app automatically attaches to System Extension mode if `ncmesh Mesh VPN` is already connecting or connected.
-- **Live Mesh** — Runs `ncmesh-vpn-core` in-process (off `@MainActor` via `LiveEngineActor`) with real `ncmesh` UDP/TCP sessions, relay probing, and peer pairing without requiring a signed System Extension.
+- **Local Mesh** — Runs `ncmesh-vpn-core` in-process (off `@MainActor` via `LiveEngineActor`) with real `ncmesh` UDP/TCP sessions, relay probing, and peer pairing without requiring a signed System Extension.
 - **Preview Scenarios** — Deterministic offline scenarios for UI development and testing.
 
 ## Automatic Address-Space Selection & Coexistence
@@ -54,7 +54,7 @@ interface, route-probe source, and every skipped conflict are reported in **Tunn
 Requires macOS 14+ (tested on macOS 15 ARM64), Rust 1.99+, Xcode 16+ / Swift 6,
 and `xcodegen` (for signed System Extension builds).
 
-### Unsigned local app (`Live Mesh` & `Preview Scenarios`)
+### Unsigned local app (`Local Mesh` & `Preview Scenarios`)
 
 ```sh
 cd src/clients/mesh-desktop/macos

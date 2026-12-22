@@ -6,7 +6,6 @@ import SwiftUI
 struct HopTopologyView: View {
     let peer: PeerItem
     let vpnEnabled: Bool
-    let isLiveStreamEnabled: Bool
     let selectedHopIndex: Int?
     let onSelectHop: (Int?) -> Void
 
@@ -18,8 +17,7 @@ struct HopTopologyView: View {
     private let nodeHeight: CGFloat = 60
 
     private var shouldAnimateFlow: Bool {
-        isLiveStreamEnabled
-            && vpnEnabled
+        vpnEnabled
             && !peer.edges.isEmpty
             && !reduceMotion
             && controlActiveState == .key
