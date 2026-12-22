@@ -1,25 +1,30 @@
-//! The five main workspace views mirroring macOS `NcmeshApp`:
-//! 1. Peers & Paths (peer list, inspector, hop topology, sparklines, ping/reprobe/rename/remove/exit)
-//! 2. Relays (UDP/TCP relays, health/RTT/loss, add/remove/restore defaults)
-//! 3. Pair & Share (live redacted URI preview, pair button, share URI toggles, cached QR)
-//! 4. Live Events (filterable real-time ring buffer)
-//! 5. Tunnel & Security (interface/netlink provenance, auto-shift notices, policy toggles, diagnostics)
+//! The five main workspace views with macOS SwiftUI parity:
+//! 1. Peers & Paths (`PeersView.swift`)
+//! 2. Relays (`RelaysView.swift`)
+//! 3. Pair & Share (`PairShareView.swift`)
+//! 4. Live Events (`LiveEventsView.swift`)
+//! 5. Tunnel & Security (`TunnelSecurityView.swift`)
 
-use eframe::egui::{self, CornerRadius, RichText, TextEdit};
+use std::time::Instant;
+
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, TextEdit, Vec2};
 use ncmesh_vpn_core::{UriPreview, VpnSettings};
 
 use crate::backend::{BackendCommand, BackendHandle};
 use crate::model::{
-    BackendState, EventFilter, RuntimeMode, SemanticTone, format_bytes, format_uptime,
+    BackendState, EventFilter, MainTab, PeerSnapshot, RuntimeMode, SemanticTone, format_bytes,
+    format_uptime,
 };
-use crate::settings::DesktopUiSettings;
+use crate::settings::{DesktopUiSettings, ThemeColors};
 use crate::widgets::{
-    QrTextureCache, eyebrow, hop_topology_strip, kpi_card, parse_tone, semantic_pill, sparkline,
+    QrTextureCache, copy_button, dual_telemetry_chart, eyebrow, hairline, hairline_card,
+    hop_topology_strip, parse_tone, primary_button, progress_bar, secondary_button, semantic_pill,
     tone_color,
 };
 
-/// Mutable UI-only form & selection state kept local to the `eframe` render thread.
+/// Mutable UI-only form, filter, and copy-feedback state kept local to the render thread.
 pub struct UiViewState {
+    pub peer_search_query: String,
     pub selected_peer_id: Option<String>,
     pub rename_peer_id: Option<String>,
     pub rename_input: String,
@@ -37,11 +42,16 @@ pub struct UiViewState {
     pub qr_cache: QrTextureCache,
 
     pub event_filter: EventFilter,
+
+    pub copied_share_at: Option<Instant>,
+    pub copied_peer_ipv6_at: Option<Instant>,
+    pub copied_diag_at: Option<Instant>,
 }
 
 impl Default for UiViewState {
     fn default() -> Self {
         Self {
+            peer_search_query: String::new(),
             selected_peer_id: None,
             rename_peer_id: None,
             rename_input: String::new(),
@@ -56,143 +66,79 @@ impl Default for UiViewState {
             share_include_direct: false,
             qr_cache: QrTextureCache::default(),
             event_filter: EventFilter::All,
+            copied_share_at: None,
+            copied_peer_ipv6_at: None,
+            copied_diag_at: None,
         }
     }
 }
 
-/// 1. Peers & Paths View
+// MARK: - 1. Peers & Paths View
+
+#[allow(clippy::too_many_arguments)]
 pub fn show_peers_view(
     ui: &mut egui::Ui,
     state: &BackendState,
     view: &mut UiViewState,
+    selected_tab: &mut MainTab,
     backend: &BackendHandle,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let layout = settings.layout();
     let typo = settings.typography();
     let snap = &state.snapshot;
 
-    // Header
+    // Header: Peers + Filter peers… + Wake + "+ Pair" primary CTA
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new("Peers & Paths")
-                    .size(typo.section_title())
-                    .strong(),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} · {}",
-                    snap.local.fqdn, snap.local.overlay_ipv6, snap.local.cgnat_ipv4
-                ))
-                .size(typo.meta())
-                .monospace()
-                .weak(),
-            );
-        });
+        ui.label(
+            RichText::new("Peers")
+                .size(typo.section_title())
+                .strong()
+                .color(theme.primary_text),
+        );
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Wake / Re-probe").clicked() {
+            if primary_button(ui, "+ Pair", true, false, theme, settings).clicked() {
+                *selected_tab = MainTab::PairShare;
+            }
+            if secondary_button(ui, "Wake", snap.running, true, theme, settings)
+                .on_hover_text("Trigger OS wake / re-probe active circuits")
+                .clicked()
+            {
                 backend.send(BackendCommand::NotifyWake);
+            }
+            if !snap.peers.is_empty() {
+                ui.add(
+                    TextEdit::singleline(&mut view.peer_search_query)
+                        .desired_width(180.0)
+                        .hint_text("Filter peers…"),
+                );
             }
         });
     });
 
     ui.add_space(layout.space_md());
 
-    // Hero KPI Strip (strictly real snapshot values)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = layout.space_md();
-        kpi_card(
-            ui,
-            "Peers Online",
-            &format!(
-                "{} / {}",
-                snap.metrics.peers_online, snap.metrics.peers_total
-            ),
-            Some(&format!(
-                "{} direct · {} relayed",
-                snap.metrics.direct_peers,
-                snap.metrics.relayed_peers + snap.metrics.tcp_relayed_peers
-            )),
-            Some(if snap.metrics.peers_online > 0 {
-                SemanticTone::Ok
-            } else {
-                SemanticTone::Neutral
-            }),
-            settings,
-        );
-        kpi_card(
-            ui,
-            "Throughput",
-            &format!(
-                "{:.1} / {:.1} Mbps",
-                snap.metrics.rx_mbps, snap.metrics.tx_mbps
-            ),
-            Some(&format!(
-                "RX {} · TX {}",
-                format_bytes(snap.metrics.rx_bytes_total),
-                format_bytes(snap.metrics.tx_bytes_total)
-            )),
-            None,
-            settings,
-        );
-        kpi_card(
-            ui,
-            "Relays Healthy",
-            &format!(
-                "{} / {}",
-                snap.metrics.healthy_relays, snap.metrics.relays_total
-            ),
-            Some(&format!(
-                "{} UDP · {} TCP/443",
-                snap.metrics.configured_udp_relays, snap.metrics.configured_tcp_relays
-            )),
-            Some(if snap.metrics.healthy_relays > 0 {
-                SemanticTone::Ok
-            } else {
-                SemanticTone::Warn
-            }),
-            settings,
-        );
-        kpi_card(
-            ui,
-            "Uptime",
-            &format_uptime(snap.uptime_sec),
-            Some(&format!(
-                "{} DNS answered",
-                snap.metrics.dns_queries_answered
-            )),
-            None,
-            settings,
-        );
-    });
-
-    ui.add_space(layout.space_lg());
-
     if snap.peers.is_empty() {
-        egui::Frame::group(ui.style())
-            .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-            .inner_margin(egui::Margin::same(layout.space_xl() as i8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("No paired peers yet")
-                        .size(typo.body_row())
-                        .strong(),
-                );
-                ui.add_space(layout.space_xs());
-                ui.label(
-                    RichText::new(
-                        "Open Pair & Share to import a peer's ncmesh:// URI or share yours via QR code.",
-                    )
-                    .size(typo.ui_body())
-                    .weak(),
-                );
-            });
+        show_empty_peers_card(ui, state, view, selected_tab, theme, settings);
         return;
     }
 
-    // Ensure a valid selection exists.
+    // Filtered peer list
+    let query = view.peer_search_query.trim().to_ascii_lowercase();
+    let filtered: Vec<&PeerSnapshot> = snap
+        .peers
+        .iter()
+        .filter(|p| {
+            query.is_empty()
+                || p.name.to_ascii_lowercase().contains(&query)
+                || p.short_id.to_ascii_lowercase().contains(&query)
+                || p.overlay_ipv6.to_ascii_lowercase().contains(&query)
+                || p.transport_label.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+
     if view
         .selected_peer_id
         .as_ref()
@@ -201,86 +147,227 @@ pub fn show_peers_view(
         view.selected_peer_id = snap.peers.first().map(|p| p.id.clone());
     }
 
-    // Peer Table
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_md() as i8))
-        .show(ui, |ui| {
-            eyebrow(ui, "Paired Peers", settings);
-            ui.add_space(layout.space_sm());
-            for peer in &snap.peers {
+    // Clean 5-column Hairline Peers Table (Peer | Transport | RTT | Loss | Throughput)
+    hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
+        // Table Header
+        egui::Frame::new()
+            .fill(theme.table_header_bg)
+            .corner_radius(CornerRadius {
+                nw: layout.table_radius(),
+                ne: layout.table_radius(),
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.allocate_ui(Vec2::new(220.0, 18.0), |ui| {
+                        eyebrow(ui, "Peer", theme, settings);
+                    });
+                    ui.allocate_ui(Vec2::new(150.0, 18.0), |ui| {
+                        eyebrow(ui, "Transport", theme, settings);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui(Vec2::new(156.0, 18.0), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    eyebrow(ui, "Throughput", theme, settings);
+                                },
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new(70.0, 18.0), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    eyebrow(ui, "Loss", theme, settings);
+                                },
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new(78.0, 18.0), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    eyebrow(ui, "RTT", theme, settings);
+                                },
+                            );
+                        });
+                    });
+                });
+            });
+
+        hairline(ui, false, theme);
+
+        if filtered.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(layout.space_lg());
+                ui.label(
+                    RichText::new(format!("No peers match \"{}\".", view.peer_search_query))
+                        .size(typo.ui_body())
+                        .color(theme.secondary_text),
+                );
+                ui.add_space(layout.space_lg());
+            });
+        } else {
+            for (idx, peer) in filtered.iter().enumerate() {
+                if idx > 0 {
+                    hairline(ui, true, theme);
+                }
                 let selected = view.selected_peer_id.as_deref() == Some(peer.id.as_str());
-                let fill = if selected {
-                    let c = settings.palette().primary();
-                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+                let row_bg = if selected {
+                    theme.row_selected
                 } else {
                     Color32::TRANSPARENT
                 };
                 let resp = egui::Frame::new()
-                    .fill(fill)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .fill(row_bg)
+                    .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let st_tone = parse_tone(&peer.status);
-                            let (dot_rect, _) = ui
-                                .allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
+                            ui.set_width(ui.available_width());
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                             ui.painter().circle_filled(
                                 dot_rect.center(),
-                                4.5,
-                                tone_color(st_tone, settings),
+                                4.0,
+                                tone_color(parse_tone(&peer.status), theme),
                             );
+                            ui.add_space(4.0);
 
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&peer.name).size(typo.body_row()).strong(),
-                                    );
-                                    if peer.is_active_exit {
-                                        semantic_pill(
-                                            ui,
-                                            "EXIT NODE",
-                                            SemanticTone::Primary,
-                                            false,
-                                            settings,
+                            ui.allocate_ui(Vec2::new(204.0, 36.0), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&peer.name)
+                                                .size(typo.body_row())
+                                                .strong()
+                                                .color(theme.primary_text),
                                         );
-                                    }
+                                        if peer.is_active_exit {
+                                            semantic_pill(
+                                                ui,
+                                                "EXIT",
+                                                SemanticTone::Primary,
+                                                false,
+                                                theme,
+                                                settings,
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(&peer.short_id)
+                                            .size(typo.eyebrow())
+                                            .monospace()
+                                            .color(theme.secondary_text),
+                                    );
                                 });
-                                ui.label(
-                                    RichText::new(format!("{} · {}", peer.fqdn, peer.overlay_ipv6))
-                                        .size(typo.eyebrow())
-                                        .monospace()
-                                        .weak(),
+                            });
+
+                            ui.allocate_ui(Vec2::new(150.0, 32.0), |ui| {
+                                semantic_pill(
+                                    ui,
+                                    if snap.running {
+                                        &peer.transport_label
+                                    } else {
+                                        "Offline"
+                                    },
+                                    if snap.running {
+                                        parse_tone(&peer.transport_kind)
+                                    } else {
+                                        SemanticTone::Neutral
+                                    },
+                                    false,
+                                    theme,
+                                    settings,
                                 );
                             });
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let rtt_text = peer
-                                        .rtt_ms
-                                        .or(peer.last_ping_rtt_ms)
-                                        .map(|m| format!("{m} ms"))
-                                        .unwrap_or_else(|| "—".to_string());
-                                    ui.label(
-                                        RichText::new(rtt_text)
-                                            .size(typo.ui_body())
-                                            .monospace()
-                                            .strong(),
-                                    );
-                                    semantic_pill(
-                                        ui,
-                                        &peer.transport_label,
-                                        parse_tone(&peer.transport_kind),
-                                        false,
-                                        settings,
-                                    );
+                                    ui.allocate_ui(Vec2::new(156.0, 36.0), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::RIGHT),
+                                            |ui| {
+                                                let mbps =
+                                                    if snap.running && peer.status == "connected" {
+                                                        format!(
+                                                            "↓{:.1} / ↑{:.1}M",
+                                                            peer.rx_mbps, peer.tx_mbps
+                                                        )
+                                                    } else {
+                                                        "—".to_string()
+                                                    };
+                                                ui.label(
+                                                    RichText::new(mbps)
+                                                        .size(typo.ui_body())
+                                                        .monospace()
+                                                        .color(theme.primary_text),
+                                                );
+                                                let total =
+                                                    peer.rx_bytes.saturating_add(peer.tx_bytes);
+                                                if total > 0 || peer.status == "connected" {
+                                                    ui.label(
+                                                        RichText::new(format_bytes(total))
+                                                            .size(typo.eyebrow())
+                                                            .monospace()
+                                                            .color(theme.secondary_text),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.allocate_ui(Vec2::new(70.0, 24.0), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let loss = if snap.running {
+                                                    peer.loss_pct
+                                                        .map(|l| format!("{l:.1}%"))
+                                                        .unwrap_or_else(|| "—".to_string())
+                                                } else {
+                                                    "—".to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(loss)
+                                                        .size(typo.ui_body())
+                                                        .monospace()
+                                                        .color(theme.secondary_text),
+                                                );
+                                            },
+                                        );
+                                    });
+
+                                    ui.allocate_ui(Vec2::new(78.0, 24.0), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let rtt = if snap.running {
+                                                    peer.rtt_ms
+                                                        .or(peer.last_ping_rtt_ms)
+                                                        .map(|m| format!("{m} ms"))
+                                                        .unwrap_or_else(|| "—".to_string())
+                                                } else {
+                                                    "—".to_string()
+                                                };
+                                                ui.label(
+                                                    RichText::new(rtt)
+                                                        .size(typo.ui_body())
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(theme.primary_text),
+                                                );
+                                            },
+                                        );
+                                    });
                                 },
                             );
                         });
                     })
                     .response
-                    .interact(egui::Sense::click());
+                    .interact(Sense::click());
 
                 if resp.clicked() {
                     view.selected_peer_id = Some(peer.id.clone());
@@ -288,9 +375,8 @@ pub fn show_peers_view(
                     view.confirm_remove_peer_id = None;
                 }
             }
-        });
-
-    ui.add_space(layout.space_lg());
+        }
+    });
 
     // Selected Peer Inspector
     let Some(peer) = snap
@@ -301,416 +387,1016 @@ pub fn show_peers_view(
         return;
     };
 
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} ({})", peer.name, peer.short_id))
-                            .size(typo.section_title())
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "IPv6 {} · IPv4 {} · Role {} · Floor {}",
-                            peer.overlay_ipv6, peer.cgnat_ipv4, peer.role, peer.floor
-                        ))
-                        .size(typo.meta())
-                        .monospace()
-                        .weak(),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Ping").clicked() {
-                        backend.send(BackendCommand::PingPeer(peer.id.clone()));
-                    }
-                    if ui.button("Re-probe").clicked() {
-                        backend.send(BackendCommand::ReprobePeer(peer.id.clone()));
-                    }
-                    if peer.is_active_exit {
-                        if ui.button("Clear Exit Node").clicked() {
-                            backend.send(BackendCommand::SetExitNode(None));
-                        }
-                    } else if peer.can_exit && ui.button("Use as Exit Node").clicked() {
-                        backend.send(BackendCommand::SetExitNode(Some(peer.id.clone())));
-                    }
-                });
-            });
-
-            ui.add_space(layout.space_md());
-            eyebrow(ui, "Active Route Topology", settings);
-            ui.add_space(layout.space_xs());
-            hop_topology_strip(ui, &peer.hops, &peer.edges, settings);
-
-            ui.add_space(layout.space_md());
-            ui.columns(2, |cols| {
-                sparkline(
-                    &mut cols[0],
-                    "Latency History",
-                    "ms",
-                    &peer.history_rtt,
-                    SemanticTone::Primary,
-                    settings,
-                );
-                sparkline(
-                    &mut cols[1],
-                    "Throughput History",
-                    "Mbps",
-                    &peer.history_mbps,
-                    SemanticTone::Ok,
-                    settings,
-                );
-            });
-
-            ui.add_space(layout.space_md());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "RX {} ({} pkts) · TX {} ({} pkts) · Rekeys {} · Migrations {} · Spoof drops {}",
-                        format_bytes(peer.rx_bytes),
-                        peer.rx_packets,
-                        format_bytes(peer.tx_bytes),
-                        peer.tx_packets,
-                        peer.rekeys_total,
-                        peer.migrations_total,
-                        peer.spoof_drops,
-                    ))
-                    .size(typo.meta())
-                    .monospace()
-                    .weak(),
-                );
-            });
-
-            ui.add_space(layout.space_md());
-            ui.separator();
-            ui.add_space(layout.space_sm());
-
-            // Peer Management Controls (Exit Auth, Rename, Remove)
-            ui.horizontal_wrapped(|ui| {
-                let mut can_exit = peer.can_exit;
-                if ui
-                    .checkbox(&mut can_exit, "Authorize as Exit Node (anti-spoof allow)")
-                    .changed()
-                {
-                    backend.send(BackendCommand::SetPeerExitAllowed {
-                        peer_id: peer.id.clone(),
-                        allowed: can_exit,
-                    });
-                }
-
-                ui.add_space(layout.space_md());
-
-                if view.rename_peer_id.as_deref() == Some(peer.id.as_str()) {
-                    ui.add(
-                        TextEdit::singleline(&mut view.rename_input)
-                            .desired_width(180.0)
-                            .hint_text("new-peer-name"),
-                    );
-                    if ui.button("Save Name").clicked() && !view.rename_input.trim().is_empty() {
-                        backend.send(BackendCommand::RenamePeer {
-                            peer_id: peer.id.clone(),
-                            new_name: view.rename_input.trim().to_string(),
-                        });
-                        view.rename_peer_id = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        view.rename_peer_id = None;
-                    }
-                } else if ui.button("Rename…").clicked() {
-                    view.rename_peer_id = Some(peer.id.clone());
-                    view.rename_input = peer.name.clone();
-                }
-
-                if view.confirm_remove_peer_id.as_deref() == Some(peer.id.as_str()) {
-                    if ui
-                        .button(
-                            RichText::new("Confirm Remove")
-                                .color(settings.palette().error())
-                                .strong(),
-                        )
-                        .clicked()
-                    {
-                        backend.send(BackendCommand::RemovePeer(peer.id.clone()));
-                        view.confirm_remove_peer_id = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        view.confirm_remove_peer_id = None;
-                    }
-                } else if ui.button("Remove Peer").clicked() {
-                    view.confirm_remove_peer_id = Some(peer.id.clone());
-                }
-            });
-        });
+    ui.add_space(layout.space_xl());
+    hairline(ui, false, theme);
+    ui.add_space(layout.space_lg());
+    show_peer_inspector(ui, peer, snap.running, view, backend, theme, settings);
 }
 
-/// 2. Relays View
-pub fn show_relays_view(
+fn show_empty_peers_card(
     ui: &mut egui::Ui,
     state: &BackendState,
     view: &mut UiViewState,
-    backend: &BackendHandle,
+    selected_tab: &mut MainTab,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let layout = settings.layout();
     let typo = settings.typography();
     let snap = &state.snapshot;
 
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new("Relays").size(typo.section_title()).strong());
-            ui.label(
-                RichText::new(
-                    "Tier-2 UDP (QUIC-shaped) & Tier-3 TCP/443 (TLS 1.3-shaped) operator and custom relays",
-                )
-                .size(typo.meta())
-                .weak(),
-            );
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Restore Defaults").clicked() {
-                backend.send(BackendCommand::RestoreDefaultRelays);
-            }
-        });
-    });
-
-    ui.add_space(layout.space_md());
-
-    // Add Relay Form
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_md() as i8))
-        .show(ui, |ui| {
-            eyebrow(ui, "Add Relay Endpoint", settings);
-            ui.add_space(layout.space_xs());
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut view.new_relay_input)
-                        .desired_width(340.0)
-                        .hint_text("relay.example.org:443 or 203.0.113.10:443"),
+    hairline_card(ui, theme, settings, Margin::same(24), |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.0,
+                        tone_color(state.connection_tone(), theme),
+                    );
+                    let heading = if snap.running {
+                        "This Host is Online"
+                    } else {
+                        "Mesh Engine Offline"
+                    };
+                    ui.label(
+                        RichText::new(heading)
+                            .size(typo.body_row())
+                            .strong()
+                            .color(theme.primary_text),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "No peers paired yet. Copy this host's pairing URI to share with another node, or paste a peer's ncmesh:// URI to connect.",
+                    )
+                    .size(typo.ui_body())
+                    .color(theme.secondary_text),
                 );
-                ui.selectable_value(&mut view.new_relay_is_tcp, false, "UDP");
-                ui.selectable_value(&mut view.new_relay_is_tcp, true, "TCP/443");
-                if ui.button("Add Relay").clicked() && !view.new_relay_input.trim().is_empty() {
-                    backend.send(BackendCommand::AddRelay {
-                        address: view.new_relay_input.trim().to_string(),
-                        is_tcp: view.new_relay_is_tcp,
-                    });
-                    view.new_relay_input.clear();
-                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                semantic_pill(
+                    ui,
+                    state.mode.short_label(),
+                    if snap.running {
+                        SemanticTone::Ok
+                    } else {
+                        SemanticTone::Neutral
+                    },
+                    false,
+                    theme,
+                    settings,
+                );
             });
         });
 
-    ui.add_space(layout.space_lg());
+        ui.add_space(layout.space_lg());
+        hairline(ui, true, theme);
+        ui.add_space(layout.space_md());
 
-    // Relay List
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_md() as i8))
-        .show(ui, |ui| {
-            eyebrow(
+        // 4-Column Architectural Identity Strip (matching macOS emptyPeersStateView)
+        ui.columns(4, |cols| {
+            identity_cell(&mut cols[0], "Node FQDN", &snap.local.fqdn, theme, settings);
+            identity_cell(
+                &mut cols[1],
+                "Short ID",
+                &snap.local.short_id,
+                theme,
+                settings,
+            );
+            identity_cell(
+                &mut cols[2],
+                "Overlay IPv6",
+                &snap.local.overlay_ipv6,
+                theme,
+                settings,
+            );
+            identity_cell(
+                &mut cols[3],
+                "UDP Listen",
+                &snap.local.listen_addr,
+                theme,
+                settings,
+            );
+        });
+
+        ui.add_space(layout.space_md());
+        hairline(ui, true, theme);
+        ui.add_space(layout.space_lg());
+
+        ui.horizontal(|ui| {
+            let share = state.share_uri.as_deref().unwrap_or("");
+            copy_button(
                 ui,
-                &format!("Configured Relays ({})", snap.relays.len()),
+                "Copy My Pairing URI",
+                share,
+                &mut view.copied_share_at,
+                false,
+                false,
+                theme,
                 settings,
             );
             ui.add_space(layout.space_sm());
-            if snap.relays.is_empty() {
-                ui.label(
-                    RichText::new("No relays configured.")
-                        .size(typo.ui_body())
-                        .weak(),
-                );
-            } else {
-                for relay in &snap.relays {
-                    ui.horizontal(|ui| {
-                        semantic_pill(
-                            ui,
-                            &relay.status.to_uppercase(),
-                            parse_tone(&relay.status),
-                            true,
-                            settings,
-                        );
-                        semantic_pill(
-                            ui,
-                            &relay.proto,
-                            if relay.proto == "TCP" {
-                                SemanticTone::Warn
-                            } else {
-                                SemanticTone::Primary
-                            },
-                            false,
-                            settings,
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&relay.addr)
-                                    .size(typo.body_row())
-                                    .monospace()
-                                    .strong(),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · IPs: {}",
-                                    relay.scope,
-                                    if relay.ips.is_empty() {
-                                        "resolving…"
-                                    } else {
-                                        &relay.ips
-                                    }
-                                ))
-                                .size(typo.eyebrow())
-                                .monospace()
-                                .weak(),
-                            );
-                        });
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Remove").clicked() {
-                                backend.send(BackendCommand::RemoveRelay {
-                                    address: relay.addr.clone(),
-                                    is_tcp: relay.proto.eq_ignore_ascii_case("tcp"),
-                                });
-                            }
-                            let rtt = relay
-                                .rtt_ms
-                                .map(|m| format!("{m} ms · {:.1}% loss", relay.loss_pct))
-                                .unwrap_or_else(|| "probing…".to_string());
-                            ui.label(RichText::new(rtt).size(typo.meta()).monospace().weak());
-                        });
-                    });
-                    ui.separator();
-                }
+            if primary_button(ui, "+ Pair a Peer", true, false, theme, settings).clicked() {
+                *selected_tab = MainTab::PairShare;
             }
         });
+    });
 }
 
-/// 3. Pair & Share View
-pub fn show_pair_share_view(
+fn identity_cell(
     ui: &mut egui::Ui,
-    state: &BackendState,
+    label: &str,
+    value: &str,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    eyebrow(ui, label, theme, settings);
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(if value.is_empty() { "—" } else { value })
+            .size(settings.typography().ui_body())
+            .monospace()
+            .strong()
+            .color(theme.primary_text),
+    );
+}
+
+fn show_peer_inspector(
+    ui: &mut egui::Ui,
+    peer: &PeerSnapshot,
+    vpn_running: bool,
     view: &mut UiViewState,
     backend: &BackendHandle,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let layout = settings.layout();
     let typo = settings.typography();
 
+    // Inspector Header (Identity + Action Buttons)
+    ui.horizontal_wrapped(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+        ui.painter().circle_filled(
+            dot_rect.center(),
+            4.0,
+            tone_color(parse_tone(&peer.status), theme),
+        );
+        ui.label(
+            RichText::new(&peer.name)
+                .size(typo.section_title())
+                .strong()
+                .color(theme.primary_text),
+        );
+        semantic_pill(
+            ui,
+            if vpn_running {
+                &peer.transport_label
+            } else {
+                "Offline"
+            },
+            if vpn_running {
+                parse_tone(&peer.transport_kind)
+            } else {
+                SemanticTone::Neutral
+            },
+            false,
+            theme,
+            settings,
+        );
+        ui.label(
+            RichText::new(format!("{} · floor #{}", peer.role, peer.floor))
+                .size(typo.meta())
+                .monospace()
+                .color(theme.secondary_text),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if view.confirm_remove_peer_id.as_deref() == Some(peer.id.as_str()) {
+                if secondary_button(ui, "Cancel", true, true, theme, settings).clicked() {
+                    view.confirm_remove_peer_id = None;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Confirm Remove")
+                                .size(typo.meta())
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme.error)
+                        .corner_radius(CornerRadius::same(layout.control_radius()))
+                        .min_size(Vec2::new(0.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    backend.send(BackendCommand::RemovePeer(peer.id.clone()));
+                    view.confirm_remove_peer_id = None;
+                }
+            } else if secondary_button(ui, "Remove", true, true, theme, settings).clicked() {
+                view.confirm_remove_peer_id = Some(peer.id.clone());
+            }
+
+            if secondary_button(ui, "Rename…", true, true, theme, settings).clicked() {
+                view.rename_peer_id = Some(peer.id.clone());
+                view.rename_input = peer.name.clone();
+            }
+
+            if peer.is_active_exit {
+                if secondary_button(ui, "Clear Exit", true, true, theme, settings).clicked() {
+                    backend.send(BackendCommand::SetExitNode(None));
+                }
+            } else if peer.can_exit
+                && secondary_button(ui, "Use as Exit", vpn_running, true, theme, settings).clicked()
+            {
+                backend.send(BackendCommand::SetExitNode(Some(peer.id.clone())));
+            }
+
+            if secondary_button(ui, "Re-Probe", vpn_running, true, theme, settings).clicked() {
+                backend.send(BackendCommand::ReprobePeer(peer.id.clone()));
+            }
+            if secondary_button(ui, "Ping", vpn_running, true, theme, settings).clicked() {
+                backend.send(BackendCommand::PingPeer(peer.id.clone()));
+            }
+            copy_button(
+                ui,
+                "Copy IPv6",
+                &peer.overlay_ipv6,
+                &mut view.copied_peer_ipv6_at,
+                false,
+                false,
+                theme,
+                settings,
+            );
+        });
+    });
+
+    if !peer.note.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(&peer.note)
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+        );
+    }
+
+    // Inline Rename Bar when triggered
+    if view.rename_peer_id.as_deref() == Some(peer.id.as_str()) {
+        ui.add_space(layout.space_sm());
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                TextEdit::singleline(&mut view.rename_input)
+                    .desired_width(220.0)
+                    .hint_text("new-peer-name"),
+            );
+            let submit = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || primary_button(
+                    ui,
+                    "Save Name",
+                    !view.rename_input.trim().is_empty(),
+                    false,
+                    theme,
+                    settings,
+                )
+                .clicked();
+            if submit && !view.rename_input.trim().is_empty() {
+                backend.send(BackendCommand::RenamePeer {
+                    peer_id: peer.id.clone(),
+                    new_name: view.rename_input.trim().to_string(),
+                });
+                view.rename_peer_id = None;
+            }
+            if secondary_button(ui, "Cancel", true, true, theme, settings).clicked() {
+                view.rename_peer_id = None;
+            }
+        });
+    }
+
+    ui.add_space(layout.space_lg());
+
+    // 2-Row × 4-Column Architectural Hairline Stats Grid (matching macOS peerStatsGrid)
+    hairline_card(ui, theme, settings, Margin::same(16), |ui| {
+        ui.columns(4, |cols| {
+            let rtt_val = peer
+                .rtt_ms
+                .or(peer.last_ping_rtt_ms)
+                .map(|m| format!("{m} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let rtt_sub = match (peer.rtt_min_ms, peer.rtt_max_ms) {
+                (Some(lo), Some(hi)) => format!("min {lo} · max {hi} ms"),
+                _ => "probing".to_string(),
+            };
+            stat_cell(&mut cols[0], "RTT", &rtt_val, &rtt_sub, theme, settings);
+
+            let jitter_val = peer
+                .jitter_ms
+                .map(|j| format!("{j:.1} ms"))
+                .unwrap_or_else(|| "—".to_string());
+            let loss_sub = peer
+                .loss_pct
+                .map(|l| format!("loss {l:.1}%"))
+                .unwrap_or_else(|| "loss —".to_string());
+            stat_cell(
+                &mut cols[1],
+                "Jitter / Loss",
+                &jitter_val,
+                &loss_sub,
+                theme,
+                settings,
+            );
+
+            let tp_val = format!("↓{:.1} / ↑{:.1} Mbps", peer.rx_mbps, peer.tx_mbps);
+            let tp_sub = format!("{} rx · {} tx pkts", peer.rx_packets, peer.tx_packets);
+            stat_cell(
+                &mut cols[2],
+                "Throughput",
+                &tp_val,
+                &tp_sub,
+                theme,
+                settings,
+            );
+
+            let bytes_val = format_bytes(peer.rx_bytes.saturating_add(peer.tx_bytes));
+            let bytes_sub = format!(
+                "↓{} · ↑{}",
+                format_bytes(peer.rx_bytes),
+                format_bytes(peer.tx_bytes)
+            );
+            stat_cell(
+                &mut cols[3],
+                "Transferred",
+                &bytes_val,
+                &bytes_sub,
+                theme,
+                settings,
+            );
+        });
+
+        ui.add_space(layout.space_md());
+        hairline(ui, true, theme);
+        ui.add_space(layout.space_md());
+
+        ui.columns(4, |cols| {
+            stat_cell(
+                &mut cols[0],
+                "Session Uptime",
+                &format_uptime(peer.session_uptime_sec),
+                &format!("{} reconnects", peer.reconnects_total),
+                theme,
+                settings,
+            );
+            stat_cell(
+                &mut cols[1],
+                "Rekeys / Moves",
+                &format!("{} / {}", peer.rekeys_total, peer.migrations_total),
+                "ML-KEM-1024",
+                theme,
+                settings,
+            );
+            stat_cell(
+                &mut cols[2],
+                "L3 Anti-Spoof",
+                &format!("{} drops", peer.spoof_drops),
+                &format!("{} non-IP · {} tx drops", peer.non_ip_drops, peer.tx_drops),
+                theme,
+                settings,
+            );
+            stat_cell(
+                &mut cols[3],
+                "Endpoint",
+                peer.endpoint.as_deref().unwrap_or("—"),
+                &format!("{} hop(s)", peer.hop_count),
+                theme,
+                settings,
+            );
+        });
+    });
+
+    ui.add_space(layout.space_lg());
+
+    // Active Route Trace
+    eyebrow(ui, "Active Route Trace", theme, settings);
+    ui.add_space(layout.space_sm());
+    hop_topology_strip(ui, &peer.hops, &peer.edges, theme, settings);
+
+    ui.add_space(layout.space_lg());
+    hairline(ui, true, theme);
+    ui.add_space(layout.space_lg());
+
+    // 2-Column: Live Dual-Series Telemetry Chart + Path Score Comparison Table
+    ui.columns(2, |cols| {
+        cols[0].horizontal(|ui| {
+            eyebrow(ui, "Live Telemetry", theme, settings);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "● ↓{:.1} / ↑{:.1} Mbps",
+                        peer.rx_mbps, peer.tx_mbps
+                    ))
+                    .size(typo.eyebrow())
+                    .monospace()
+                    .color(theme.ok),
+                );
+                ui.add_space(8.0);
+                let rtt_lbl = peer
+                    .rtt_ms
+                    .map(|m| format!("● {m} ms"))
+                    .unwrap_or_else(|| "● — ms".to_string());
+                ui.label(
+                    RichText::new(rtt_lbl)
+                        .size(typo.eyebrow())
+                        .monospace()
+                        .color(theme.relayed),
+                );
+            });
+        });
+        cols[0].add_space(layout.space_sm());
+        dual_telemetry_chart(
+            &mut cols[0],
+            &peer.history_rtt,
+            &peer.history_mbps,
+            theme,
+            settings,
+        );
+
+        cols[1].horizontal(|ui| {
+            eyebrow(
+                ui,
+                if peer.candidates.len() <= 1 {
+                    "Active Path Score"
+                } else {
+                    "Path Score Comparison"
+                },
+                theme,
+                settings,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("RTT + 5ms/loss%")
+                        .size(typo.eyebrow())
+                        .monospace()
+                        .color(theme.secondary_text),
+                );
+            });
+        });
+        cols[1].add_space(layout.space_sm());
+        hairline_card(&mut cols[1], theme, settings, Margin::same(12), |ui| {
+            if peer.candidates.is_empty() {
+                ui.label(
+                    RichText::new("No active path candidates scored yet.")
+                        .size(typo.meta())
+                        .color(theme.secondary_text),
+                );
+            } else {
+                for (i, cand) in peer.candidates.iter().enumerate() {
+                    if i > 0 {
+                        hairline(ui, true, theme);
+                        ui.add_space(6.0);
+                    }
+                    ui.horizontal(|ui| {
+                        let tone = if cand.active {
+                            SemanticTone::Ok
+                        } else {
+                            SemanticTone::Neutral
+                        };
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(r.center(), 3.5, tone_color(tone, theme));
+                        ui.label(
+                            RichText::new(&cand.path)
+                                .size(typo.meta())
+                                .monospace()
+                                .strong()
+                                .color(theme.primary_text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let score = cand
+                                .score_ms
+                                .map(|s| format!("{s:.0} score"))
+                                .unwrap_or_else(|| "—".to_string());
+                            ui.label(
+                                RichText::new(score)
+                                    .size(typo.eyebrow())
+                                    .monospace()
+                                    .color(theme.secondary_text),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+    });
+
+    ui.add_space(layout.space_lg());
+    hairline(ui, true, theme);
+    ui.add_space(layout.space_md());
+
+    // 3-Column Architectural Footer (Overlay IPv6 | CGNAT IPv4 · DNS | Exit Node Allowed/Strict)
+    ui.columns(3, |cols| {
+        identity_cell(
+            &mut cols[0],
+            "Overlay IPv6",
+            &peer.overlay_ipv6,
+            theme,
+            settings,
+        );
+        identity_cell(
+            &mut cols[1],
+            "CGNAT IPv4 · DNS",
+            &format!("{} · {}", peer.cgnat_ipv4, peer.fqdn),
+            theme,
+            settings,
+        );
+        cols[2].horizontal(|ui| {
+            ui.vertical(|ui| {
+                eyebrow(ui, "Exit Node", theme, settings);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(if peer.can_exit {
+                        "Client 0/0 · needs exit NAT"
+                    } else {
+                        "src_ip == peer only"
+                    })
+                    .size(typo.ui_body())
+                    .color(theme.primary_text),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pill_resp = semantic_pill(
+                    ui,
+                    if peer.can_exit { "Allowed" } else { "Strict" },
+                    if peer.can_exit {
+                        SemanticTone::Ok
+                    } else {
+                        SemanticTone::Neutral
+                    },
+                    false,
+                    theme,
+                    settings,
+                )
+                .interact(Sense::click());
+                if pill_resp.clicked() {
+                    backend.send(BackendCommand::SetPeerExitAllowed {
+                        peer_id: peer.id.clone(),
+                        allowed: !peer.can_exit,
+                    });
+                }
+            });
+        });
+    });
+}
+
+fn stat_cell(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    sub: &str,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let typo = settings.typography();
+    eyebrow(ui, label, theme, settings);
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(value)
+            .size(typo.body_row())
+            .monospace()
+            .strong()
+            .color(theme.primary_text),
+    );
+    ui.label(
+        RichText::new(sub)
+            .size(typo.eyebrow())
+            .monospace()
+            .color(theme.secondary_text),
+    );
+}
+
+// MARK: - 2. Relays View
+
+pub fn show_relays_view(
+    ui: &mut egui::Ui,
+    state: &BackendState,
+    view: &mut UiViewState,
+    backend: &BackendHandle,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let layout = settings.layout();
+    let typo = settings.typography();
+    let snap = &state.snapshot;
+
+    // Header + Next DNS refresh countdown + Restore Defaults
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Relays")
+                    .size(typo.section_title())
+                    .strong()
+                    .color(theme.primary_text),
+            );
+            ui.label(
+                RichText::new(
+                    "DNS pools refresh automatically. Peer-scoped relays never learn unrelated peers.",
+                )
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if secondary_button(ui, "Restore Defaults", true, true, theme, settings)
+                .on_hover_text("Restore default mesh.normacore.dev:443 UDP and TCP relays")
+                .clicked()
+            {
+                backend.send(BackendCommand::RestoreDefaultRelays);
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Next DNS refresh in {}s", snap.metrics.dns_refresh_in_sec))
+                    .size(typo.meta())
+                    .monospace()
+                    .color(theme.secondary_text),
+            );
+        });
+    });
+
+    ui.add_space(layout.space_lg());
+
+    // 3-Column Hairline Capacity / Pool Strip (matching RelaysView.capacityStrip)
+    hairline_card(ui, theme, settings, Margin::same(18), |ui| {
+        ui.columns(3, |cols| {
+            let total = snap.metrics.relays_total;
+            cols[0].label(
+                RichText::new("Configured Pool")
+                    .size(typo.ui_body())
+                    .color(theme.secondary_text),
+            );
+            cols[0].add_space(4.0);
+            cols[0].label(
+                RichText::new(format!(
+                    "{} UDP · {} TCP",
+                    snap.metrics.configured_udp_relays, snap.metrics.configured_tcp_relays
+                ))
+                .size(typo.body_row())
+                .monospace()
+                .strong()
+                .color(theme.primary_text),
+            );
+            cols[0].label(
+                RichText::new(format!(
+                    "{total} {}",
+                    if total == 1 { "endpoint" } else { "endpoints" }
+                ))
+                .size(typo.eyebrow())
+                .monospace()
+                .color(theme.secondary_text),
+            );
+
+            let healthy = snap.metrics.healthy_relays;
+            let frac = if total > 0 {
+                healthy as f64 / total as f64
+            } else {
+                0.0
+            };
+            cols[1].horizontal(|ui| {
+                ui.label(
+                    RichText::new("Healthy Relays")
+                        .size(typo.ui_body())
+                        .color(theme.secondary_text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{healthy} / {total} reachable"))
+                            .size(typo.meta())
+                            .monospace()
+                            .strong()
+                            .color(theme.primary_text),
+                    );
+                });
+            });
+            cols[1].add_space(10.0);
+            progress_bar(
+                &mut cols[1],
+                frac,
+                if healthy > 0 { theme.ok } else { theme.neutral },
+                theme,
+            );
+
+            let udp_cap = snap.metrics.per_peer_udp_relay_cap.max(4);
+            let tcp_cap = snap.metrics.per_peer_tcp_relay_cap.max(2);
+            cols[2].label(
+                RichText::new("Split DNS & Caps")
+                    .size(typo.ui_body())
+                    .color(theme.secondary_text),
+            );
+            cols[2].add_space(4.0);
+            cols[2].label(
+                RichText::new(format!(
+                    "{} *.mesh answered",
+                    snap.metrics.dns_queries_answered
+                ))
+                .size(typo.body_row())
+                .monospace()
+                .strong()
+                .color(theme.primary_text),
+            );
+            cols[2].label(
+                RichText::new(format!("{udp_cap} UDP · {tcp_cap} TCP cap"))
+                    .size(typo.eyebrow())
+                    .monospace()
+                    .color(theme.secondary_text),
+            );
+        });
+    });
+
+    ui.add_space(layout.space_lg());
+
+    // Clean Inline Add Relay Bar (Enter submits!)
+    ui.horizontal(|ui| {
+        let input_w = (ui.available_width() - 250.0).max(200.0);
+        let resp = ui.add(
+            TextEdit::singleline(&mut view.new_relay_input)
+                .desired_width(input_w)
+                .font(egui::TextStyle::Monospace)
+                .hint_text("mesh.normacore.dev:443"),
+        );
+        egui::ComboBox::from_id_salt("relay_proto_picker")
+            .selected_text(if view.new_relay_is_tcp {
+                "TCP/443"
+            } else {
+                "UDP"
+            })
+            .width(92.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut view.new_relay_is_tcp, false, "UDP");
+                ui.selectable_value(&mut view.new_relay_is_tcp, true, "TCP/443");
+            });
+        let can_add = !view.new_relay_input.trim().is_empty();
+        let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || primary_button(ui, "Add Relay", can_add, false, theme, settings).clicked();
+        if submit && can_add {
+            backend.send(BackendCommand::AddRelay {
+                address: view.new_relay_input.trim().to_string(),
+                is_tcp: view.new_relay_is_tcp,
+            });
+            view.new_relay_input.clear();
+        }
+    });
+
+    ui.add_space(layout.space_lg());
+
+    // Hairline Relays Table
+    hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
+        egui::Frame::new()
+            .fill(theme.table_header_bg)
+            .corner_radius(CornerRadius {
+                nw: layout.table_radius(),
+                ne: layout.table_radius(),
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_width(ui.available_width());
+                    eyebrow(ui, "Endpoint", theme, settings);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui(Vec2::new(86.0, 18.0), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    eyebrow(ui, "Action", theme, settings);
+                                },
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new(110.0, 18.0), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    eyebrow(ui, "RTT / Loss", theme, settings);
+                                },
+                            );
+                        });
+                        ui.allocate_ui(Vec2::new(180.0, 18.0), |ui| {
+                            eyebrow(ui, "Scope", theme, settings);
+                        });
+                    });
+                });
+            });
+
+        hairline(ui, false, theme);
+
+        if snap.relays.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(layout.space_lg());
+                ui.label(
+                    RichText::new("No relays configured.")
+                        .size(typo.ui_body())
+                        .color(theme.secondary_text),
+                );
+                ui.add_space(layout.space_lg());
+            });
+        } else {
+            for (idx, relay) in snap.relays.iter().enumerate() {
+                if idx > 0 {
+                    hairline(ui, true, theme);
+                }
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_width(ui.available_width());
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                4.0,
+                                tone_color(parse_tone(&relay.status), theme),
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&relay.addr)
+                                            .size(typo.ui_body())
+                                            .monospace()
+                                            .strong()
+                                            .color(theme.primary_text),
+                                    );
+                                    semantic_pill(
+                                        ui,
+                                        &relay.proto,
+                                        if relay.proto.eq_ignore_ascii_case("tcp") {
+                                            SemanticTone::Warn
+                                        } else {
+                                            SemanticTone::Primary
+                                        },
+                                        false,
+                                        theme,
+                                        settings,
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(if relay.ips.is_empty() {
+                                        "resolving…"
+                                    } else {
+                                        &relay.ips
+                                    })
+                                    .size(typo.eyebrow())
+                                    .monospace()
+                                    .color(theme.secondary_text),
+                                );
+                            });
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.allocate_ui(Vec2::new(86.0, 28.0), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if secondary_button(
+                                                    ui, "Remove", true, true, theme, settings,
+                                                )
+                                                .clicked()
+                                                {
+                                                    backend.send(BackendCommand::RemoveRelay {
+                                                        address: relay.addr.clone(),
+                                                        is_tcp: relay
+                                                            .proto
+                                                            .eq_ignore_ascii_case("tcp"),
+                                                    });
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.allocate_ui(Vec2::new(110.0, 34.0), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::RIGHT),
+                                            |ui| {
+                                                let degraded =
+                                                    relay.status.eq_ignore_ascii_case("degraded");
+                                                let rtt = if degraded {
+                                                    "Degraded".to_string()
+                                                } else {
+                                                    relay
+                                                        .rtt_ms
+                                                        .map(|m| format!("{m} ms"))
+                                                        .unwrap_or_else(|| "probing…".to_string())
+                                                };
+                                                ui.label(
+                                                    RichText::new(rtt)
+                                                        .size(typo.ui_body())
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(if degraded {
+                                                            theme.error
+                                                        } else {
+                                                            theme.primary_text
+                                                        }),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{:.1}% loss",
+                                                        relay.loss_pct
+                                                    ))
+                                                    .size(typo.eyebrow())
+                                                    .monospace()
+                                                    .color(theme.secondary_text),
+                                                );
+                                            },
+                                        );
+                                    });
+
+                                    ui.allocate_ui(Vec2::new(180.0, 24.0), |ui| {
+                                        ui.label(
+                                            RichText::new(&relay.scope)
+                                                .size(typo.ui_body())
+                                                .color(theme.secondary_text),
+                                        );
+                                    });
+                                },
+                            );
+                        });
+                    });
+            }
+        }
+    });
+}
+
+// MARK: - 3. Pair & Share View (Share Left, Import Right — exact macOS parity)
+
+pub fn show_pair_share_view(
+    ui: &mut egui::Ui,
+    state: &BackendState,
+    view: &mut UiViewState,
+    backend: &BackendHandle,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let layout = settings.layout();
+    let typo = settings.typography();
+    let snap = &state.snapshot;
+
     ui.label(
         RichText::new("Pair & Share")
             .size(typo.section_title())
-            .strong(),
+            .strong()
+            .color(theme.primary_text),
     );
     ui.label(
-        RichText::new(
-            "Import a peer's ncmesh:// URI or share your permanent private address via QR code.",
-        )
-        .size(typo.meta())
-        .weak(),
+        RichText::new(format!(
+            "Permanent private pairing ({}) without invite slots. Query secrets are redacted from diagnostics.",
+            if snap.version.is_empty() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                snap.version.as_str()
+            }
+        ))
+        .size(typo.ui_body())
+        .color(theme.secondary_text),
     );
-    ui.add_space(layout.space_lg());
+    ui.add_space(layout.space_xl());
 
     ui.columns(2, |cols| {
-        // Left: Import / Pair Peer URI
-        egui::Frame::group(cols[0].style())
-            .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-            .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-            .show(&mut cols[0], |ui| {
-                eyebrow(ui, "Pair a Peer", settings);
-                ui.add_space(layout.space_sm());
-                ui.add(
-                    TextEdit::multiline(&mut view.pair_uri_input)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("ncmesh://..."),
-                );
-
-                // Re-parse redacted URI preview ONLY when text changes (cached outside body).
-                if view.cached_preview_raw != view.pair_uri_input {
-                    view.cached_preview_raw = view.pair_uri_input.clone();
-                    let trimmed = view.pair_uri_input.trim();
-                    if trimmed.is_empty()
-                        || trimmed.len() > settings.runtime().max_uri_input_bytes()
-                    {
-                        view.cached_preview = None;
-                    } else {
-                        view.cached_preview =
-                            Some(UriPreview::parse(trimmed, &VpnSettings::default()));
-                    }
-                }
-
-                ui.add_space(layout.space_sm());
-                if let Some(ref preview) = view.cached_preview {
-                    if preview.valid {
-                        semantic_pill(
-                            ui,
-                            if preview.is_permanent_private {
-                                "Valid Permanent Private URI"
-                            } else {
-                                "Valid Public Node URI"
-                            },
-                            SemanticTone::Ok,
-                            true,
-                            settings,
-                        );
-                        ui.add_space(layout.space_xs());
-                        ui.label(
-                            RichText::new(format!("Redacted: {}", preview.redacted_uri))
-                                .size(typo.eyebrow())
-                                .monospace()
-                                .weak(),
-                        );
-                        if let Some(ref v6) = preview.overlay_ipv6 {
-                            let v4 = preview.cgnat_ipv4.as_deref().unwrap_or("—");
-                            ui.label(
-                                RichText::new(format!("Peer IPv6: {v6} · IPv4: {v4}"))
-                                    .size(typo.eyebrow())
-                                    .monospace()
-                                    .weak(),
-                            );
-                        }
-                    } else if let Some(ref err) = preview.error {
-                        semantic_pill(ui, err, SemanticTone::Error, false, settings);
-                    }
-                }
-
-                ui.add_space(layout.space_md());
-                let can_pair = view.cached_preview.as_ref().is_some_and(|p| p.valid);
-                if ui
-                    .add_enabled(can_pair, egui::Button::new("Pair Peer"))
-                    .clicked()
-                {
-                    backend.send(BackendCommand::PairUri(
-                        view.pair_uri_input.trim().to_string(),
-                    ));
-                    view.pair_uri_input.clear();
-                    view.cached_preview_raw.clear();
-                    view.cached_preview = None;
-                }
+        // LEFT: Share This Host
+        let left = &mut cols[0];
+        left.horizontal(|ui| {
+            eyebrow(ui, "Share This Host", theme, settings);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                semantic_pill(ui, "ML-DSA-65", SemanticTone::Ok, false, theme, settings);
             });
+        });
+        left.add_space(layout.space_sm());
+        hairline(left, true, theme);
+        left.add_space(layout.space_lg());
 
-        // Right: Share This Node's URI + Cached QR
-        egui::Frame::group(cols[1].style())
-            .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-            .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-            .show(&mut cols[1], |ui| {
-                eyebrow(ui, "Share This Node", settings);
-                ui.add_space(layout.space_sm());
-
+        let share_str = state.share_uri.as_deref().unwrap_or("");
+        left.horizontal(|ui| {
+            view.qr_cache.show(ui, share_str, theme, settings);
+            ui.add_space(layout.space_md());
+            ui.vertical(|ui| {
                 let mut changed = false;
                 changed |= ui
                     .checkbox(
                         &mut view.share_permanent_private,
-                        "Permanent private address (recommended)",
+                        "Permanent private address",
                     )
                     .changed();
+                ui.add_space(4.0);
                 changed |= ui
-                    .checkbox(&mut view.share_include_relays, "Embed configured relays")
+                    .checkbox(&mut view.share_include_relays, "Embed operator relays")
                     .changed();
+                ui.add_space(4.0);
                 changed |= ui
                     .add_enabled(
-                        !state.snapshot.relay_only,
+                        !snap.relay_only,
                         egui::Checkbox::new(
                             &mut view.share_include_direct,
                             "Include direct LAN hint",
@@ -722,109 +1408,380 @@ pub fn show_pair_share_view(
                     backend.send(BackendCommand::RefreshShareUri {
                         permanent_private: view.share_permanent_private,
                         include_relays: view.share_include_relays,
-                        include_direct: view.share_include_direct && !state.snapshot.relay_only,
+                        include_direct: view.share_include_direct && !snap.relay_only,
                     });
                 }
-
-                ui.add_space(layout.space_md());
-                if let Some(ref uri) = state.share_uri {
-                    view.qr_cache.show(ui, uri, settings);
-                    ui.add_space(layout.space_sm());
-                    let mut readonly = uri.clone();
-                    ui.add(
-                        TextEdit::multiline(&mut readonly)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace)
-                            .interactive(false),
-                    );
-                    ui.add_space(layout.space_xs());
-                    if ui.button("Copy Share URI").clicked() {
-                        ui.ctx().copy_text(uri.clone());
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("Generating share URI…")
-                            .size(typo.ui_body())
-                            .weak(),
-                    );
-                }
             });
+        });
+
+        left.add_space(layout.space_lg());
+        let mut display_uri = if share_str.is_empty() {
+            "Starting live mesh engine…".to_string()
+        } else {
+            share_str.to_string()
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("share_uri_scroll")
+            .max_height(92.0)
+            .show(left, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut display_uri)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .interactive(false),
+                );
+            });
+
+        left.add_space(layout.space_md());
+        copy_button(
+            left,
+            "Copy Pairing URI",
+            share_str,
+            &mut view.copied_share_at,
+            true,
+            true,
+            theme,
+            settings,
+        );
+
+        // RIGHT: Add Peer by URI
+        let right = &mut cols[1];
+        right.horizontal(|ui| {
+            eyebrow(ui, "Add Peer by URI", theme, settings);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Rust URI parser")
+                        .size(typo.meta())
+                        .color(theme.secondary_text),
+                );
+            });
+        });
+        right.add_space(layout.space_sm());
+        hairline(right, true, theme);
+        right.add_space(layout.space_lg());
+
+        right.add(
+            TextEdit::multiline(&mut view.pair_uri_input)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .font(egui::TextStyle::Monospace)
+                .hint_text("Paste peer ncmesh:// URI…"),
+        );
+
+        // Stateless cached redacted preview (re-parsed only on edit)
+        if view.cached_preview_raw != view.pair_uri_input {
+            view.cached_preview_raw = view.pair_uri_input.clone();
+            let trimmed = view.pair_uri_input.trim();
+            if trimmed.is_empty() || trimmed.len() > settings.runtime().max_uri_input_bytes() {
+                view.cached_preview = None;
+            } else {
+                view.cached_preview = Some(UriPreview::parse(trimmed, &VpnSettings::default()));
+            }
+        }
+
+        right.add_space(layout.space_md());
+        hairline(right, true, theme);
+        right.add_space(layout.space_md());
+
+        if view.pair_uri_input.trim().is_empty() {
+            right.label(
+                RichText::new(
+                    "Paste a peer's ncmesh:// URI to inspect its derived overlay IPv6, CGNAT IPv4, short ID, and relay hints.",
+                )
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+            );
+        } else if let Some(ref preview) = view.cached_preview {
+            if !preview.valid {
+                right.label(
+                    RichText::new(
+                        preview
+                            .error
+                            .as_deref()
+                            .unwrap_or("Must start with ncmesh://"),
+                    )
+                    .size(typo.ui_body())
+                    .strong()
+                    .color(theme.error),
+                );
+            } else {
+                if let Some(ref name) = preview.peer_name {
+                    preview_row(right, "Peer Name", name, true, theme.primary_text, theme, settings);
+                }
+                if let Some(ref short_id) = preview.short_id {
+                    preview_row(right, "Short ID", short_id, true, theme.primary_text, theme, settings);
+                }
+                if let Some(ref v6) = preview.overlay_ipv6 {
+                    preview_row(right, "Overlay IPv6", v6, true, theme.primary_text, theme, settings);
+                    if snap.overlay_ipv6_shifted {
+                        right.label(
+                            RichText::new(format!(
+                                "Auto-mapped to {} on import",
+                                snap.overlay_ipv6_prefix
+                            ))
+                            .size(typo.eyebrow())
+                            .color(theme.secondary_text),
+                        );
+                    }
+                }
+                let ipv4_unavailable = snap.cgnat_ipv4_prefix.eq_ignore_ascii_case("unavailable");
+                if ipv4_unavailable {
+                    preview_row(
+                        right,
+                        "CGNAT IPv4",
+                        "IPv6-only on this host",
+                        false,
+                        theme.warn,
+                        theme,
+                        settings,
+                    );
+                } else if !snap.cgnat_ipv4_enabled {
+                    preview_row(
+                        right,
+                        "CGNAT IPv4",
+                        "IPv6-only (IPv4 disabled)",
+                        false,
+                        theme.secondary_text,
+                        theme,
+                        settings,
+                    );
+                } else if let Some(ref v4) = preview.cgnat_ipv4 {
+                    preview_row(right, "CGNAT IPv4", v4, true, theme.primary_text, theme, settings);
+                }
+                preview_row(
+                    right,
+                    "Pairing",
+                    if preview.is_permanent_private {
+                        "Permanent Private"
+                    } else {
+                        "Public NodeId"
+                    },
+                    false,
+                    theme.primary_text,
+                    theme,
+                    settings,
+                );
+                if let Some(ref relay) = preview.embedded_relay {
+                    preview_row(right, "Embedded Relay", relay, true, theme.primary_text, theme, settings);
+                }
+                preview_row(
+                    right,
+                    "Logs",
+                    if preview.has_query_params {
+                        "?query auto-redacted"
+                    } else {
+                        "Clean URI"
+                    },
+                    false,
+                    theme.ok,
+                    theme,
+                    settings,
+                );
+            }
+        }
+
+        right.add_space(layout.space_md());
+        hairline(right, true, theme);
+        right.add_space(layout.space_md());
+
+        let can_pair = view.cached_preview.as_ref().is_some_and(|p| p.valid);
+        if primary_button(right, "Pair & Connect", can_pair, true, theme, settings).clicked() {
+            backend.send(BackendCommand::PairUri(
+                view.pair_uri_input.trim().to_string(),
+            ));
+            view.pair_uri_input.clear();
+            view.cached_preview_raw.clear();
+            view.cached_preview = None;
+        }
     });
 }
 
-/// 4. Live Events View
+fn preview_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    mono: bool,
+    value_color: Color32,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let typo = settings.typography();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut rt = RichText::new(value).size(typo.ui_body()).color(value_color);
+            if mono {
+                rt = rt.monospace().strong();
+            }
+            ui.label(rt);
+        });
+    });
+    ui.add_space(4.0);
+}
+
+// MARK: - 4. Live Events View (Segmented Filter + Hairline Rows)
+
 pub fn show_events_view(
     ui: &mut egui::Ui,
     state: &BackendState,
     view: &mut UiViewState,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let layout = settings.layout();
     let typo = settings.typography();
 
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Live Events")
-                .size(typo.section_title())
-                .strong(),
-        );
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Live Events")
+                    .size(typo.section_title())
+                    .strong()
+                    .color(theme.primary_text),
+            );
+            ui.label(
+                RichText::new(
+                    "Streamed via MeshService::start_observed (isolated from data bursts).",
+                )
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+            );
+        });
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for f in [EventFilter::Security, EventFilter::Route, EventFilter::All] {
-                ui.selectable_value(&mut view.event_filter, f, f.label());
-            }
+            // Segmented Filter Pill Track (matching LiveEventsView.segmentedFilterControl)
+            egui::Frame::new()
+                .fill(theme.sidebar_bg)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for filter in [EventFilter::All, EventFilter::Route, EventFilter::Security]
+                        {
+                            let active = view.event_filter == filter;
+                            let fill = if active {
+                                theme.card_bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke = if active {
+                                Stroke::new(1.0_f32, theme.border)
+                            } else {
+                                Stroke::NONE
+                            };
+                            let resp = egui::Frame::new()
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(12, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(filter.label()).size(typo.meta()).color(
+                                            if active {
+                                                theme.primary_text
+                                            } else {
+                                                theme.secondary_text
+                                            },
+                                        ),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.clicked() {
+                                view.event_filter = filter;
+                            }
+                        }
+                    });
+                });
         });
     });
 
-    ui.add_space(layout.space_md());
+    ui.add_space(layout.space_lg());
+    hairline(ui, false, theme);
 
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_md() as i8))
-        .show(ui, |ui| {
-            let filtered: Vec<_> = state
-                .snapshot
-                .events
-                .iter()
-                .filter(|ev| match view.event_filter {
-                    EventFilter::All => true,
-                    EventFilter::Route => ev.kind == "route",
-                    EventFilter::Security => ev.kind == "security",
-                })
-                .collect();
+    let filtered: Vec<_> = state
+        .snapshot
+        .events
+        .iter()
+        .filter(|ev| match view.event_filter {
+            EventFilter::All => true,
+            EventFilter::Route => ev.kind == "route",
+            EventFilter::Security => ev.kind == "security",
+        })
+        .collect();
 
-            if filtered.is_empty() {
-                ui.label(
-                    RichText::new("No events recorded yet.")
-                        .size(typo.ui_body())
-                        .weak(),
-                );
-            } else {
-                for ev in filtered {
+    if filtered.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(layout.space_xl());
+            ui.label(
+                RichText::new(format!(
+                    "No events matching \"{}\".",
+                    view.event_filter.label()
+                ))
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+            );
+            ui.add_space(layout.space_xl());
+        });
+    } else {
+        for (idx, ev) in filtered.iter().enumerate() {
+            if idx > 0 {
+                hairline(ui, true, theme);
+            }
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(4, 14))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&ev.ts)
-                                .size(typo.eyebrow())
-                                .monospace()
-                                .weak(),
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            4.0,
+                            tone_color(parse_tone(&ev.tone), theme),
                         );
-                        semantic_pill(ui, &ev.kind, parse_tone(&ev.tone), false, settings);
+                        ui.add_space(6.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&ev.title).size(typo.ui_body()).strong());
-                            ui.label(RichText::new(&ev.detail).size(typo.meta()).weak());
+                            ui.label(
+                                RichText::new(&ev.title)
+                                    .size(typo.body_row())
+                                    .strong()
+                                    .color(theme.primary_text),
+                            );
+                            ui.label(
+                                RichText::new(&ev.detail)
+                                    .size(typo.ui_body())
+                                    .color(theme.secondary_text),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            ui.label(
+                                RichText::new(&ev.ts)
+                                    .size(typo.meta())
+                                    .monospace()
+                                    .color(theme.secondary_text),
+                            );
                         });
                     });
-                    ui.separator();
-                }
-            }
-        });
+                });
+        }
+    }
+    hairline(ui, false, theme);
 }
 
-/// 5. Tunnel & Security View
+// MARK: - 5. Tunnel & Security View (2-Column Hairline Spec Lists)
+
 pub fn show_tunnel_security_view(
     ui: &mut egui::Ui,
     state: &BackendState,
+    view: &mut UiViewState,
     backend: &BackendHandle,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let layout = settings.layout();
@@ -836,185 +1793,248 @@ pub fn show_tunnel_security_view(
             ui.label(
                 RichText::new("Tunnel & Security")
                     .size(typo.section_title())
-                    .strong(),
+                    .strong()
+                    .color(theme.primary_text),
             );
             ui.label(
                 RichText::new(match state.mode {
                     RuntimeMode::Daemon => format!(
-                        "Linux kernel TUN via ncmesh-vpnd ({})",
+                        "Linux Netlink /dev/net/tun via ncmesh-vpnd ({})",
                         state.daemon_socket_path
                     ),
                     RuntimeMode::LiveLocal => format!(
-                        "In-process ncmesh {} MeshService (run ncmesh-vpnd for kernel TUN routing)",
-                        snap.version
+                        "In-process ncmesh {} MeshService + vpn-core/settings.rs",
+                        if snap.version.is_empty() {
+                            env!("CARGO_PKG_VERSION")
+                        } else {
+                            snap.version.as_str()
+                        }
                     ),
                 })
-                .size(typo.meta())
-                .weak(),
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Refresh Diagnostics").clicked() {
+            if secondary_button(ui, "Refresh Diagnostics", true, true, theme, settings).clicked() {
                 backend.send(BackendCommand::RefreshDiagnostics);
             }
         });
     });
 
-    ui.add_space(layout.space_lg());
+    ui.add_space(layout.space_xl());
 
     ui.columns(2, |cols| {
-        // Left: L3 Overlay Tunnel & Policy Toggles
-        egui::Frame::group(cols[0].style())
-            .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-            .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-            .show(&mut cols[0], |ui| {
-                eyebrow(ui, "L3 Overlay Tunnel", settings);
-                ui.add_space(layout.space_sm());
+        // Left: L3 Overlay Tunnel
+        let left = &mut cols[0];
+        eyebrow(left, "L3 Overlay Tunnel", theme, settings);
+        left.add_space(layout.space_sm());
+        hairline(left, true, theme);
 
-                spec_row(ui, "Interface", &state.active_interface_summary(), settings);
-                spec_row(ui, "UDP Socket", &snap.local.listen_addr, settings);
-                spec_row(ui, "IPv6 Overlay", &snap.overlay_ipv6_prefix, settings);
-                if let Some(ref reason) = snap.overlay_ipv6_shift_reason {
-                    semantic_pill(ui, reason, SemanticTone::Warn, false, settings);
-                }
-                spec_row(ui, "IPv4 Overlay", &snap.cgnat_ipv4_prefix, settings);
-                if let Some(ref reason) = snap.cgnat_ipv4_shift_reason {
-                    semantic_pill(ui, reason, SemanticTone::Warn, false, settings);
-                }
-                spec_row(
-                    ui,
-                    "Route Probe",
-                    &snap.address_space_probe_source,
-                    settings,
+        spec_row(
+            left,
+            "Interface",
+            &state.active_interface_summary(),
+            theme,
+            settings,
+        );
+        spec_row(left, "UDP Socket", &snap.local.listen_addr, theme, settings);
+        spec_row(
+            left,
+            "Overlay Subnet",
+            &snap.overlay_ipv6_prefix,
+            theme,
+            settings,
+        );
+        if let Some(ref reason) = snap.overlay_ipv6_shift_reason {
+            left.add_space(4.0);
+            semantic_pill(left, reason, SemanticTone::Warn, false, theme, settings);
+            left.add_space(6.0);
+        }
+        spec_row(
+            left,
+            "IPv4 Overlay",
+            &snap.cgnat_ipv4_prefix,
+            theme,
+            settings,
+        );
+        if let Some(ref reason) = snap.cgnat_ipv4_shift_reason {
+            left.add_space(4.0);
+            semantic_pill(left, reason, SemanticTone::Warn, false, theme, settings);
+            left.add_space(6.0);
+        }
+        spec_row(
+            left,
+            "Route Probe",
+            &snap.address_space_probe_source,
+            theme,
+            settings,
+        );
+        spec_row(
+            left,
+            "Tunnel MTU",
+            &format!("{} B (1–2 chunks)", snap.mtu),
+            theme,
+            settings,
+        );
+
+        left.add_space(layout.space_md());
+        let mut split_dns = snap.split_dns_enabled;
+        if left
+            .checkbox(
+                &mut split_dns,
+                format!("Split DNS (*.mesh @ {})", snap.overlay_ipv6_dns),
+            )
+            .changed()
+        {
+            backend.send(BackendCommand::SetSplitDns(split_dns));
+        }
+        left.add_space(6.0);
+        let mut cgnat = snap.cgnat_ipv4_enabled;
+        if left
+            .checkbox(&mut cgnat, "Enable IPv4 overlay mapping")
+            .changed()
+        {
+            backend.send(BackendCommand::SetCgnatIpv4(cgnat));
+        }
+        left.add_space(6.0);
+        let mut relay_only = snap.relay_only;
+        if left
+            .checkbox(
+                &mut relay_only,
+                "Relay-only privacy mode (no direct UDP probes)",
+            )
+            .changed()
+        {
+            backend.send(BackendCommand::SetRelayOnly(relay_only));
+        }
+
+        // Right: Security & Coexistence
+        let right = &mut cols[1];
+        eyebrow(right, "Security & Coexistence", theme, settings);
+        right.add_space(layout.space_sm());
+        hairline(right, true, theme);
+
+        spec_row(
+            right,
+            "Handshake",
+            "ML-KEM-1024 + ML-DSA-65",
+            theme,
+            settings,
+        );
+        spec_row(
+            right,
+            "Record Cipher",
+            "ChaCha20-Poly1305 (E2E)",
+            theme,
+            settings,
+        );
+        spec_row(
+            right,
+            "Cover Shaping",
+            "QUIC (UDP) / TLS 1.3 (TCP)",
+            theme,
+            settings,
+        );
+        spec_row(
+            right,
+            "Anti-Spoof Drops",
+            &snap.metrics.spoof_drops_total.to_string(),
+            theme,
+            settings,
+        );
+        spec_row(
+            right,
+            "TX / RX Queue Drops",
+            &format!(
+                "{} / {}",
+                snap.metrics.tx_queue_drops_total, snap.metrics.rx_queue_drops_total
+            ),
+            theme,
+            settings,
+        );
+        spec_row(
+            right,
+            "Underlay Bypasses",
+            &format!("{} IP(s)", snap.underlay_excluded_ips.len()),
+            theme,
+            settings,
+        );
+
+        if !snap.address_space_conflicts.is_empty() {
+            right.add_space(layout.space_md());
+            eyebrow(right, "Detected Prefix Conflicts", theme, settings);
+            right.add_space(4.0);
+            for c in &snap.address_space_conflicts {
+                right.label(
+                    RichText::new(format!("• {c}"))
+                        .size(typo.eyebrow())
+                        .color(theme.warn),
                 );
-                spec_row(ui, "Tunnel MTU", &format!("{} B", snap.mtu), settings);
-
-                ui.add_space(layout.space_sm());
-                ui.separator();
-                ui.add_space(layout.space_sm());
-
-                let mut split_dns = snap.split_dns_enabled;
-                if ui
-                    .checkbox(
-                        &mut split_dns,
-                        format!("Split DNS (*.mesh @ {})", snap.overlay_ipv6_dns),
-                    )
-                    .changed()
-                {
-                    backend.send(BackendCommand::SetSplitDns(split_dns));
-                }
-
-                let mut cgnat = snap.cgnat_ipv4_enabled;
-                if ui
-                    .checkbox(&mut cgnat, "Enable IPv4 overlay mapping")
-                    .changed()
-                {
-                    backend.send(BackendCommand::SetCgnatIpv4(cgnat));
-                }
-
-                let mut relay_only = snap.relay_only;
-                if ui
-                    .checkbox(
-                        &mut relay_only,
-                        "Relay-only privacy mode (no direct UDP probes)",
-                    )
-                    .changed()
-                {
-                    backend.send(BackendCommand::SetRelayOnly(relay_only));
-                }
-            });
-
-        // Right: Security Posture & Conflicts
-        egui::Frame::group(cols[1].style())
-            .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-            .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-            .show(&mut cols[1], |ui| {
-                eyebrow(ui, "Security & Coexistence", settings);
-                ui.add_space(layout.space_sm());
-
-                spec_row(ui, "Handshake", "ML-KEM-1024 + ML-DSA-65", settings);
-                spec_row(ui, "Record Cipher", "ChaCha20-Poly1305 (E2E)", settings);
-                spec_row(ui, "Cover Shaping", "QUIC (UDP) / TLS 1.3 (TCP)", settings);
-                spec_row(
-                    ui,
-                    "Anti-Spoof Drops",
-                    &snap.metrics.spoof_drops_total.to_string(),
-                    settings,
-                );
-                spec_row(
-                    ui,
-                    "TX / RX Queue Drops",
-                    &format!(
-                        "{} / {}",
-                        snap.metrics.tx_queue_drops_total, snap.metrics.rx_queue_drops_total
-                    ),
-                    settings,
-                );
-                spec_row(
-                    ui,
-                    "Underlay Bypasses",
-                    &format!("{} IP(s)", snap.underlay_excluded_ips.len()),
-                    settings,
-                );
-
-                if !snap.address_space_conflicts.is_empty() {
-                    ui.add_space(layout.space_sm());
-                    eyebrow(ui, "Detected Prefix Conflicts", settings);
-                    for c in &snap.address_space_conflicts {
-                        ui.label(
-                            RichText::new(format!("• {c}"))
-                                .size(typo.eyebrow())
-                                .color(settings.palette().warn()),
-                        );
-                    }
-                }
-            });
+            }
+        }
     });
 
-    ui.add_space(layout.space_lg());
+    ui.add_space(layout.space_xl());
 
     // Redacted Diagnostics Bundle
-    egui::Frame::group(ui.style())
-        .corner_radius(CornerRadius::same(layout.card_radius() as u8))
-        .inner_margin(egui::Margin::same(layout.space_lg() as i8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                eyebrow(ui, "Redacted Diagnostics (Zero Secrets)", settings);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Copy Diagnostics").clicked() {
-                        ui.ctx().copy_text(state.diagnostics_text.clone());
-                    }
-                });
-            });
-            ui.add_space(layout.space_xs());
-            let mut diag = state.diagnostics_text.clone();
-            egui::ScrollArea::vertical()
-                .max_height(200.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        TextEdit::multiline(&mut diag)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace)
-                            .interactive(false),
-                    );
-                });
-        });
-}
-
-fn spec_row(ui: &mut egui::Ui, label: &str, value: &str, settings: &DesktopUiSettings) {
-    let typo = settings.typography();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(typo.ui_body()).weak());
+        eyebrow(ui, "Redacted Diagnostics (Zero Secrets)", theme, settings);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(if value.is_empty() { "—" } else { value })
-                    .size(typo.meta())
-                    .monospace()
-                    .strong(),
+            copy_button(
+                ui,
+                "Copy Diagnostics",
+                &state.diagnostics_text,
+                &mut view.copied_diag_at,
+                false,
+                false,
+                theme,
+                settings,
             );
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(layout.space_sm());
+    hairline_card(ui, theme, settings, Margin::same(12), |ui| {
+        let mut diag = state.diagnostics_text.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics_scroll")
+            .max_height(190.0)
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut diag)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .interactive(false),
+                );
+            });
+    });
 }
 
-use eframe::egui::Color32;
+fn spec_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let typo = settings.typography();
+    ui.add_space(9.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(typo.ui_body())
+                .color(theme.secondary_text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(if value.is_empty() { "—" } else { value })
+                    .size(typo.ui_body())
+                    .monospace()
+                    .strong()
+                    .color(theme.primary_text),
+            );
+        });
+    });
+    ui.add_space(9.0);
+    hairline(ui, true, theme);
+}

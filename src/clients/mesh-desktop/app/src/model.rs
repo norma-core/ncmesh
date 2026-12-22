@@ -256,6 +256,10 @@ pub struct MetricsSnapshot {
     pub total_rekeys: u64,
     #[serde(default)]
     pub dns_refresh_in_sec: u64,
+    #[serde(default)]
+    pub per_peer_udp_relay_cap: u64,
+    #[serde(default)]
+    pub per_peer_tcp_relay_cap: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -341,7 +345,23 @@ pub struct PeerSnapshot {
     #[serde(default)]
     pub edges: Vec<EdgeSnapshot>,
     #[serde(default)]
+    pub candidates: Vec<PathCandidateSnapshot>,
+    #[serde(default)]
     pub note: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PathCandidateSnapshot {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub loss_pct: Option<f64>,
+    #[serde(default)]
+    pub score_ms: Option<f64>,
+    #[serde(default)]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

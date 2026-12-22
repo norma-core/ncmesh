@@ -1,11 +1,114 @@
-//! Centralized per-subsystem UI, layout, polling, and palette settings for `ncmesh-desktop`.
-//!
-//! Mirrors macOS `Settings.swift` + `DesignSystem.swift` (strict 8pt grid, all fonts >= 12pt,
-//! calm semantic colors encoding link state only, zero inline magic literals in views).
+//! Centralized per-subsystem UI, layout, polling, and adaptive palette settings for
+//! `ncmesh-desktop`, mirroring macOS `Settings.swift` + `DesignSystem.swift` (strict 8pt
+//! grid, all fonts >= 12pt, calm hairline surfaces, semantic colors encoding link state only).
 
 use std::time::Duration;
 
-use eframe::egui::Color32;
+use eframe::egui::{Color32, Stroke, Visuals};
+
+/// Resolved surface & text palette for either Dark or Light appearance.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeColors {
+    pub window_bg: Color32,
+    pub sidebar_bg: Color32,
+    pub card_bg: Color32,
+    pub table_header_bg: Color32,
+    pub input_bg: Color32,
+    pub border: Color32,
+    pub subtle_border: Color32,
+    pub primary_text: Color32,
+    pub secondary_text: Color32,
+    pub tertiary_text: Color32,
+    pub row_hover: Color32,
+    pub row_selected: Color32,
+    pub accent: Color32,
+    pub ok: Color32,
+    pub relayed: Color32,
+    pub warn: Color32,
+    pub error: Color32,
+    pub neutral: Color32,
+}
+
+impl ThemeColors {
+    pub const fn dark() -> Self {
+        Self {
+            window_bg: Color32::from_rgb(28, 28, 30),
+            sidebar_bg: Color32::from_rgb(22, 22, 24),
+            card_bg: Color32::from_rgb(34, 34, 38),
+            table_header_bg: Color32::from_rgb(26, 26, 29),
+            input_bg: Color32::from_rgb(20, 20, 22),
+            border: Color32::from_rgb(56, 56, 62),
+            subtle_border: Color32::from_rgb(44, 44, 49),
+            primary_text: Color32::from_rgb(245, 245, 247),
+            secondary_text: Color32::from_rgb(152, 152, 157),
+            tertiary_text: Color32::from_rgb(106, 106, 112),
+            row_hover: Color32::from_rgba_premultiplied(255, 255, 255, 8),
+            row_selected: Color32::from_rgba_premultiplied(10, 132, 255, 32),
+            accent: Color32::from_rgb(10, 132, 255),
+            ok: Color32::from_rgb(48, 209, 88),
+            relayed: Color32::from_rgb(10, 132, 255),
+            warn: Color32::from_rgb(255, 159, 10),
+            error: Color32::from_rgb(255, 69, 58),
+            neutral: Color32::from_rgb(142, 142, 147),
+        }
+    }
+
+    pub const fn light() -> Self {
+        Self {
+            window_bg: Color32::from_rgb(246, 246, 248),
+            sidebar_bg: Color32::from_rgb(236, 236, 240),
+            card_bg: Color32::from_rgb(255, 255, 255),
+            table_header_bg: Color32::from_rgb(241, 241, 245),
+            input_bg: Color32::from_rgb(255, 255, 255),
+            border: Color32::from_rgb(212, 212, 218),
+            subtle_border: Color32::from_rgb(228, 228, 234),
+            primary_text: Color32::from_rgb(28, 28, 30),
+            secondary_text: Color32::from_rgb(108, 108, 114),
+            tertiary_text: Color32::from_rgb(152, 152, 157),
+            row_hover: Color32::from_rgba_premultiplied(0, 0, 0, 8),
+            row_selected: Color32::from_rgba_premultiplied(0, 122, 255, 24),
+            accent: Color32::from_rgb(0, 122, 255),
+            ok: Color32::from_rgb(36, 178, 66),
+            relayed: Color32::from_rgb(0, 122, 255),
+            warn: Color32::from_rgb(230, 134, 0),
+            error: Color32::from_rgb(225, 48, 38),
+            neutral: Color32::from_rgb(122, 122, 128),
+        }
+    }
+
+    /// Applies this palette onto `egui::Visuals` for crisp, clean native styling.
+    pub fn to_egui_visuals(self, dark_mode: bool) -> Visuals {
+        let mut v = if dark_mode {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+        v.panel_fill = self.window_bg;
+        v.window_fill = self.card_bg;
+        v.extreme_bg_color = self.input_bg;
+        v.faint_bg_color = self.table_header_bg;
+        v.override_text_color = Some(self.primary_text);
+        v.selection.bg_fill = self.accent;
+        v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v.widgets.noninteractive.bg_fill = self.card_bg;
+        v.widgets.noninteractive.weak_bg_fill = self.card_bg;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.inactive.bg_fill = self.card_bg;
+        v.widgets.inactive.weak_bg_fill = self.card_bg;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.hovered.bg_fill = self.table_header_bg;
+        v.widgets.hovered.weak_bg_fill = self.table_header_bg;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.accent);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.active.bg_fill = self.accent;
+        v.widgets.active.weak_bg_fill = self.accent;
+        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent);
+        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v
+    }
+}
 
 /// Scoped view over window & layout dimensions (matching macOS `DS`).
 #[derive(Debug, Clone, Copy)]
@@ -45,35 +148,39 @@ impl<'a> LayoutSettings<'a> {
     }
 
     pub const fn space_lg(&self) -> f32 {
-        16.0
+        20.0
     }
 
     pub const fn space_xl(&self) -> f32 {
-        24.0
+        28.0
     }
 
-    pub const fn card_radius(&self) -> f32 {
-        10.0
+    pub const fn table_radius(&self) -> u8 {
+        11
     }
 
-    pub const fn control_radius(&self) -> f32 {
-        8.0
+    pub const fn input_radius(&self) -> u8 {
+        9
+    }
+
+    pub const fn control_radius(&self) -> u8 {
+        8
     }
 
     pub const fn qr_display_px(&self) -> f32 {
-        216.0
+        136.0
     }
 
     pub const fn qr_module_scale(&self) -> usize {
-        6
+        5
     }
 
     pub const fn qr_quiet_zone_modules(&self) -> usize {
-        3
+        2
     }
 
-    pub const fn sparkline_height(&self) -> f32 {
-        64.0
+    pub const fn telemetry_chart_height(&self) -> f32 {
+        148.0
     }
 }
 
@@ -82,10 +189,6 @@ impl<'a> LayoutSettings<'a> {
 pub struct TypographySettings<'a>(&'a DesktopUiSettings);
 
 impl<'a> TypographySettings<'a> {
-    pub const fn hero(&self) -> f32 {
-        26.0
-    }
-
     pub const fn section_title(&self) -> f32 {
         19.0
     }
@@ -112,43 +215,17 @@ impl<'a> TypographySettings<'a> {
     }
 }
 
-/// Scoped view over semantic link/tunnel state tones.
-#[derive(Debug, Clone, Copy)]
-pub struct PaletteSettings<'a>(&'a DesktopUiSettings);
-
-impl<'a> PaletteSettings<'a> {
-    pub const fn ok(&self) -> Color32 {
-        self.0.color_ok
-    }
-
-    pub const fn primary(&self) -> Color32 {
-        self.0.color_primary
-    }
-
-    pub const fn warn(&self) -> Color32 {
-        self.0.color_warn
-    }
-
-    pub const fn error(&self) -> Color32 {
-        self.0.color_error
-    }
-
-    pub const fn neutral(&self) -> Color32 {
-        self.0.color_neutral
-    }
-}
-
 /// Scoped view over polling timers and bounded UI history caps.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeSettings<'a>(&'a DesktopUiSettings);
 
 impl<'a> RuntimeSettings<'a> {
-    /// Background snapshot poll interval while running (matches macOS `enginePollIntervalSeconds = 1.0`).
+    /// Background snapshot poll interval while live streaming (matches macOS 1.0 s).
     pub const fn poll_interval(&self) -> Duration {
         self.0.poll_interval
     }
 
-    /// Slower UI repaint cadence while idle/disconnected (avoids burning CPU/GPU when idle).
+    /// Slower UI repaint cadence while idle or paused.
     pub const fn idle_repaint_interval(&self) -> Duration {
         self.0.idle_repaint_interval
     }
@@ -158,12 +235,17 @@ impl<'a> RuntimeSettings<'a> {
         self.0.toast_duration
     }
 
+    /// Duration `"Copied ✓"` feedback stays shown on copy buttons.
+    pub const fn copy_feedback_duration(&self) -> Duration {
+        self.0.copy_feedback_duration
+    }
+
     /// Bounded channel capacity between UI frame thread and async backend worker.
     pub const fn command_channel_cap(&self) -> usize {
         self.0.command_channel_cap
     }
 
-    /// Default persistent state directory subfolder under XDG data/config dir for Live Mesh mode.
+    /// Default persistent state directory subfolder under XDG data dir for Live Mesh mode.
     pub fn live_state_subdir(&self) -> &'a str {
         &self.0.live_state_subdir
     }
@@ -171,6 +253,11 @@ impl<'a> RuntimeSettings<'a> {
     /// Maximum URI input bytes accepted before redaction/preview.
     pub const fn max_uri_input_bytes(&self) -> usize {
         self.0.max_uri_input_bytes
+    }
+
+    /// Hub peer capacity advertised in sidebar footer (matches macOS `CapacityConfig`).
+    pub const fn hub_max_peers(&self) -> usize {
+        self.0.hub_max_peers
     }
 }
 
@@ -184,18 +271,14 @@ pub struct DesktopUiSettings {
     sidebar_width: f32,
     min_font_pt: f32,
 
-    color_ok: Color32,
-    color_primary: Color32,
-    color_warn: Color32,
-    color_error: Color32,
-    color_neutral: Color32,
-
     poll_interval: Duration,
     idle_repaint_interval: Duration,
     toast_duration: Duration,
+    copy_feedback_duration: Duration,
     command_channel_cap: usize,
     live_state_subdir: String,
     max_uri_input_bytes: usize,
+    hub_max_peers: usize,
 }
 
 impl Default for DesktopUiSettings {
@@ -208,18 +291,14 @@ impl Default for DesktopUiSettings {
             sidebar_width: 232.0,
             min_font_pt: 12.0,
 
-            color_ok: Color32::from_rgb(48, 209, 88),
-            color_primary: Color32::from_rgb(10, 132, 255),
-            color_warn: Color32::from_rgb(255, 159, 10),
-            color_error: Color32::from_rgb(255, 69, 58),
-            color_neutral: Color32::from_rgb(142, 142, 147),
-
             poll_interval: Duration::from_secs(1),
             idle_repaint_interval: Duration::from_secs(3),
             toast_duration: Duration::from_secs(4),
+            copy_feedback_duration: Duration::from_millis(1600),
             command_channel_cap: 32,
             live_state_subdir: "ncmesh-vpn".to_string(),
             max_uri_input_bytes: 8192,
+            hub_max_peers: 128,
         }
     }
 }
@@ -233,11 +312,15 @@ impl DesktopUiSettings {
         TypographySettings(self)
     }
 
-    pub fn palette(&self) -> PaletteSettings<'_> {
-        PaletteSettings(self)
-    }
-
     pub fn runtime(&self) -> RuntimeSettings<'_> {
         RuntimeSettings(self)
+    }
+
+    pub const fn theme(&self, dark_mode: bool) -> ThemeColors {
+        if dark_mode {
+            ThemeColors::dark()
+        } else {
+            ThemeColors::light()
+        }
     }
 }

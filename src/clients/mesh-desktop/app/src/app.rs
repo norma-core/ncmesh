@@ -1,18 +1,23 @@
 //! Top-level `eframe::App` shell mirroring macOS `MainWindowView`:
-//! - Fixed-width sidebar (`Network`: Peers, Relays, Pair & Share; `System`: Live Events, Tunnel & Security)
-//! - Top toolbar with Connect/Disconnect, Daemon vs Live Mesh switcher, multi-interface selector,
-//!   Light/Dark theme toggle, and live semantic status pill.
+//! - Fixed 232pt sidebar (`Network`: Peers & Paths, Relays, Pair & Share; `System`: Live Events,
+//!   Tunnel & Security) with hairline border and live status footer.
+//! - Clean top toolbar with Connect/Disconnect, Live/Paused stream toggle, Engine Mode selector,
+//!   multi-interface TUN switcher, Light/Dark theme switch, and live status pill.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, TextStyle};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
+};
 
 use crate::backend::{BackendCommand, BackendHandle};
-use crate::model::{BackendState, MainTab, RuntimeMode};
-use crate::settings::DesktopUiSettings;
+use crate::model::{BackendState, MainTab, RuntimeMode, SemanticTone};
+use crate::settings::{DesktopUiSettings, ThemeColors};
 use crate::views::{
     UiViewState, show_events_view, show_pair_share_view, show_peers_view, show_relays_view,
     show_tunnel_security_view,
 };
-use crate::widgets::{eyebrow, semantic_pill, tone_color};
+use crate::widgets::{
+    eyebrow, hairline, primary_button, secondary_button, semantic_pill, tone_color,
+};
 
 pub struct NcmeshDesktopApp {
     backend: BackendHandle,
@@ -20,6 +25,8 @@ pub struct NcmeshDesktopApp {
     selected_tab: MainTab,
     view_state: UiViewState,
     dark_mode: bool,
+    live_stream: bool,
+    paused_state: Option<BackendState>,
     attached_ctx: bool,
 }
 
@@ -29,22 +36,29 @@ impl NcmeshDesktopApp {
         backend: BackendHandle,
         settings: DesktopUiSettings,
     ) -> Self {
-        apply_typography(&cc.egui_ctx, &settings);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let dark_mode = true;
+        apply_style(&cc.egui_ctx, &settings, dark_mode);
         Self {
             backend,
             settings,
             selected_tab: MainTab::Peers,
             view_state: UiViewState::default(),
-            dark_mode: true,
+            dark_mode,
+            live_stream: true,
+            paused_state: None,
             attached_ctx: false,
         }
     }
 }
 
-fn apply_typography(ctx: &egui::Context, settings: &DesktopUiSettings) {
+fn apply_style(ctx: &egui::Context, settings: &DesktopUiSettings, dark_mode: bool) {
     let typo = settings.typography();
+    let theme = settings.theme(dark_mode);
+    ctx.set_visuals(theme.to_egui_visuals(dark_mode));
+
     let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.text_styles.insert(
         TextStyle::Heading,
         FontId::proportional(typo.section_title()),
@@ -71,22 +85,35 @@ impl eframe::App for NcmeshDesktopApp {
             self.attached_ctx = true;
         }
 
-        let state = self.backend.snapshot_state();
-        let repaint = if state.snapshot.running {
+        let live_state = self.backend.snapshot_state();
+        let state = if self.live_stream {
+            self.paused_state = None;
+            live_state
+        } else {
+            self.paused_state
+                .get_or_insert_with(|| live_state.clone())
+                .clone()
+        };
+
+        let repaint = if self.live_stream && state.snapshot.running {
             self.settings.runtime().poll_interval()
         } else {
             self.settings.runtime().idle_repaint_interval()
         };
         ctx.request_repaint_after(repaint);
 
+        let theme = self.settings.theme(self.dark_mode);
+
         // Top Toolbar
         egui::TopBottomPanel::top("ncmesh_toolbar")
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                egui::Frame::new()
+                    .fill(theme.sidebar_bg)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .inner_margin(Margin::symmetric(18, 10)),
             )
             .show(ctx, |ui| {
-                self.show_toolbar(ui, &state);
+                self.show_toolbar(ui, &state, theme);
             });
 
         // Left Sidebar (232pt matching macOS)
@@ -94,34 +121,37 @@ impl eframe::App for NcmeshDesktopApp {
             .exact_width(self.settings.layout().sidebar_width())
             .resizable(false)
             .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
+                egui::Frame::new()
+                    .fill(theme.sidebar_bg)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .inner_margin(Margin::symmetric(14, 18)),
             )
             .show(ctx, |ui| {
-                self.show_sidebar(ui, &state);
+                self.show_sidebar(ui, &state, theme);
             });
 
         // Central Workspace
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .inner_margin(egui::Margin::same(self.settings.layout().space_xl() as i8)),
+                egui::Frame::new()
+                    .fill(theme.window_bg)
+                    .inner_margin(Margin::symmetric(28, 24)),
             )
             .show(ctx, |ui| {
-                // Transient status toast
                 if let Some(ref toast) = state.toast
                     && toast.created_at.elapsed() <= self.settings.runtime().toast_duration()
                 {
-                    semantic_pill(ui, &toast.text, toast.tone, true, &self.settings);
+                    semantic_pill(ui, &toast.text, toast.tone, true, theme, &self.settings);
                     ui.add_space(self.settings.layout().space_md());
                 }
 
                 if let Some(ref err) = state.last_error {
                     semantic_pill(
                         ui,
-                        &format!("Backend notice: {err}"),
-                        crate::model::SemanticTone::Warn,
+                        &format!("Notice: {err}"),
+                        SemanticTone::Warn,
                         false,
+                        theme,
                         &self.settings,
                     );
                     ui.add_space(self.settings.layout().space_md());
@@ -132,7 +162,9 @@ impl eframe::App for NcmeshDesktopApp {
                         ui,
                         &state,
                         &mut self.view_state,
+                        &mut self.selected_tab,
                         &self.backend,
+                        theme,
                         &self.settings,
                     ),
                     MainTab::Relays => show_relays_view(
@@ -140,6 +172,7 @@ impl eframe::App for NcmeshDesktopApp {
                         &state,
                         &mut self.view_state,
                         &self.backend,
+                        theme,
                         &self.settings,
                     ),
                     MainTab::PairShare => show_pair_share_view(
@@ -147,13 +180,21 @@ impl eframe::App for NcmeshDesktopApp {
                         &state,
                         &mut self.view_state,
                         &self.backend,
+                        theme,
                         &self.settings,
                     ),
                     MainTab::Events => {
-                        show_events_view(ui, &state, &mut self.view_state, &self.settings);
+                        show_events_view(ui, &state, &mut self.view_state, theme, &self.settings);
                     }
                     MainTab::TunnelSecurity => {
-                        show_tunnel_security_view(ui, &state, &self.backend, &self.settings);
+                        show_tunnel_security_view(
+                            ui,
+                            &state,
+                            &mut self.view_state,
+                            &self.backend,
+                            theme,
+                            &self.settings,
+                        );
                     }
                 });
             });
@@ -161,16 +202,22 @@ impl eframe::App for NcmeshDesktopApp {
 }
 
 impl NcmeshDesktopApp {
-    fn show_toolbar(&mut self, ui: &mut egui::Ui, state: &BackendState) {
+    fn show_toolbar(&mut self, ui: &mut egui::Ui, state: &BackendState, theme: ThemeColors) {
         let typo = self.settings.typography();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("ncmesh").size(typo.section_title()).strong());
+            ui.label(
+                RichText::new("ncmesh")
+                    .size(typo.section_title())
+                    .strong()
+                    .color(theme.primary_text),
+            );
             if !state.snapshot.local.fqdn.is_empty() {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(&state.snapshot.local.fqdn)
                         .size(typo.meta())
                         .monospace()
-                        .weak(),
+                        .color(theme.secondary_text),
                 );
             }
 
@@ -181,18 +228,15 @@ impl NcmeshDesktopApp {
                     state.connection_label(),
                     state.connection_tone(),
                     true,
+                    theme,
                     &self.settings,
                 );
 
                 // Light / Dark Theme Toggle
                 let theme_label = if self.dark_mode { "Light" } else { "Dark" };
-                if ui.button(theme_label).clicked() {
+                if secondary_button(ui, theme_label, true, true, theme, &self.settings).clicked() {
                     self.dark_mode = !self.dark_mode;
-                    ui.ctx().set_visuals(if self.dark_mode {
-                        egui::Visuals::dark()
-                    } else {
-                        egui::Visuals::light()
-                    });
+                    apply_style(ui.ctx(), &self.settings, self.dark_mode);
                 }
 
                 // Multi-interface selector when attached to `ncmesh-vpnd`
@@ -200,7 +244,7 @@ impl NcmeshDesktopApp {
                     let current = state
                         .selected_interface
                         .clone()
-                        .unwrap_or_else(|| "Select interface".to_string());
+                        .unwrap_or_else(|| "Select TUN".to_string());
                     egui::ComboBox::from_id_salt("iface_selector")
                         .selected_text(format!("TUN: {current}"))
                         .show_ui(ui, |ui| {
@@ -223,7 +267,7 @@ impl NcmeshDesktopApp {
                         });
                 }
 
-                // Runtime Mode Switcher (Kernel Daemon vs Live Mesh)
+                // Engine Mode Switcher
                 egui::ComboBox::from_id_salt("mode_selector")
                     .selected_text(state.mode.short_label())
                     .show_ui(ui, |ui| {
@@ -255,34 +299,67 @@ impl NcmeshDesktopApp {
                         }
                     });
 
-                // Connect / Disconnect button (Live Mesh) or Refresh (Daemon)
+                // Live / Paused Stream Toggle Pill (mirrors macOS liveStreamButton)
+                let live_pill = semantic_pill(
+                    ui,
+                    if self.live_stream { "Live" } else { "Paused" },
+                    if self.live_stream {
+                        SemanticTone::Ok
+                    } else {
+                        SemanticTone::Neutral
+                    },
+                    true,
+                    theme,
+                    &self.settings,
+                )
+                .interact(Sense::click())
+                .on_hover_text(if self.live_stream {
+                    "Pause live telemetry updates"
+                } else {
+                    "Resume live telemetry updates"
+                });
+                if live_pill.clicked() {
+                    self.live_stream = !self.live_stream;
+                    if self.live_stream {
+                        self.paused_state = None;
+                    }
+                }
+
+                // Connect / Disconnect (Live Mesh) or Refresh (Daemon)
                 if state.mode == RuntimeMode::LiveLocal {
                     if state.snapshot.running {
-                        if ui.button("Disconnect").clicked() {
+                        if secondary_button(ui, "Disconnect", true, true, theme, &self.settings)
+                            .clicked()
+                        {
                             self.backend.send(BackendCommand::Disconnect);
                         }
-                    } else if ui.button("Connect").clicked() {
+                    } else if primary_button(ui, "Connect", true, false, theme, &self.settings)
+                        .clicked()
+                    {
                         self.backend.send(BackendCommand::Connect);
                     }
-                } else if ui.button("Refresh").clicked() {
+                } else if secondary_button(ui, "Refresh", true, true, theme, &self.settings)
+                    .clicked()
+                {
                     self.backend.send(BackendCommand::RefreshNow);
                 }
             });
         });
     }
 
-    fn show_sidebar(&mut self, ui: &mut egui::Ui, state: &BackendState) {
+    fn show_sidebar(&mut self, ui: &mut egui::Ui, state: &BackendState, theme: ThemeColors) {
         let settings = &self.settings;
         let layout = settings.layout();
         let typo = settings.typography();
 
-        eyebrow(ui, "Network", settings);
-        ui.add_space(layout.space_xs());
+        eyebrow(ui, "Network", theme, settings);
+        ui.add_space(layout.space_sm());
         sidebar_button(
             ui,
             &mut self.selected_tab,
             MainTab::Peers,
             Some(state.snapshot.peers.len()),
+            theme,
             settings,
         );
         sidebar_button(
@@ -290,6 +367,7 @@ impl NcmeshDesktopApp {
             &mut self.selected_tab,
             MainTab::Relays,
             Some(state.snapshot.relays.len()),
+            theme,
             settings,
         );
         sidebar_button(
@@ -297,17 +375,19 @@ impl NcmeshDesktopApp {
             &mut self.selected_tab,
             MainTab::PairShare,
             None,
+            theme,
             settings,
         );
 
         ui.add_space(layout.space_lg());
-        eyebrow(ui, "System", settings);
-        ui.add_space(layout.space_xs());
+        eyebrow(ui, "System", theme, settings);
+        ui.add_space(layout.space_sm());
         sidebar_button(
             ui,
             &mut self.selected_tab,
             MainTab::Events,
             Some(state.snapshot.events.len()),
+            theme,
             settings,
         );
         sidebar_button(
@@ -315,12 +395,23 @@ impl NcmeshDesktopApp {
             &mut self.selected_tab,
             MainTab::TunnelSecurity,
             None,
+            theme,
             settings,
         );
 
-        // Footer status card anchored at bottom
+        // Clean architectural footer anchored at bottom (matching macOS sidebarView)
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(layout.space_xs());
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} peers max · MTU {}",
+                    settings.runtime().hub_max_peers(),
+                    state.snapshot.mtu
+                ))
+                .size(typo.eyebrow())
+                .monospace()
+                .color(theme.secondary_text),
+            );
             ui.label(
                 RichText::new(format!(
                     "MTU {} · {}",
@@ -328,36 +419,40 @@ impl NcmeshDesktopApp {
                 ))
                 .size(typo.eyebrow())
                 .monospace()
-                .weak(),
+                .color(theme.secondary_text),
             );
-            if !state.snapshot.cgnat_ipv4_prefix.is_empty() {
+            if state.mode == RuntimeMode::LiveLocal && !state.snapshot.local.listen_addr.is_empty()
+            {
                 ui.label(
-                    RichText::new(format!("IPv4 · {}", state.snapshot.cgnat_ipv4_prefix))
+                    RichText::new(&state.snapshot.local.listen_addr)
                         .size(typo.eyebrow())
                         .monospace()
-                        .weak(),
+                        .color(theme.secondary_text),
+                );
+            } else if state.mode == RuntimeMode::Daemon {
+                ui.label(
+                    RichText::new(state.active_interface_summary())
+                        .size(typo.eyebrow())
+                        .monospace()
+                        .color(theme.secondary_text),
                 );
             }
-            ui.label(
-                RichText::new(state.active_interface_summary())
-                    .size(typo.eyebrow())
-                    .weak(),
-            );
             ui.horizontal(|ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(
                     rect.center(),
                     4.0,
-                    tone_color(state.connection_tone(), settings),
+                    tone_color(state.connection_tone(), theme),
                 );
                 ui.label(
                     RichText::new(state.mode.short_label())
-                        .size(typo.meta())
-                        .strong(),
+                        .size(typo.ui_body())
+                        .strong()
+                        .color(theme.primary_text),
                 );
             });
-            ui.separator();
+            ui.add_space(8.0);
+            hairline(ui, true, theme);
         });
     }
 }
@@ -367,22 +462,26 @@ fn sidebar_button(
     selected_tab: &mut MainTab,
     tab: MainTab,
     badge: Option<usize>,
+    theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) {
     let active = *selected_tab == tab;
     let typo = settings.typography();
-    let accent = settings.palette().primary();
-    let fill = if active { accent } else { Color32::TRANSPARENT };
+    let fill = if active {
+        theme.accent
+    } else {
+        Color32::TRANSPARENT
+    };
     let fg = if active {
         Color32::WHITE
     } else {
-        ui.visuals().text_color()
+        theme.primary_text
     };
 
     let resp = egui::Frame::new()
         .fill(fill)
-        .corner_radius(CornerRadius::same(settings.layout().control_radius() as u8))
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -393,14 +492,18 @@ fn sidebar_button(
                             RichText::new(count.to_string())
                                 .size(typo.eyebrow())
                                 .monospace()
-                                .color(fg),
+                                .color(if active {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                                } else {
+                                    theme.secondary_text
+                                }),
                         );
                     });
                 }
             });
         })
         .response
-        .interact(egui::Sense::click());
+        .interact(Sense::click());
 
     if resp.clicked() {
         *selected_tab = tab;
