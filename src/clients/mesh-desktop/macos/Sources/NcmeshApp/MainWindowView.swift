@@ -254,6 +254,9 @@ struct MainWindowView: View {
             if store.engineMode == .liveLocal && store.backgroundExtensionStatus == .connected {
                 backgroundExtensionBanner
                 HairlineDivider()
+            } else if store.engineMode == .systemExtension, let notice = store.staleExtensionNotice {
+                staleExtensionBanner(notice)
+                HairlineDivider()
             }
 
             kpiStrip
@@ -323,6 +326,25 @@ struct MainWindowView: View {
         .padding(.horizontal, DS.space24)
         .padding(.vertical, 10)
         .background(SemanticTone.ok.pillFill)
+    }
+
+    private func staleExtensionBanner(_ notice: StaleExtensionNotice) -> some View {
+        HStack(spacing: DS.space12) {
+            StatusDotView(tone: .warn, size: 8)
+            Text(notice.summary)
+                .font(DS.Typography.meta)
+                .foregroundStyle(DS.Colors.primaryText)
+                .lineLimit(2)
+            Spacer()
+            Button(store.onboarding.isApprovalRequestInFlight ? "Upgrading…" : "Upgrade Extension") {
+                store.upgradeStaleSystemExtension()
+            }
+            .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            .disabled(store.onboarding.isApprovalRequestInFlight)
+        }
+        .padding(.horizontal, DS.space24)
+        .padding(.vertical, 10)
+        .background(SemanticTone.warn.pillFill)
     }
 
     private func engineNoticeBanner(message: String) -> some View {

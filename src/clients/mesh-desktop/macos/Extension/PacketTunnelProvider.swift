@@ -307,6 +307,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     if let stateDir = self.activeStateDirPath, !stateDir.isEmpty {
                         info["state_dir"] = stateDir
                     }
+                    if let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       !shortVersion.isEmpty {
+                        info["short_version"] = shortVersion
+                    }
+                    if let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                       !bundleVersion.isEmpty {
+                        info["bundle_version"] = bundleVersion
+                    }
                     reply?(Self.encodeJson(info))
 
                 case "set_relay_only":

@@ -159,16 +159,26 @@ public struct TunnelSessionIPCTransport: ExtensionIPCTransport, @unchecked Senda
     }
 }
 
-/// Runtime interface and storage metadata returned by `PacketTunnelProvider`'s `get_tunnel_info` IPC.
+/// Runtime interface, storage, and bundle version metadata returned by `PacketTunnelProvider`'s `get_tunnel_info` IPC.
 public struct TunnelRuntimeInfo: Equatable, Sendable {
     public let interfaceName: String?
     public let appGroupUsed: Bool
     public let stateDir: String?
+    public let shortVersion: String?
+    public let bundleVersion: String?
 
-    public init(interfaceName: String?, appGroupUsed: Bool, stateDir: String?) {
+    public init(
+        interfaceName: String?,
+        appGroupUsed: Bool,
+        stateDir: String?,
+        shortVersion: String? = nil,
+        bundleVersion: String? = nil
+    ) {
         self.interfaceName = interfaceName
         self.appGroupUsed = appGroupUsed
         self.stateDir = stateDir
+        self.shortVersion = shortVersion
+        self.bundleVersion = bundleVersion
     }
 }
 
@@ -186,6 +196,8 @@ public struct ExtensionIPCClient: Sendable {
         let interfaceName: String?
         let appGroupUsed: Bool?
         let stateDir: String?
+        let shortVersion: String?
+        let bundleVersion: String?
 
         private enum CodingKeys: String, CodingKey {
             case ok
@@ -193,6 +205,8 @@ public struct ExtensionIPCClient: Sendable {
             case interfaceName = "interface_name"
             case appGroupUsed = "app_group_used"
             case stateDir = "state_dir"
+            case shortVersion = "short_version"
+            case bundleVersion = "bundle_version"
         }
     }
 
@@ -259,10 +273,18 @@ public struct ExtensionIPCClient: Sendable {
         let cleanedStateDir = parsed.stateDir?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nilIfEmpty
+        let cleanedShortVersion = parsed.shortVersion?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        let cleanedBundleVersion = parsed.bundleVersion?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
         return TunnelRuntimeInfo(
             interfaceName: cleanedInterface,
             appGroupUsed: parsed.appGroupUsed ?? false,
-            stateDir: cleanedStateDir
+            stateDir: cleanedStateDir,
+            shortVersion: cleanedShortVersion,
+            bundleVersion: cleanedBundleVersion
         )
     }
 

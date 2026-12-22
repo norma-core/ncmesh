@@ -2574,4 +2574,123 @@ struct SysxHardeningTests {
 
         await store.shutdownAsync()
     }
+
+    @Test("VpnStore detects stale System Extension by marketing or build version and clears after upgrade")
+    @MainActor
+    func staleSystemExtensionDetectionAndUpgradeFlow() async throws {
+        // 1. Pure detector matrix
+        let legacyNotice = VpnStore.detectStaleExtension(
+            appShortVersion: "0.3.1",
+            appBundleVersion: "202612222310",
+            extensionSnapshotVersion: "0.1.5",
+            tunnelInfo: TunnelRuntimeInfo(interfaceName: "utun9", appGroupUsed: true, stateDir: "/tmp/ncmesh")
+        )
+        #expect(legacyNotice != nil)
+        #expect(legacyNotice?.runningLabel == "0.1.5")
+        #expect(legacyNotice?.expectedLabel == "0.3.1 (202612222310)")
+        #expect(legacyNotice?.summary.contains("QUIC UDP cover") == true)
+
+        let buildMismatch = VpnStore.detectStaleExtension(
+            appShortVersion: "0.3.1",
+            appBundleVersion: "202612222310",
+            extensionSnapshotVersion: "0.3.1",
+            tunnelInfo: TunnelRuntimeInfo(
+                interfaceName: "utun9",
+                appGroupUsed: true,
+                stateDir: "/tmp/ncmesh",
+                shortVersion: "0.3.1",
+                bundleVersion: "202612222237"
+            )
+        )
+        #expect(buildMismatch != nil)
+        #expect(buildMismatch?.runningLabel == "0.3.1 (202612222237)")
+
+        let matching = VpnStore.detectStaleExtension(
+            appShortVersion: "0.3.1",
+            appBundleVersion: "202612222310",
+            extensionSnapshotVersion: "0.3.1",
+            tunnelInfo: TunnelRuntimeInfo(
+                interfaceName: "utun9",
+                appGroupUsed: true,
+                stateDir: "/tmp/ncmesh",
+                shortVersion: "0.3.1",
+                bundleVersion: "202612222310"
+            )
+        )
+        #expect(matching == nil)
+
+        // Unsigned / SwiftPM test process with no stamped CFBundleVersion must not false-positive when marketing version matches
+        let unsignedDev = VpnStore.detectStaleExtension(
+            appShortVersion: "0.3.1",
+            appBundleVersion: nil,
+            extensionSnapshotVersion: "0.3.1",
+            tunnelInfo: TunnelRuntimeInfo(interfaceName: "utun9", appGroupUsed: false, stateDir: nil)
+        )
+        #expect(unsignedDev == nil)
+
+        // 2. End-to-end IPC decoding + VpnStore stale banner + 1-click upgrade clearing
+        final class VersionedExtensionState: @unchecked Sendable {
+            var upgraded = false
+        }
+        let extState = VersionedExtensionState()
+
+        let transport = MockIPCTransport { obj in
+            switch obj["action"] as? String ?? "" {
+            case "get_snapshot":
+                let snap = makeStubSnapshotJson(running: true, listenAddr: "[::]:47620")
+                let patched = extState.upgraded
+                    ? snap.replacingOccurrences(of: "\"version\": \"0.1.5\"", with: "\"version\": \"0.3.1\"")
+                    : snap
+                return Data(patched.utf8)
+            case "get_diagnostics":
+                return Data("diag".utf8)
+            case "share_uri":
+                return Data(#"{"ok":true,"uri":"ncmesh://upgraded-share"}"#.utf8)
+            case "get_tunnel_info":
+                if extState.upgraded {
+                    return Data(#"{"ok":true,"interface_name":"utun9","app_group_used":true,"state_dir":"/tmp/ncmesh","short_version":"0.3.1","bundle_version":"202612222310"}"#.utf8)
+                }
+                return Data(#"{"ok":true,"interface_name":"utun9","app_group_used":true,"state_dir":"/tmp/ncmesh"}"#.utf8)
+            default:
+                return Data(#"{"ok":true}"#.utf8)
+            }
+        }
+        let ipc = ExtensionIPCClient(transport: transport)
+        let controller = TunnelController(
+            ipcClient: ipc,
+            systemExtensionActivator: { _ in
+                extState.upgraded = true
+                return .ready
+            }
+        )
+        let store = VpnStore(
+            initialMode: .systemExtension,
+            autoStartHeartbeat: false,
+            backendFactory: { _ in RecordingBackend(snapshotJson: makeStubSnapshotJson()) },
+            tunnelController: controller,
+            autoDetectSystemExtension: false,
+            hostAppVersionsProvider: { ("0.3.1", "202612222310") }
+        )
+        await store.waitForPendingOperations()
+
+        #expect(store.staleExtensionNotice != nil)
+        #expect(store.staleExtensionNotice?.runningLabel == "0.1.5")
+
+        // Trigger 1-click upgrade -> swaps to 0.3.1 (202612222310) and clears the stale banner
+        store.upgradeStaleSystemExtension()
+        for _ in 0..<80 {
+            if !store.onboarding.isApprovalRequestInFlight && store.staleExtensionNotice == nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        await store.waitForPendingOperations()
+
+        let refreshedInfo = try await ipc.requestTunnelInfo()
+        #expect(refreshedInfo.shortVersion == "0.3.1")
+        #expect(refreshedInfo.bundleVersion == "202612222310")
+        #expect(store.staleExtensionNotice == nil)
+
+        await store.shutdownAsync()
+    }
 }

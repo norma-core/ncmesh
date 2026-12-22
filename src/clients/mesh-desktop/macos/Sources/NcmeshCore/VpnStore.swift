@@ -3,6 +3,19 @@ import Foundation
 import NetworkExtension
 import Observation
 
+/// Describes a version mismatch between the running `MeshTunnelExtension` and the host `NcmeshApp`.
+public struct StaleExtensionNotice: Equatable, Sendable {
+    public let runningLabel: String
+    public let expectedLabel: String
+    public let summary: String
+
+    public init(runningLabel: String, expectedLabel: String, summary: String) {
+        self.runningLabel = runningLabel
+        self.expectedLabel = expectedLabel
+        self.summary = summary
+    }
+}
+
 /// Central `@MainActor @Observable` application coordinator driving the Menu Bar Popover
 /// and Desktop Dashboard SwiftUI surfaces, backed by:
 /// - `.liveLocal`: real in-process Rust `ncmesh-vpn-core` engine off `@MainActor` via `LiveEngineActor` (default)
@@ -31,6 +44,8 @@ public final class VpnStore {
     private var detectedTunnelInterfaceName: String?
     private var shouldAutoDetectSystemExtension: Bool = false
     private var isShutDown: Bool = false
+    private let hostAppVersionsProvider: @Sendable () -> (shortVersion: String?, bundleVersion: String?)
+    private var detectedTunnelInfo: TunnelRuntimeInfo? = nil
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -45,6 +60,7 @@ public final class VpnStore {
     public var lastEngineError: String?
     public var extensionConnectionStatus: NEVPNStatus = .invalid
     public var backgroundExtensionStatus: NEVPNStatus = .invalid
+    public var staleExtensionNotice: StaleExtensionNotice? = nil
 
     public var selectedTab: MainTab = .peers
     public var eventFilter: EventFilter = .all
@@ -122,9 +138,16 @@ public final class VpnStore {
         autoStartHeartbeat: Bool = true,
         backendFactory: (@Sendable (NcmeshSettings) throws -> any VpnEngineBackend)? = nil,
         tunnelController: TunnelController? = nil,
-        autoDetectSystemExtension: Bool? = nil
+        autoDetectSystemExtension: Bool? = nil,
+        hostAppVersionsProvider: (@Sendable () -> (shortVersion: String?, bundleVersion: String?))? = nil
     ) {
         self.settings = settings
+        self.hostAppVersionsProvider = hostAppVersionsProvider ?? {
+            (
+                shortVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                bundleVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+            )
+        }
         self.liveEngine = LiveEngineActor(
             settings: settings,
             backendFactory: backendFactory ?? { cfg in
@@ -801,6 +824,8 @@ public final class VpnStore {
         heartbeatPollInFlightGeneration = nil
         isExtensionToggleInFlight = false
         detectedTunnelInterfaceName = nil
+        detectedTunnelInfo = nil
+        staleExtensionNotice = nil
         localListenAddress = ""
         liveDiagnosticsCache = nil
         liveShareUriCache = nil
@@ -1534,6 +1559,24 @@ public final class VpnStore {
         onboarding.isSheetPresented = show
     }
 
+    /// Disconnects a stale running System Extension (if connected) and triggers the
+    /// standard `OSSystemExtensionRequest` upgrade & auto-reconnect flow.
+    public func upgradeStaleSystemExtension() {
+        guard !onboarding.isApprovalRequestInFlight else { return }
+        detectedTunnelInfo = nil
+        onboarding.isSheetPresented = true
+        if engineMode == .systemExtension && vpnEnabled {
+            onboarding.statusMessage = "Stopping outdated System Extension before upgrading…"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.tunnelController.stopTunnel()
+                self.requestSystemExtensionApproval()
+            }
+        } else {
+            requestSystemExtensionApproval()
+        }
+    }
+
     public func requestSystemExtensionApproval() {
         guard !onboarding.isApprovalRequestInFlight else { return }
         onboarding.isApprovalRequestInFlight = true
@@ -1835,9 +1878,10 @@ public final class VpnStore {
                 guard engineMode == .systemExtension else { return }
                 liveDiagnosticsCache = diag
             }
-            if detectedTunnelInterfaceName == nil || forceShareUri {
+            if detectedTunnelInfo == nil || detectedTunnelInterfaceName == nil || forceShareUri {
                 if let info = try? await tunnelController.requestTunnelInfo() {
                     guard engineMode == .systemExtension else { return }
+                    detectedTunnelInfo = info
                     if let iface = info.interfaceName, !iface.isEmpty {
                         detectedTunnelInterfaceName = iface
                     }
@@ -1845,6 +1889,7 @@ public final class VpnStore {
             }
             guard engineMode == .systemExtension else { return }
             applyLiveSnapshot(snapshot)
+            updateStaleExtensionNotice(snapshotVersion: snapshot.version)
         } catch {
             if surfaceSessionErrors && engineMode == .systemExtension {
                 lastEngineError = error.localizedDescription
@@ -1876,6 +1921,99 @@ public final class VpnStore {
         case .preview:
             break
         }
+    }
+
+    private func updateStaleExtensionNotice(snapshotVersion: String?) {
+        guard engineMode == .systemExtension else {
+            staleExtensionNotice = nil
+            return
+        }
+        let hostVersions = hostAppVersionsProvider()
+        let appShort = Self.sanitizedVersionToken(hostVersions.shortVersion) ?? settings.bundle.versionString
+        let appBuild = Self.sanitizedVersionToken(hostVersions.bundleVersion)
+        let notice = Self.detectStaleExtension(
+            appShortVersion: appShort,
+            appBundleVersion: appBuild,
+            extensionSnapshotVersion: snapshotVersion,
+            tunnelInfo: detectedTunnelInfo
+        )
+        let previous = staleExtensionNotice
+        staleExtensionNotice = notice
+        if let notice, previous != notice {
+            logEvent(
+                kind: .security,
+                title: "System Extension upgrade available",
+                detail: notice.summary,
+                tone: .warn
+            )
+        }
+    }
+
+    private nonisolated static func sanitizedVersionToken(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.contains("$(")
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private nonisolated static func formatVersionLabel(short: String, build: String?) -> String {
+        if let build, !build.isEmpty {
+            return "\(short) (\(build))"
+        }
+        return short
+    }
+
+    /// Pure version-mismatch detector comparing the host app's marketing/build versions against
+    /// the running `MeshTunnelExtension` snapshot & `get_tunnel_info` metadata.
+    public nonisolated static func detectStaleExtension(
+        appShortVersion: String,
+        appBundleVersion: String?,
+        extensionSnapshotVersion: String?,
+        tunnelInfo: TunnelRuntimeInfo?
+    ) -> StaleExtensionNotice? {
+        guard let expectedShort = sanitizedVersionToken(appShortVersion) else {
+            return nil
+        }
+        let expectedBuild = sanitizedVersionToken(appBundleVersion)
+        let runningShort = sanitizedVersionToken(tunnelInfo?.shortVersion)
+            ?? sanitizedVersionToken(extensionSnapshotVersion)
+        let runningBuild = sanitizedVersionToken(tunnelInfo?.bundleVersion)
+
+        let expectedLabel = formatVersionLabel(short: expectedShort, build: expectedBuild)
+
+        if let runningShort, runningShort != expectedShort {
+            let runningLabel = formatVersionLabel(short: runningShort, build: runningBuild)
+            return StaleExtensionNotice(
+                runningLabel: runningLabel,
+                expectedLabel: expectedLabel,
+                summary: "Running MeshTunnelExtension \(runningLabel) is older than this app (\(expectedLabel)). Upgrade to keep QUIC UDP cover and routes in sync."
+            )
+        }
+
+        if let expectedBuild, tunnelInfo != nil {
+            if let runningBuild, runningBuild != expectedBuild {
+                let runningLabel = formatVersionLabel(short: runningShort ?? expectedShort, build: runningBuild)
+                return StaleExtensionNotice(
+                    runningLabel: runningLabel,
+                    expectedLabel: expectedLabel,
+                    summary: "Running MeshTunnelExtension \(runningLabel) does not match this app build (\(expectedLabel)). Upgrade to activate the latest extension."
+                )
+            }
+            let isStampedTimestampBuild = expectedBuild.count >= 8 && expectedBuild.allSatisfy(\.isNumber)
+            if runningBuild == nil && isStampedTimestampBuild {
+                let runningLabel = runningShort ?? expectedShort
+                return StaleExtensionNotice(
+                    runningLabel: runningLabel,
+                    expectedLabel: expectedLabel,
+                    summary: "Running MeshTunnelExtension \(runningLabel) predates build \(expectedBuild). Upgrade to activate the latest extension."
+                )
+            }
+        }
+
+        return nil
     }
 
     private func applyLiveSnapshot(_ snap: VpnCoreSnapshot) {
