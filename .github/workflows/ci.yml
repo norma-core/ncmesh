@@ -110,13 +110,33 @@ jobs:
 
       - name: Rust, Go and protobuf checks
         if: matrix.runner == 'ubuntu-24.04'
-        run: make lint
+        run: |
+          make lint
+          cmp -s src/clients/shared/vpn-core/include/ncmesh_vpn.h src/clients/mesh-desktop/macos/Sources/CNcmeshVpn/ncmesh_vpn.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h
 
       - name: Rust and pure Go peers, Python and Node bindings
         env:
           # These runners ship Chrome. Elsewhere the browser test may skip.
           MESH_BROWSER_REQUIRED: ${{ matrix.runner == 'ubuntu-24.04' && '1' || '' }}
         run: make test
+
+      - name: macOS desktop client tests and Extension typecheck
+        if: runner.os == 'macOS'
+        run: |
+          cmp -s src/clients/shared/vpn-core/include/ncmesh_vpn.h src/clients/mesh-desktop/macos/Sources/CNcmeshVpn/ncmesh_vpn.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h
+          rm -f target/release/libncmesh_vpn_core.a
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked -p ncmesh-vpn-core
+          cd src/clients/mesh-desktop/macos
+          swift test --disable-sandbox
+          BIN_DIR="$(swift build --disable-sandbox --show-bin-path)"
+          swiftc -typecheck -swift-version 6 -warnings-as-errors \
+            -sdk "$(xcrun --show-sdk-path)" \
+            -target "$(uname -m)-apple-macos14.0" \
+            -I "$BIN_DIR" -I "$BIN_DIR/Modules" -I Sources/CNcmeshVpn \
+            Extension/main.swift Extension/PacketTunnelProvider.swift
+          plutil -lint AppResources/Info.plist Extension/Info.plist
 
       - name: Go race detector and C interoperability
         if: matrix.runner == 'ubuntu-24.04'

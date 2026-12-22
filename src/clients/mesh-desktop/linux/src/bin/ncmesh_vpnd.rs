@@ -7,10 +7,13 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::sync::Arc;
 
 use clap::Parser;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use log::{error, info};
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ncmesh_vpn_linux::{DaemonManager, LinuxVpnSettings, TunnelSpec};
 
 #[derive(Debug, Parser)]
@@ -83,6 +86,7 @@ struct Args {
     exit_node: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 3 {
@@ -111,6 +115,7 @@ fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     Ok(spec)
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<TunnelSpec>, String> {
     if !args.tunnels.is_empty() {
         return args

@@ -962,7 +962,7 @@ async fn run_supervisor(mgr: Arc<DaemonManager>, mut shutdown_rx: watch::Receive
                     }
                     Err(err) => {
                         warn!("Netlink path monitor error ({err}); restarting after backoff");
-                        drop(monitor.take());
+                        let _ = monitor.take();
                         tokio::time::sleep(backoff).await;
                         monitor = NetlinkPathMonitor::open(&mgr.settings).ok();
                     }
