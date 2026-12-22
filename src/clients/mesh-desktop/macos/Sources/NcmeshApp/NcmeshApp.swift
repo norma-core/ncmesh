@@ -2,13 +2,75 @@ import AppKit
 import NcmeshCore
 import SwiftUI
 
+@MainActor
+final class NcmeshAppDelegate: NSObject, NSApplicationDelegate {
+    var openDashboardWindow: (() -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowWillCloseNotification(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleWindowWillCloseNotification(_ note: Notification) {
+        handleWindowWillClose(note.object as? NSWindow)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showDashboard()
+        return true
+    }
+
+    func showDashboard() {
+        NSApp.setActivationPolicy(.regular)
+        if let existing = regularDashboardWindows().first {
+            existing.makeKeyAndOrderFront(nil)
+        } else {
+            openDashboardWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func handleWindowWillClose(_ closingWindow: NSWindow?) {
+        guard let closingWindow,
+              closingWindow.canBecomeMain,
+              !(closingWindow is NSPanel),
+              closingWindow.identifier?.rawValue.contains("dashboard") == true
+        else {
+            return
+        }
+        let remaining = regularDashboardWindows(excluding: closingWindow)
+        if remaining.isEmpty {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    private func regularDashboardWindows(excluding: NSWindow? = nil) -> [NSWindow] {
+        NSApp.windows.filter { window in
+            window != excluding
+                && window.isVisible
+                && window.canBecomeMain
+                && !(window is NSPanel)
+                && window.identifier?.rawValue.contains("dashboard") == true
+        }
+    }
+}
+
 @main
 struct NcmeshApp: App {
+    @NSApplicationDelegateAdaptor(NcmeshAppDelegate.self) private var appDelegate
     @State private var store = VpnStore()
 
     var body: some Scene {
-        WindowGroup("ncmesh", id: "dashboard") {
-            MainWindowView(store: store)
+        Window("ncmesh", id: "dashboard") {
+            DashboardSceneRoot(store: store, appDelegate: appDelegate)
                 .frame(
                     minWidth: DS.windowMinWidth,
                     minHeight: DS.windowMinHeight
@@ -16,9 +78,12 @@ struct NcmeshApp: App {
         }
         .defaultSize(width: DS.windowDefaultWidth, height: DS.windowDefaultHeight)
         .windowToolbarStyle(.unified(showsTitle: true))
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
 
         MenuBarExtra {
-            MenuBarPopoverView(store: store)
+            MenuBarPopoverView(store: store, appDelegate: appDelegate)
         } label: {
             MenuBarStatusIcon(
                 tone: store.connectionStatusTone,
@@ -26,6 +91,22 @@ struct NcmeshApp: App {
             )
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct DashboardSceneRoot: View {
+    @Bindable var store: VpnStore
+    let appDelegate: NcmeshAppDelegate
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        MainWindowView(store: store)
+            .onAppear {
+                NSApp.setActivationPolicy(.regular)
+                appDelegate.openDashboardWindow = {
+                    openWindow(id: "dashboard")
+                }
+            }
     }
 }
 

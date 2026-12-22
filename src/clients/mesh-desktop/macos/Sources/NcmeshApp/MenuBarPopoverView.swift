@@ -4,6 +4,7 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @Bindable var store: VpnStore
+    let appDelegate: NcmeshAppDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismiss) private var dismiss
 
@@ -21,6 +22,11 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: DS.popoverWidth)
         .background(DS.Colors.card)
+        .onAppear {
+            appDelegate.openDashboardWindow = {
+                openWindow(id: "dashboard")
+            }
+        }
     }
 
     // MARK: - 1. Connection Header & Telemetry Strip
@@ -355,10 +361,11 @@ struct MenuBarPopoverView: View {
 
     private var footerSection: some View {
         HStack(spacing: DS.space8) {
-            Button("+ Pair Peer") {
+            Button("+ Pair") {
                 openDashboard(tab: .pair)
             }
             .buttonStyle(PrimaryActionButtonStyle(compact: true))
+            .help("Pair a new peer")
 
             Spacer()
 
@@ -371,6 +378,13 @@ struct MenuBarPopoverView: View {
                 openDashboard(tab: .peers)
             }
             .buttonStyle(SecondaryActionButtonStyle(compact: true))
+
+            Button("Quit") {
+                dismiss()
+                NSApp.terminate(nil)
+            }
+            .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            .help("Quit ncmesh")
         }
         .padding(.horizontal, DS.space20)
         .padding(.vertical, 14)
@@ -414,6 +428,7 @@ struct MenuBarPopoverView: View {
 
     private func openDashboard(tab: MainTab) {
         store.selectedTab = tab
+        NSApp.setActivationPolicy(.regular)
         openWindow(id: "dashboard")
         NSApp.activate(ignoringOtherApps: true)
         dismiss()
