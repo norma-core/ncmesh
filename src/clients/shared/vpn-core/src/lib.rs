@@ -22,7 +22,7 @@ pub use addr_space::{
 pub use diag_ping::{
     DIAG_FRAME_LEN, DiagFrame, PING_PREFIX, PONG_PREFIX, decode_frame, encode_ping, encode_pong,
 };
-pub use engine::{InboundCallback, VpnConfig, VpnEngine, VpnError};
+pub use engine::{InboundCallback, RouteSnapshot, VpnConfig, VpnEngine, VpnError};
 pub use packet::{
     AntiSpoofVerdict, DnsLookup, IpVersion, PacketError, ParsedPacket, SplitDnsOutcome,
     build_ipv4_udp_packet, build_ipv6_udp_packet, maybe_answer_mesh_dns, parse_ip_packet,

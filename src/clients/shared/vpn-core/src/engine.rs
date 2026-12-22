@@ -25,8 +25,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::addr_space::{
-    AddressSpacePlan, candidate_local_ips, merge_occupied_ranges, parse_occupied_cidrs,
-    probe_host_occupied_ranges, select_address_space,
+    AddressSpacePlan, Ipv4Cidr, Ipv6Cidr, candidate_local_ips, merge_occupied_ranges,
+    parse_occupied_cidrs, probe_host_occupied_ranges, select_address_space,
 };
 use crate::diag_ping::encode_ping;
 use crate::packet::{
@@ -41,7 +41,7 @@ use crate::relay_probe::{
 };
 use crate::router::{LocalIdentity, OutboundRoute, Router, parse_mesh_uri, redact_uri};
 use crate::settings::VpnSettings;
-use crate::snapshot::{diagnostics_text, snapshot_json};
+use crate::snapshot::{collect_underlay_excluded_ips, diagnostics_text, snapshot_json};
 use crate::workers::{
     ActiveQueues, HotCounters, VpnEventRecord, format_utc_hms, spawn_mesh_event_task,
     spawn_peer_event_task, spawn_relay_dns_task, spawn_rx_dispatch_task, spawn_status_poll_task,
@@ -51,6 +51,26 @@ use crate::workers::{
 /// Callback invoked for every validated inbound L3 packet or synthetic DNS reply.
 /// Arguments: `(raw_ip_packet, address_family_4_or_6)`.
 pub type InboundCallback = Arc<dyn Fn(&[u8], u8) + Send + Sync + 'static>;
+
+/// Typed snapshot of the active tunnel addressing, routing, DNS, and underlay
+/// loop-guard state needed by OS tunnel daemons (e.g. Linux `ncmesh-vpnd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSnapshot {
+    pub running: bool,
+    pub mtu: u16,
+    pub local_overlay_ipv6: Ipv6Addr,
+    pub local_cgnat_ipv4: Ipv4Addr,
+    pub overlay_ipv6_prefix: Ipv6Cidr,
+    pub cgnat_ipv4_prefix: Option<Ipv4Cidr>,
+    pub dns_server_ipv6: Ipv6Addr,
+    pub dns_server_ipv4: Option<Ipv4Addr>,
+    pub split_dns_enabled: bool,
+    pub cgnat_ipv4_enabled: bool,
+    pub exit_node_id: Option<String>,
+    pub underlay_excluded_ips: Vec<String>,
+    pub probe_source_summary: String,
+    pub detected_conflicts: Vec<String>,
+}
 
 /// Configuration for creating a [`VpnEngine`].
 #[derive(Debug, Clone)]
@@ -1891,6 +1911,38 @@ impl VpnEngine {
             .read()
             .ok()
             .map(|s| s.router.address_space().clone())
+    }
+
+    /// Returns a typed snapshot of the active tunnel addressing, routing, DNS, and
+    /// underlay loop-guard IPs for OS tunnel managers.
+    pub fn route_snapshot(&self) -> Result<RouteSnapshot, VpnError> {
+        let st = self
+            .state
+            .read()
+            .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+        let local = st.router.local();
+        let plan = st.router.address_space();
+        let probe_source_summary = if plan.probe_source_summary.is_empty() {
+            "static override".to_string()
+        } else {
+            plan.probe_source_summary.clone()
+        };
+        Ok(RouteSnapshot {
+            running: st.running,
+            mtu: self.config.settings.tunnel().mtu(),
+            local_overlay_ipv6: local.overlay_ipv6,
+            local_cgnat_ipv4: local.cgnat_ipv4,
+            overlay_ipv6_prefix: plan.ipv6_prefix,
+            cgnat_ipv4_prefix: plan.ipv4_prefix,
+            dns_server_ipv6: plan.ipv6_dns_server,
+            dns_server_ipv4: plan.ipv4_dns_server,
+            split_dns_enabled: st.split_dns_enabled,
+            cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
+            exit_node_id: st.router.active_exit_node().map(|n| n.to_string()),
+            underlay_excluded_ips: collect_underlay_excluded_ips(&st),
+            probe_source_summary,
+            detected_conflicts: plan.detected_conflicts.clone(),
+        })
     }
 
     /// Builds the full JSON snapshot string for Swift / UI consumption.

@@ -22,7 +22,7 @@ pub const CANONICAL_IPV4_NETWORK: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
 pub const CANONICAL_IPV4_PREFIX_LEN: u8 = 10;
 
 /// Pure IPv4 CIDR block with canonical masked network address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv4Cidr {
     pub network: Ipv4Addr,
     pub prefix_len: u8,
@@ -160,7 +160,7 @@ impl fmt::Display for Ipv4Cidr {
 }
 
 /// Pure IPv6 CIDR block with canonical masked network address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv6Cidr {
     pub network: Ipv6Addr,
     pub prefix_len: u8,
@@ -258,18 +258,27 @@ impl HostProbeMetadata {
         } else {
             "routes"
         };
+        #[cfg(target_os = "linux")]
+        let kernel_source = "netlink(RTM_GETROUTE)";
+        #[cfg(not(target_os = "linux"))]
+        let kernel_source = "sysctl(NET_RT_DUMP)";
+
         match (sysctl_routes_readable, host_handoff_routes_count) {
             (true, n) if n > 0 => {
-                format!("getifaddrs + sysctl(NET_RT_DUMP) + host handoff ({n} {unit})")
+                format!("getifaddrs + {kernel_source} + host handoff ({n} {unit})")
             }
-            (true, _) => "getifaddrs + sysctl(NET_RT_DUMP)".to_string(),
+            (true, _) => format!("getifaddrs + {kernel_source}"),
             (false, n) if n > 0 => format!("getifaddrs + host handoff ({n} {unit})"),
             (false, _) => {
                 #[cfg(target_os = "macos")]
                 {
                     "getifaddrs only (sysctl EPERM)".to_string()
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    "getifaddrs only (netlink unavailable)".to_string()
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     "getifaddrs only (sysctl unavailable)".to_string()
                 }
@@ -1424,7 +1433,17 @@ mod unix_probe {
             &mut out,
             settings,
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let sysctl_ok = linux_routes::append_linux_kernel_routes(
+            &ignored_ifaces,
+            ignore_v4,
+            ignore_v6,
+            &mut seen_v4,
+            &mut seen_v6,
+            &mut out,
+            settings,
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let sysctl_ok = false;
 
         let mut sorted_ignored: Vec<String> = ignored_ifaces.into_iter().collect();
@@ -1701,6 +1720,407 @@ mod unix_probe {
                 offset = next_offset;
             }
             true
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) struct LinuxRouteAccum<'a> {
+        pub ignored_ifaces: &'a HashSet<String>,
+        pub ignore_v4: &'a [Ipv4Addr],
+        pub ignore_v6: &'a [Ipv6Addr],
+        pub seen_v4: &'a mut HashSet<(String, Ipv4Cidr)>,
+        pub seen_v6: &'a mut HashSet<(String, Ipv6Cidr)>,
+        pub out: &'a mut HostOccupiedRanges,
+        pub entries: usize,
+        pub max_route_entries: usize,
+    }
+
+    /// Cross-platform pure parser for Linux `NETLINK_ROUTE` `RTM_NEWROUTE` dump buffers.
+    ///
+    /// Returns `(reached_done, saw_error)`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn parse_linux_netlink_route_buffer<F>(
+        data: &[u8],
+        acc: &mut LinuxRouteAccum<'_>,
+        mut resolve_iface: F,
+    ) -> (bool, bool)
+    where
+        F: FnMut(u32) -> String,
+    {
+        const NLMSG_HDR_LEN: usize = 16;
+        const RTMSG_LEN: usize = 12;
+        const RTA_HDR_LEN: usize = 4;
+        const NLMSG_NOOP: u16 = 1;
+        const NLMSG_ERROR: u16 = 2;
+        const NLMSG_DONE: u16 = 3;
+        const RTM_NEWROUTE: u16 = 24;
+        const RTN_UNICAST: u8 = 1;
+        const RTA_DST: u16 = 1;
+        const RTA_OIF: u16 = 4;
+        const LINUX_AF_INET: u8 = 2;
+        const LINUX_AF_INET6: u8 = 10;
+
+        fn nlmsg_align(len: usize) -> usize {
+            (len + 3) & !3
+        }
+
+        let mut offset = 0usize;
+        while offset + NLMSG_HDR_LEN <= data.len() {
+            let nlmsg_len = u32::from_ne_bytes([
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
+            ]) as usize;
+            let nlmsg_type = u16::from_ne_bytes([data[offset + 4], data[offset + 5]]);
+
+            if nlmsg_len < NLMSG_HDR_LEN || offset + nlmsg_len > data.len() {
+                break;
+            }
+            let msg_end = offset + nlmsg_len;
+            let next_offset = offset.saturating_add(nlmsg_align(nlmsg_len));
+
+            match nlmsg_type {
+                NLMSG_DONE => return (true, false),
+                NLMSG_ERROR => {
+                    if msg_end >= offset + NLMSG_HDR_LEN + 4 {
+                        let code = i32::from_ne_bytes([
+                            data[offset + NLMSG_HDR_LEN],
+                            data[offset + NLMSG_HDR_LEN + 1],
+                            data[offset + NLMSG_HDR_LEN + 2],
+                            data[offset + NLMSG_HDR_LEN + 3],
+                        ]);
+                        if code != 0 {
+                            return (true, true);
+                        }
+                    }
+                    offset = next_offset;
+                    continue;
+                }
+                NLMSG_NOOP => {
+                    offset = next_offset;
+                    continue;
+                }
+                RTM_NEWROUTE => {}
+                _ => {
+                    offset = next_offset;
+                    continue;
+                }
+            }
+
+            if acc.entries >= acc.max_route_entries {
+                return (true, false);
+            }
+            acc.entries += 1;
+
+            let rt_off = offset + NLMSG_HDR_LEN;
+            if rt_off + RTMSG_LEN > msg_end {
+                offset = next_offset;
+                continue;
+            }
+
+            let rtm_family = data[rt_off];
+            let rtm_dst_len = data[rt_off + 1];
+            let rtm_type = data[rt_off + 6];
+
+            // Keep only active unicast routes with an explicit non-default prefix.
+            if rtm_type != RTN_UNICAST || rtm_dst_len == 0 {
+                offset = next_offset;
+                continue;
+            }
+
+            let mut attr_off = rt_off + RTMSG_LEN;
+            let mut dst_bytes: Option<&[u8]> = None;
+            let mut oif: Option<u32> = None;
+
+            while attr_off + RTA_HDR_LEN <= msg_end {
+                let rta_len = u16::from_ne_bytes([data[attr_off], data[attr_off + 1]]) as usize;
+                let rta_type =
+                    u16::from_ne_bytes([data[attr_off + 2], data[attr_off + 3]]) & 0x3fff;
+                if rta_len < RTA_HDR_LEN || attr_off + rta_len > msg_end {
+                    break;
+                }
+                let val = &data[attr_off + RTA_HDR_LEN..attr_off + rta_len];
+                match rta_type {
+                    RTA_DST => dst_bytes = Some(val),
+                    RTA_OIF if val.len() >= 4 => {
+                        oif = Some(u32::from_ne_bytes([val[0], val[1], val[2], val[3]]));
+                    }
+                    _ => {}
+                }
+                attr_off = attr_off.saturating_add(nlmsg_align(rta_len));
+            }
+
+            let iface_name = oif
+                .map(&mut resolve_iface)
+                .unwrap_or_else(|| "route".to_string());
+            if acc.ignored_ifaces.contains(&iface_name) {
+                offset = next_offset;
+                continue;
+            }
+
+            if let Some(raw_dst) = dst_bytes {
+                match rtm_family {
+                    LINUX_AF_INET if raw_dst.len() >= 4 && rtm_dst_len <= 32 => {
+                        let ip4 = Ipv4Addr::new(raw_dst[0], raw_dst[1], raw_dst[2], raw_dst[3]);
+                        if rtm_dst_len == 32 && acc.ignore_v4.contains(&ip4) {
+                            offset = next_offset;
+                            continue;
+                        }
+                        if let Some(cidr) = Ipv4Cidr::new(ip4, rtm_dst_len)
+                            && acc.seen_v4.insert((iface_name.clone(), cidr))
+                        {
+                            acc.out.ipv4.push((iface_name, cidr));
+                        }
+                    }
+                    LINUX_AF_INET6 if raw_dst.len() >= 16 && rtm_dst_len <= 128 => {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(&raw_dst[..16]);
+                        let ip6 = Ipv6Addr::from(octets);
+                        if rtm_dst_len == 128 && acc.ignore_v6.contains(&ip6) {
+                            offset = next_offset;
+                            continue;
+                        }
+                        if let Some(cidr) = Ipv6Cidr::new(ip6, rtm_dst_len)
+                            && acc.seen_v6.insert((iface_name.clone(), cidr))
+                        {
+                            acc.out.ipv6.push((iface_name, cidr));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            offset = next_offset;
+        }
+        (false, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_routes {
+        use std::collections::HashSet;
+        use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+        use std::io;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        use log::{debug, warn};
+
+        use super::{LinuxRouteAccum, parse_linux_netlink_route_buffer};
+        use crate::addr_space::{HostOccupiedRanges, Ipv4Cidr, Ipv6Cidr};
+        use crate::settings::VpnSettings;
+
+        const AF_NETLINK: c_int = 16;
+        const SOCK_DGRAM: c_int = 2;
+        const SOCK_CLOEXEC: c_int = 0x80000;
+        const NETLINK_ROUTE: c_int = 0;
+        const SOL_SOCKET: c_int = 1;
+        const SO_RCVTIMEO: c_int = 20;
+        const NLM_F_REQUEST: u16 = 0x0001;
+        const NLM_F_DUMP: u16 = 0x0300;
+        const RTM_GETROUTE: u16 = 26;
+        const AF_INET_U8: u8 = 2;
+        const AF_INET6_U8: u8 = 10;
+        const IF_NAMESIZE: usize = 16;
+        const EINTR: i32 = 4;
+        const EPERM: i32 = 1;
+        const EACCES: i32 = 13;
+
+        #[repr(C)]
+        struct SockAddrNl {
+            nl_family: u16,
+            nl_pad: u16,
+            nl_pid: u32,
+            nl_groups: u32,
+        }
+
+        #[repr(C)]
+        struct TimeVal {
+            tv_sec: isize,
+            tv_usec: isize,
+        }
+
+        unsafe extern "C" {
+            fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+            fn bind(fd: c_int, addr: *const SockAddrNl, addrlen: u32) -> c_int;
+            fn sendto(
+                fd: c_int,
+                buf: *const c_void,
+                len: usize,
+                flags: c_int,
+                dest_addr: *const SockAddrNl,
+                addrlen: u32,
+            ) -> isize;
+            fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+            fn setsockopt(
+                fd: c_int,
+                level: c_int,
+                optname: c_int,
+                optval: *const c_void,
+                optlen: u32,
+            ) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            fn if_indextoname(ifindex: c_uint, ifname: *mut c_char) -> *mut c_char;
+        }
+
+        struct OwnedFd(c_int);
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                unsafe {
+                    close(self.0);
+                }
+            }
+        }
+
+        fn iface_name_from_index(idx: u32) -> String {
+            if idx == 0 {
+                return "route".to_string();
+            }
+            let mut buf = [0 as c_char; IF_NAMESIZE + 1];
+            let res = unsafe { if_indextoname(idx as c_uint, buf.as_mut_ptr()) };
+            if res.is_null() {
+                format!("if{idx}")
+            } else {
+                unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+
+        fn dump_family(
+            fd: c_int,
+            family: u8,
+            seq: u32,
+            acc: &mut LinuxRouteAccum<'_>,
+            max_total_bytes: usize,
+        ) -> bool {
+            // 16-byte nlmsghdr + 12-byte rtmsg (all zero except rtm_family) = 28 bytes.
+            let mut req = [0u8; 28];
+            req[0..4].copy_from_slice(&28u32.to_ne_bytes());
+            req[4..6].copy_from_slice(&RTM_GETROUTE.to_ne_bytes());
+            req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+            req[8..12].copy_from_slice(&seq.to_ne_bytes());
+            req[16] = family;
+
+            let kernel_addr = SockAddrNl {
+                nl_family: AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            };
+            let sent = unsafe {
+                sendto(
+                    fd,
+                    req.as_ptr().cast::<c_void>(),
+                    req.len(),
+                    0,
+                    &kernel_addr,
+                    std::mem::size_of::<SockAddrNl>() as u32,
+                )
+            };
+            if sent < 0 {
+                let err = io::Error::last_os_error();
+                debug!("netlink RTM_GETROUTE sendto(af={family}) failed: {err}");
+                return false;
+            }
+
+            let mut recv_buf = vec![0u8; 65_536];
+            let mut total_read = 0usize;
+            while total_read < max_total_bytes {
+                let n = unsafe {
+                    recv(
+                        fd,
+                        recv_buf.as_mut_ptr().cast::<c_void>(),
+                        recv_buf.len(),
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINTR) {
+                        continue;
+                    }
+                    debug!("netlink RTM_GETROUTE recv(af={family}) failed: {err}");
+                    return false;
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+                total_read = total_read.saturating_add(n);
+                let (done, saw_err) =
+                    parse_linux_netlink_route_buffer(&recv_buf[..n], acc, iface_name_from_index);
+                if saw_err {
+                    return false;
+                }
+                if done {
+                    return true;
+                }
+            }
+            true
+        }
+
+        pub(super) fn append_linux_kernel_routes(
+            ignored_ifaces: &HashSet<String>,
+            ignore_v4: &[Ipv4Addr],
+            ignore_v6: &[Ipv6Addr],
+            seen_v4: &mut HashSet<(String, Ipv4Cidr)>,
+            seen_v6: &mut HashSet<(String, Ipv6Cidr)>,
+            out: &mut HostOccupiedRanges,
+            settings: &VpnSettings,
+        ) -> bool {
+            let raw_fd = unsafe { socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE) };
+            if raw_fd < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(EPERM | EACCES)) {
+                    debug!("netlink socket denied: {err}");
+                } else {
+                    warn!("netlink socket creation failed: {err}");
+                }
+                return false;
+            }
+            let fd = OwnedFd(raw_fd);
+
+            let tv = TimeVal {
+                tv_sec: 2,
+                tv_usec: 0,
+            };
+            unsafe {
+                setsockopt(
+                    fd.0,
+                    SOL_SOCKET,
+                    SO_RCVTIMEO,
+                    (&raw const tv).cast::<c_void>(),
+                    std::mem::size_of::<TimeVal>() as u32,
+                );
+            }
+
+            let local_addr = SockAddrNl {
+                nl_family: AF_NETLINK as u16,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            };
+            if unsafe { bind(fd.0, &local_addr, std::mem::size_of::<SockAddrNl>() as u32) } != 0 {
+                let err = io::Error::last_os_error();
+                debug!("netlink bind failed: {err}");
+                return false;
+            }
+
+            let lim = settings.limits();
+            let max_total_bytes = lim.max_route_buf_bytes();
+            let mut acc = LinuxRouteAccum {
+                ignored_ifaces,
+                ignore_v4,
+                ignore_v6,
+                seen_v4,
+                seen_v6,
+                out,
+                entries: 0,
+                max_route_entries: lim.max_route_entries(),
+            };
+            let v4_ok = dump_family(fd.0, AF_INET_U8, 1, &mut acc, max_total_bytes);
+            let v6_ok = dump_family(fd.0, AF_INET6_U8, 2, &mut acc, max_total_bytes);
+            v4_ok || v6_ok
         }
     }
 }
@@ -2216,9 +2636,14 @@ mod tests {
 
     #[test]
     fn probe_source_summary_variants_and_ipv6_multi_conflict_recording() {
+        #[cfg(target_os = "linux")]
+        let expected_kernel = "netlink(RTM_GETROUTE)";
+        #[cfg(not(target_os = "linux"))]
+        let expected_kernel = "sysctl(NET_RT_DUMP)";
+
         assert_eq!(
             HostProbeMetadata::build_summary(true, 0),
-            "getifaddrs + sysctl(NET_RT_DUMP)"
+            format!("getifaddrs + {expected_kernel}")
         );
         assert_eq!(
             HostProbeMetadata::build_summary(false, 42),
@@ -2226,7 +2651,7 @@ mod tests {
         );
         assert_eq!(
             HostProbeMetadata::build_summary(true, 42),
-            "getifaddrs + sysctl(NET_RT_DUMP) + host handoff (42 routes)"
+            format!("getifaddrs + {expected_kernel} + host handoff (42 routes)")
         );
 
         let settings = VpnSettings::default();
@@ -2263,6 +2688,104 @@ mod tests {
                 "fd6e::/16 skipped — overlaps utun6 (fd6e:1234::/48)".to_string(),
                 "100.64.0.0/10 skipped — overlaps utun4 (100.64.0.0/10)".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn linux_netlink_route_parser_handles_v4_v6_self_exclusion_and_filters() {
+        use std::collections::HashSet;
+
+        fn push_nl_route(
+            buf: &mut Vec<u8>,
+            family: u8,
+            dst_len: u8,
+            rtm_type: u8,
+            dst: Option<&[u8]>,
+            oif: Option<u32>,
+        ) {
+            let start = buf.len();
+            // nlmsghdr (16 bytes) + rtmsg (12 bytes)
+            buf.extend_from_slice(&[0u8; 28]);
+            buf[start + 4..start + 6].copy_from_slice(&24u16.to_ne_bytes()); // RTM_NEWROUTE
+            buf[start + 16] = family;
+            buf[start + 17] = dst_len;
+            buf[start + 22] = rtm_type;
+
+            if let Some(d) = dst {
+                let rta_len = (4 + d.len()) as u16;
+                buf.extend_from_slice(&rta_len.to_ne_bytes());
+                buf.extend_from_slice(&1u16.to_ne_bytes()); // RTA_DST
+                buf.extend_from_slice(d);
+                while !(buf.len() - start).is_multiple_of(4) {
+                    buf.push(0);
+                }
+            }
+            if let Some(idx) = oif {
+                buf.extend_from_slice(&8u16.to_ne_bytes());
+                buf.extend_from_slice(&4u16.to_ne_bytes()); // RTA_OIF
+                buf.extend_from_slice(&idx.to_ne_bytes());
+            }
+            let total = (buf.len() - start) as u32;
+            buf[start..start + 4].copy_from_slice(&total.to_ne_bytes());
+        }
+
+        let mut buf = Vec::new();
+        // Default route (dst_len=0) -> skipped.
+        push_nl_route(&mut buf, 2, 0, 1, None, Some(2));
+        // Tailscale 100.64.0.0/10 on ifindex 3 (tailscale0) -> kept.
+        push_nl_route(&mut buf, 2, 10, 1, Some(&[100, 64, 0, 0]), Some(3));
+        // Blackhole route (RTN_BLACKHOLE=6) -> skipped.
+        push_nl_route(&mut buf, 2, 15, 6, Some(&[198, 18, 0, 0]), Some(2));
+        // Self-interface route on ifindex 9 (ncmesh0) -> skipped.
+        push_nl_route(&mut buf, 2, 16, 1, Some(&[172, 31, 0, 0]), Some(9));
+        // IPv6 route fd00::/16 on ifindex 4 (wg0) -> kept.
+        let mut fd00 = [0u8; 16];
+        fd00[0] = 0xfd;
+        push_nl_route(&mut buf, 10, 16, 1, Some(&fd00), Some(4));
+        // NLMSG_DONE
+        let done_start = buf.len();
+        buf.extend_from_slice(&[0u8; 16]);
+        buf[done_start..done_start + 4].copy_from_slice(&16u32.to_ne_bytes());
+        buf[done_start + 4..done_start + 6].copy_from_slice(&3u16.to_ne_bytes());
+
+        let mut ignored = HashSet::new();
+        ignored.insert("ncmesh0".to_string());
+        let mut seen_v4 = HashSet::new();
+        let mut seen_v6 = HashSet::new();
+        let mut out = HostOccupiedRanges::default();
+        let mut acc = unix_probe::LinuxRouteAccum {
+            ignored_ifaces: &ignored,
+            ignore_v4: &[],
+            ignore_v6: &[],
+            seen_v4: &mut seen_v4,
+            seen_v6: &mut seen_v6,
+            out: &mut out,
+            entries: 0,
+            max_route_entries: 1024,
+        };
+        let (done, saw_err) =
+            unix_probe::parse_linux_netlink_route_buffer(&buf, &mut acc, |idx| match idx {
+                2 => "eth0".to_string(),
+                3 => "tailscale0".to_string(),
+                4 => "wg0".to_string(),
+                9 => "ncmesh0".to_string(),
+                other => format!("if{other}"),
+            });
+        assert!(done);
+        assert!(!saw_err);
+        assert_eq!(
+            out.ipv4,
+            vec![(
+                "tailscale0".to_string(),
+                Ipv4Cidr::parse_cidr("100.64.0.0/10").unwrap()
+            )]
+        );
+        assert_eq!(
+            out.ipv6,
+            vec![(
+                "wg0".to_string(),
+                Ipv6Cidr::parse_cidr("fd00::/16").unwrap()
+            )]
         );
     }
 }
