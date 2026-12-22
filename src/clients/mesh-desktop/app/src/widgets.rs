@@ -232,8 +232,8 @@ pub fn copy_button(
     }
 }
 
-/// Single-line text input locked to an exact [`ControlSize`] height so it aligns
-/// pixel-for-pixel with adjacent buttons and combo boxes.
+/// Single-line text input locked to an exact [`ControlSize`] height and explicit width
+/// so it aligns pixel-for-pixel with adjacent buttons and never stretches in `right_to_left` rows.
 #[allow(clippy::too_many_arguments)]
 pub fn styled_text_input(
     ui: &mut egui::Ui,
@@ -247,32 +247,98 @@ pub fn styled_text_input(
 ) -> Response {
     let h = size.height(settings);
     let inner_h = (h - 2.0).max(20.0);
+    let inner_w = (width - 22.0).max(60.0);
     egui::Frame::new()
         .fill(theme.input_bg)
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(CornerRadius::same(settings.layout().control_radius()))
         .inner_margin(Margin::symmetric(10, 0))
         .show(ui, |ui| {
-            ui.set_min_height(inner_h);
-            ui.set_max_height(inner_h);
-            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                let mut edit = TextEdit::singleline(value)
-                    .frame(false)
-                    .desired_width((width - 22.0).max(60.0))
-                    .vertical_align(Align::Center)
-                    .hint_text(hint);
-                if monospace {
-                    edit = edit.font(egui::TextStyle::Monospace);
-                }
-                ui.add(edit)
-            })
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, inner_h),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    let mut edit = TextEdit::singleline(value)
+                        .frame(false)
+                        .desired_width(inner_w)
+                        .vertical_align(Align::Center)
+                        .hint_text(hint);
+                    if monospace {
+                        edit = edit.font(egui::TextStyle::Monospace);
+                    }
+                    ui.add(edit)
+                },
+            )
             .inner
         })
         .inner
 }
 
-/// Toolbar status/toggle pill locked to exact `toolbar_control_height()` (`30px`) so every
-/// control in the top bar shares identical vertical height and center alignment.
+#[allow(clippy::too_many_arguments)]
+fn draw_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: SemanticTone,
+    show_dot: bool,
+    clickable: bool,
+    height: f32,
+    font_size: f32,
+    h_pad: f32,
+    radius: u8,
+    dot_diameter: f32,
+    theme: ThemeColors,
+) -> Response {
+    let color = tone_color(tone, theme);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(font_size), color);
+    let dot_gap = if show_dot { 6.0 } else { 0.0 };
+    let dot_w = if show_dot { dot_diameter } else { 0.0 };
+    let width = (h_pad * 2.0 + dot_w + dot_gap + galley.size().x).ceil();
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+
+    let alpha_fill = if clickable && response.hovered() {
+        46
+    } else {
+        28
+    };
+    let alpha_stroke = if clickable && response.hovered() {
+        130
+    } else {
+        76
+    };
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_fill);
+    let stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_stroke),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = rect.left() + h_pad;
+    if show_dot {
+        let center = Pos2::new(x + dot_diameter * 0.5, rect.center().y);
+        painter.circle_filled(center, dot_diameter * 0.5, color);
+        x += dot_diameter + dot_gap;
+    }
+    let text_pos = Pos2::new(x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, color);
+    response
+}
+
+/// Toolbar status/toggle pill locked to exact `toolbar_control_height()` (`30px`) and content width
+/// so every control in the top bar shares identical height without stretching in `right_to_left`.
 pub fn toolbar_pill(
     ui: &mut egui::Ui,
     label: &str,
@@ -282,42 +348,19 @@ pub fn toolbar_pill(
     theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) -> Response {
-    let color = tone_color(tone, theme);
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
-    let stroke = Stroke::new(
-        1.0_f32,
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 76),
-    );
-    let h = settings.layout().toolbar_control_height();
-    let inner_h = (h - 2.0).max(20.0);
-    let resp = egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
-        .inner_margin(Margin::symmetric(12, 0))
-        .show(ui, |ui| {
-            ui.set_min_height(inner_h);
-            ui.set_max_height(inner_h);
-            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if show_dot {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.5, color);
-                }
-                ui.label(
-                    RichText::new(label)
-                        .size(settings.typography().meta())
-                        .strong()
-                        .color(color),
-                );
-            });
-        })
-        .response;
-    if clickable {
-        resp.interact(Sense::click())
-    } else {
-        resp
-    }
+    draw_pill(
+        ui,
+        label,
+        tone,
+        show_dot,
+        clickable,
+        settings.layout().toolbar_control_height(),
+        settings.typography().meta(),
+        12.0,
+        settings.layout().control_radius(),
+        7.0,
+        theme,
+    )
 }
 
 /// Renders an uppercase eyebrow label (`12pt` semibold).
@@ -330,7 +373,7 @@ pub fn eyebrow(ui: &mut egui::Ui, text: &str, theme: ThemeColors, settings: &Des
     );
 }
 
-/// Renders a crisp inline semantic badge pill (`22px` fixed height) with optional status dot.
+/// Renders a crisp inline semantic badge pill (`22px` fixed height, exact content width).
 pub fn semantic_pill(
     ui: &mut egui::Ui,
     label: &str,
@@ -339,36 +382,19 @@ pub fn semantic_pill(
     theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) -> Response {
-    let color = tone_color(tone, theme);
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
-    let stroke = Stroke::new(
-        1.0_f32,
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 76),
-    );
-    let inner_h = (settings.layout().pill_height() - 2.0).max(16.0);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(Margin::symmetric(9, 0))
-        .show(ui, |ui| {
-            ui.set_min_height(inner_h);
-            ui.set_max_height(inner_h);
-            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                if show_dot {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.0, color);
-                }
-                ui.label(
-                    RichText::new(label)
-                        .size(settings.typography().eyebrow())
-                        .strong()
-                        .color(color),
-                );
-            });
-        })
-        .response
+    draw_pill(
+        ui,
+        label,
+        tone,
+        show_dot,
+        false,
+        settings.layout().pill_height(),
+        settings.typography().eyebrow(),
+        9.0,
+        11,
+        6.0,
+        theme,
+    )
 }
 
 /// Balanced two-column split with an explicit generous gutter (replacing cramped `ui.columns(2)`).
