@@ -107,6 +107,23 @@ public final class TunnelController {
         )
     }
 
+    private struct UncheckedSendableManagers: @unchecked Sendable {
+        let value: [NETunnelProviderManager]
+    }
+
+    private static func loadAllManagers() async throws -> [NETunnelProviderManager] {
+        let box: UncheckedSendableManagers = try await withCheckedThrowingContinuation { continuation in
+            NETunnelProviderManager.loadAllFromPreferences { managers, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: UncheckedSendableManagers(value: managers ?? []))
+                }
+            }
+        }
+        return box.value
+    }
+
     /// Read-only check of whether the `ncmesh Mesh VPN` profile is already installed and its current status.
     /// Does NOT save preferences or trigger any OS permission prompt.
     public func detectInstalledManagerStatus() async -> (installed: Bool, status: NEVPNStatus) {
@@ -117,7 +134,7 @@ public final class TunnelController {
             return (false, .invalid)
         }
         do {
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let managers = try await Self.loadAllManagers()
             if let existing = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
                     == settings.bundle.tunnelExtensionBundleIdentifier
@@ -146,7 +163,7 @@ public final class TunnelController {
         }
         do {
             let hostCidrs = probeHostOccupiedCidrs()
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let managers = try await Self.loadAllManagers()
             if let existing = managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
                     == settings.bundle.tunnelExtensionBundleIdentifier
