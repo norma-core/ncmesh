@@ -956,10 +956,12 @@ fn show_peer_inspector(
                 } else {
                     for (i, cand) in peer.candidates.iter().enumerate() {
                         if i > 0 {
+                            ui.add_space(6.0);
                             hairline(ui, true, theme);
                             ui.add_space(6.0);
                         }
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let tone = if cand.active {
                                 SemanticTone::Ok
                             } else {
@@ -968,30 +970,34 @@ fn show_peer_inspector(
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             ui.painter()
                                 .circle_filled(r.center(), 3.5, tone_color(tone, theme));
-                            ui.label(
-                                RichText::new(&cand.path)
-                                    .size(typo.meta())
-                                    .monospace()
-                                    .strong()
-                                    .color(theme.primary_text),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&cand.path)
+                                        .size(typo.meta())
+                                        .monospace()
+                                        .strong()
+                                        .color(theme.primary_text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&cand.path);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let score = cand
                                         .score_ms
-                                        .map(|s| format!("{s:.0} score"))
+                                        .map(|s| format!("{s:.0} ms"))
                                         .unwrap_or_else(|| "—".to_string());
                                     ui.label(
                                         RichText::new(score)
-                                            .size(typo.eyebrow())
+                                            .size(typo.meta())
                                             .monospace()
-                                            .color(theme.secondary_text),
+                                            .strong()
+                                            .color(theme.primary_text),
                                     );
                                 },
                             );
                         });
-                        ui.add_space(4.0);
                     }
                 }
             });

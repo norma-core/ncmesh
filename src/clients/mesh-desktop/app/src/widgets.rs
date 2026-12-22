@@ -504,6 +504,7 @@ pub fn two_column_split(
             Vec2::new(col_w, 0.0),
             egui::Layout::top_down(Align::LEFT),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.set_min_width(col_w);
                 ui.set_max_width(col_w);
                 left(ui);
@@ -514,6 +515,7 @@ pub fn two_column_split(
             Vec2::new(col_w, 0.0),
             egui::Layout::top_down(Align::LEFT),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.set_min_width(col_w);
                 ui.set_max_width(col_w);
                 right(ui);
@@ -549,6 +551,7 @@ pub fn three_column_strip(
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_min_width(inner_w);
                             ui.set_max_width(inner_w);
                             c0(ui);
@@ -566,6 +569,7 @@ pub fn three_column_strip(
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_min_width(inner_w);
                             ui.set_max_width(inner_w);
                             c1(ui);
@@ -583,6 +587,7 @@ pub fn three_column_strip(
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_min_width(inner_w);
                             ui.set_max_width(inner_w);
                             c2(ui);

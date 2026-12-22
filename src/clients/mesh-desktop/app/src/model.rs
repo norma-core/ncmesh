@@ -358,7 +358,7 @@ pub struct PathCandidateSnapshot {
     pub rtt_ms: Option<f64>,
     #[serde(default)]
     pub loss_pct: Option<f64>,
-    #[serde(default)]
+    #[serde(default, alias = "score")]
     pub score_ms: Option<f64>,
     #[serde(default)]
     pub active: bool,
