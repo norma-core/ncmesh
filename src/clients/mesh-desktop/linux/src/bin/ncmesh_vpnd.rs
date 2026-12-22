@@ -143,7 +143,7 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
     Ok(vec![spec])
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -210,7 +210,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 async fn wait_for_shutdown_signal() {
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -226,9 +226,9 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn main() -> ExitCode {
     let _ = Args::parse();
-    eprintln!("ncmesh-vpnd requires Linux (/dev/net/tun and AF_NETLINK).");
+    eprintln!("ncmesh-vpnd requires Linux (/dev/net/tun) or FreeBSD (/dev/tun).");
     ExitCode::FAILURE
 }

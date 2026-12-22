@@ -40,6 +40,7 @@
 
 ## Local Verification
 
-- Rust (`vpn-core`, Linux daemon & desktop UI): `cargo test --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-desktop`, `cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-desktop --all-targets -- -D warnings`, `clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h`, `cmp -s` both headers.
+- Rust (`vpn-core`, Linux/FreeBSD headless daemon & desktop UI): `cargo test --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-desktop`, `cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-desktop --all-targets -- -D warnings`, `clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h`, `cmp -s` both headers.
+- FreeBSD headless build (no GUI; `rc.d` script in `mesh-desktop/freebsd/`): `cargo build --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux` and `cargo test --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux`.
 - Linux kernel netns test: `unshare -Urn cargo test --locked -p ncmesh-vpn-linux --test linux_kernel_tests -- --nocapture`.
 - macOS (`cd src/clients/mesh-desktop/macos`): `swift test --disable-sandbox`, `swiftc -typecheck -swift-version 6 -warnings-as-errors -I .build/debug/Modules -I Sources/CNcmeshVpn Extension/main.swift Extension/PacketTunnelProvider.swift`, `./Scripts/bundle-app.sh release`, `plutil -lint build/ncmesh.app/Contents/Info.plist`, then `make check`.

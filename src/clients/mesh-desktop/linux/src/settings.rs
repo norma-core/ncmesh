@@ -228,6 +228,12 @@ pub struct LinuxVpnSettings {
 
 impl Default for LinuxVpnSettings {
     fn default() -> Self {
+        #[cfg(target_os = "freebsd")]
+        let (default_socket_path, default_state_dir) =
+            ("/var/run/ncmesh/vpnd.sock", "/var/db/ncmesh");
+        #[cfg(not(target_os = "freebsd"))]
+        let (default_socket_path, default_state_dir) = ("/run/ncmesh/vpnd.sock", "/var/lib/ncmesh");
+
         Self {
             default_interface_name: "ncmesh0".to_string(),
             max_concurrent_tunnels: 16,
@@ -239,8 +245,8 @@ impl Default for LinuxVpnSettings {
             exit_route_metric: 50,
             underlay_bypass_metric: 20,
 
-            default_socket_path: "/run/ncmesh/vpnd.sock".to_string(),
-            default_state_dir: "/var/lib/ncmesh".to_string(),
+            default_socket_path: default_socket_path.to_string(),
+            default_state_dir: default_state_dir.to_string(),
             max_ipc_request_bytes: 65_536,
             max_ipc_response_bytes: 2 * 1024 * 1024,
             max_ipc_clients: 32,

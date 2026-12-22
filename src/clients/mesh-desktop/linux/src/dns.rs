@@ -7,7 +7,10 @@
 
 use std::net::IpAddr;
 
-use log::{debug, warn};
+use log::debug;
+#[cfg(not(target_os = "freebsd"))]
+use log::warn;
+#[cfg(not(target_os = "freebsd"))]
 use tokio::process::Command;
 
 use crate::route_plan::LinuxDnsSpec;
@@ -43,6 +46,7 @@ pub fn build_resolvectl_revert_args(iface: &str) -> Vec<String> {
     vec!["revert".to_string(), iface.to_string()]
 }
 
+#[cfg(not(target_os = "freebsd"))]
 async fn run_resolvectl(args: &[String], settings: &LinuxVpnSettings) -> Result<(), String> {
     let timeout = settings.timers().resolvectl_timeout();
     let mut cmd = Command::new("resolvectl");
@@ -70,47 +74,70 @@ pub async fn apply_split_dns(
     spec: Option<&LinuxDnsSpec>,
     settings: &LinuxVpnSettings,
 ) -> DnsApplyOutcome {
-    let Some(spec) = spec else {
-        return revert_split_dns(iface, settings).await;
-    };
-    if spec.servers.is_empty() {
-        return revert_split_dns(iface, settings).await;
-    }
-
-    let dns_args = build_resolvectl_dns_args(iface, &spec.servers);
-    if let Err(err) = run_resolvectl(&dns_args, settings).await {
-        warn!(
-            "split DNS via systemd-resolved unavailable on {iface} ({err}); direct queries to {:?} still work",
-            spec.servers
+    #[cfg(target_os = "freebsd")]
+    {
+        let _ = (iface, spec, settings);
+        debug!(
+            "FreeBSD uses local_unbound/resolvconf; skipping resolvectl on {iface} (virtual *.mesh DNS active on TUN resolver IPs)"
         );
-        return DnsApplyOutcome::Unavailable(err);
-    }
-
-    let domain_args = build_resolvectl_domain_args(iface, &spec.domain);
-    if let Err(err) = run_resolvectl(&domain_args, settings).await {
-        warn!(
-            "failed to set ~{} routing domain on {iface}: {err}",
-            spec.domain
+        return DnsApplyOutcome::Unavailable(
+            "FreeBSD uses local_unbound/resolvconf; configure a forward-zone for .mesh".to_string(),
         );
-        let _ = run_resolvectl(&build_resolvectl_revert_args(iface), settings).await;
-        return DnsApplyOutcome::Unavailable(err);
     }
 
-    debug!(
-        "configured systemd-resolved split DNS on {iface}: servers={:?} domain=~{}",
-        spec.servers, spec.domain
-    );
-    DnsApplyOutcome::Applied
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let Some(spec) = spec else {
+            return revert_split_dns(iface, settings).await;
+        };
+        if spec.servers.is_empty() {
+            return revert_split_dns(iface, settings).await;
+        }
+
+        let dns_args = build_resolvectl_dns_args(iface, &spec.servers);
+        if let Err(err) = run_resolvectl(&dns_args, settings).await {
+            warn!(
+                "split DNS via systemd-resolved unavailable on {iface} ({err}); direct queries to {:?} still work",
+                spec.servers
+            );
+            return DnsApplyOutcome::Unavailable(err);
+        }
+
+        let domain_args = build_resolvectl_domain_args(iface, &spec.domain);
+        if let Err(err) = run_resolvectl(&domain_args, settings).await {
+            warn!(
+                "failed to set ~{} routing domain on {iface}: {err}",
+                spec.domain
+            );
+            let _ = run_resolvectl(&build_resolvectl_revert_args(iface), settings).await;
+            return DnsApplyOutcome::Unavailable(err);
+        }
+
+        debug!(
+            "configured systemd-resolved split DNS on {iface}: servers={:?} domain=~{}",
+            spec.servers, spec.domain
+        );
+        DnsApplyOutcome::Applied
+    }
 }
 
 /// Reverts per-interface `systemd-resolved` settings on `iface`.
 pub async fn revert_split_dns(iface: &str, settings: &LinuxVpnSettings) -> DnsApplyOutcome {
-    let args = build_resolvectl_revert_args(iface);
-    match run_resolvectl(&args, settings).await {
-        Ok(()) => DnsApplyOutcome::Reverted,
-        Err(err) => {
-            debug!("resolvectl revert {iface} skipped: {err}");
-            DnsApplyOutcome::Unavailable(err)
+    #[cfg(target_os = "freebsd")]
+    {
+        let _ = (iface, settings);
+        return DnsApplyOutcome::Unavailable("FreeBSD does not use resolvectl".to_string());
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    {
+        let args = build_resolvectl_revert_args(iface);
+        match run_resolvectl(&args, settings).await {
+            Ok(()) => DnsApplyOutcome::Reverted,
+            Err(err) => {
+                debug!("resolvectl revert {iface} skipped: {err}");
+                DnsApplyOutcome::Unavailable(err)
+            }
         }
     }
 }

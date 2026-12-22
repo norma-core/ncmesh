@@ -1423,7 +1423,7 @@ mod unix_probe {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let sysctl_ok = macos_routes::append_macos_kernel_routes(
             &ignored_ifaces,
             ignore_v4,
@@ -1443,7 +1443,7 @@ mod unix_probe {
             &mut out,
             settings,
         );
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
         let sysctl_ok = false;
 
         let mut sorted_ignored: Vec<String> = ignored_ifaces.into_iter().collect();
@@ -1456,7 +1456,7 @@ mod unix_probe {
         out
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     mod macos_routes {
         use std::collections::HashSet;
         use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -1483,7 +1483,12 @@ mod unix_probe {
         const ENOMEM: i32 = 12;
 
         // Verified against macOS SDK <net/route.h>: sizeof(struct rt_msghdr) == 92.
+        #[cfg(target_os = "macos")]
         const RT_MSGHDR_LEN: usize = 92;
+        // FreeBSD <net/route.h>: 32-byte fixed prefix + u_long rtm_inits + 14 u_long rt_metrics
+        // (152 bytes on 64-bit FreeBSD, 92 bytes on 32-bit FreeBSD).
+        #[cfg(target_os = "freebsd")]
+        const RT_MSGHDR_LEN: usize = 32 + 15 * std::mem::size_of::<std::ffi::c_ulong>();
 
         unsafe extern "C" {
             fn sysctl(
@@ -1512,8 +1517,19 @@ mod unix_probe {
             }
         }
 
+        #[cfg(target_os = "macos")]
         fn roundup_bsd(sa_len: usize) -> usize {
             if sa_len == 0 { 4 } else { (sa_len + 3) & !3 }
+        }
+
+        #[cfg(target_os = "freebsd")]
+        fn roundup_bsd(sa_len: usize) -> usize {
+            let align = std::mem::size_of::<std::ffi::c_long>();
+            if sa_len == 0 {
+                align
+            } else {
+                (sa_len + align - 1) & !(align - 1)
+            }
         }
 
         pub(super) fn append_macos_kernel_routes(

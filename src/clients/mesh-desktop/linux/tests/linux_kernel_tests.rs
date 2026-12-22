@@ -70,7 +70,7 @@ async fn unix_ipc_server_roundtrip_permissions_and_cleanup() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_kernel_multi_interface_tun_netlink_shifting_and_dns() {
     use std::net::{Ipv6Addr, SocketAddrV6};
@@ -129,9 +129,13 @@ async fn live_kernel_multi_interface_tun_netlink_shifting_and_dns() {
     assert_eq!(summaries.len(), 2);
     assert_eq!(summaries[0].interface, "ncm0");
     assert_eq!(summaries[1].interface, "ncm1");
+    #[cfg(target_os = "linux")]
+    let expected_probe = "netlink(RTM_GETROUTE)";
+    #[cfg(target_os = "freebsd")]
+    let expected_probe = "sysctl(NET_RT_DUMP)";
     assert!(
-        summaries[0].probe_source.contains("netlink(RTM_GETROUTE)"),
-        "expected netlink probe source, got: {}",
+        summaries[0].probe_source.contains(expected_probe),
+        "expected {expected_probe} probe source, got: {}",
         summaries[0].probe_source
     );
     // Second interface must see ncm0's live kernel routes and shift to non-overlapping prefixes!

@@ -530,7 +530,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test ncmesh and mesh-relay on FreeBSD 15
+      - name: Build and test ncmesh, mesh-relay, and headless VPN daemon on FreeBSD 15
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           release: "15"
@@ -538,13 +538,17 @@ jobs:
           prepare: |
             set -e
             pkg install -y curl cmake ninja nasm llvm
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy
             export PATH="$HOME/.cargo/bin:$PATH"
             pkg install -y rust-bindgen-cli || cargo install --locked bindgen-cli
           run: |
             set -e
             export PATH="$HOME/.cargo/bin:$PATH"
             export LIBCLANG_PATH="$(dirname "$(find /usr/local -name 'libclang.so' -print -quit)")"
-            cargo build --locked -p mesh-node -p mesh-relay
+            kldload -n if_tuntap || true
+            cargo build --locked -p mesh-node -p mesh-relay -p ncmesh-vpn-core -p ncmesh-vpn-linux
+            cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux --all-targets -- -D warnings
             cargo test --locked --no-fail-fast -p ncmesh --lib
             cargo test --locked --no-fail-fast -p mesh-relay
+            cargo test --locked --no-fail-fast -p ncmesh-vpn-core
+            cargo test --locked --no-fail-fast -p ncmesh-vpn-linux

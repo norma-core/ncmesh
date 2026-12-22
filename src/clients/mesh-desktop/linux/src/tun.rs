@@ -223,7 +223,275 @@ mod platform {
     fn _assert_c_int(_: c_int) {}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "freebsd")]
+mod platform {
+    use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+    use std::io;
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use log::trace;
+    use tokio::io::unix::AsyncFd;
+
+    const TUN_CLONE_PATH: &str = "/dev/tun";
+    // FreeBSD <net/if_tun.h>: _IOW('t', 96, int) -> enables 4-byte network-byte-order
+    // address family header so one /dev/tun device carries both IPv4 and IPv6.
+    const TUNSIFHEAD: c_ulong = 0x8004_7460;
+
+    unsafe extern "C" {
+        fn fdevname_r(fd: c_int, buf: *mut c_char, len: c_int) -> *mut c_char;
+    }
+
+    pub struct SharedTunFd {
+        fd: Option<OwnedFd>,
+        name: String,
+    }
+
+    impl Drop for SharedTunFd {
+        fn drop(&mut self) {
+            // Close the cloned /dev/tun fd first, then destroy the kernel interface.
+            self.fd.take();
+            if !self.name.is_empty() {
+                let _ = Command::new("/sbin/ifconfig")
+                    .args([self.name.as_str(), "destroy"])
+                    .output();
+            }
+        }
+    }
+
+    impl AsRawFd for SharedTunFd {
+        fn as_raw_fd(&self) -> RawFd {
+            self.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+        }
+    }
+
+    impl AsFd for SharedTunFd {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.fd
+                .as_ref()
+                .expect("TUN fd open while borrowed")
+                .as_fd()
+        }
+    }
+
+    /// Opened FreeBSD `/dev/tun` device (`TUNSIFHEAD`) ready to be split into async reader & writer.
+    pub struct TunDevice {
+        fd: Arc<SharedTunFd>,
+        name: String,
+        ifindex: u32,
+    }
+
+    /// Non-blocking inbound writer invoked from `ncmesh-vpn-core`'s inbound packet callback.
+    #[derive(Clone)]
+    pub struct TunWriter {
+        fd: Arc<SharedTunFd>,
+        stopping: Arc<AtomicBool>,
+    }
+
+    /// Async outbound reader driven by Tokio's `AsyncFd`.
+    pub struct TunReader {
+        async_fd: AsyncFd<Arc<SharedTunFd>>,
+        stopping: Arc<AtomicBool>,
+    }
+
+    impl TunDevice {
+        /// Opens a cloned FreeBSD `/dev/tun` interface with `TUNSIFHEAD` enabled and renames it
+        /// to `requested_name`.
+        pub fn open(requested_name: &str) -> io::Result<Self> {
+            if requested_name.is_empty() || requested_name.len() >= 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "interface name must be 1..15 ASCII bytes",
+                ));
+            }
+            let cpath = CString::new(TUN_CLONE_PATH).expect("static path has no NUL");
+            // SAFETY: cpath is NUL-terminated; open returns a fresh fd or -1.
+            let raw_fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: raw_fd is a valid newly opened descriptor.
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+            let one: c_int = 1;
+            // SAFETY: TUNSIFHEAD expects a pointer to c_int on a /dev/tun fd.
+            #[allow(clippy::useless_conversion)]
+            let rc = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSIFHEAD as libc::Ioctl, &one) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut dev_buf = [0 as c_char; 64];
+            // SAFETY: dev_buf is valid writable storage for fdevname_r.
+            let dev_ptr = unsafe {
+                fdevname_r(
+                    owned.as_raw_fd(),
+                    dev_buf.as_mut_ptr(),
+                    dev_buf.len() as c_int,
+                )
+            };
+            if dev_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fdevname_r NUL-terminates dev_buf on success.
+            let raw_dev_name = unsafe { CStr::from_ptr(dev_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+
+            let mut final_name = raw_dev_name.clone();
+            if raw_dev_name != requested_name {
+                let out = Command::new("/sbin/ifconfig")
+                    .args([raw_dev_name.as_str(), "name", requested_name])
+                    .output()?;
+                if !out.status.success() {
+                    drop(owned);
+                    let _ = Command::new("/sbin/ifconfig")
+                        .args([raw_dev_name.as_str(), "destroy"])
+                        .output();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(io::Error::other(format!(
+                        "ifconfig {raw_dev_name} name {requested_name} failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                final_name = requested_name.to_string();
+            }
+
+            let Some(ifindex) = lookup_ifindex(&final_name) else {
+                drop(owned);
+                let _ = Command::new("/sbin/ifconfig")
+                    .args([final_name.as_str(), "destroy"])
+                    .output();
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("if_nametoindex('{final_name}') returned 0"),
+                ));
+            };
+
+            Ok(Self {
+                fd: Arc::new(SharedTunFd {
+                    fd: Some(owned),
+                    name: final_name.clone(),
+                }),
+                name: final_name,
+                ifindex,
+            })
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub const fn ifindex(&self) -> u32 {
+            self.ifindex
+        }
+
+        pub fn into_parts(self) -> io::Result<(TunReader, TunWriter, Arc<AtomicBool>)> {
+            let stopping = Arc::new(AtomicBool::new(false));
+            let writer = TunWriter {
+                fd: Arc::clone(&self.fd),
+                stopping: Arc::clone(&stopping),
+            };
+            // SAFETY: self.fd is valid, non-blocking, and lives inside Arc<SharedTunFd>.
+            let async_fd = unsafe { AsyncFd::register(self.fd)? };
+            let reader = TunReader {
+                async_fd,
+                stopping: Arc::clone(&stopping),
+            };
+            Ok((reader, writer, stopping))
+        }
+    }
+
+    impl TunWriter {
+        /// Writes a validated inbound IPv4/IPv6 packet with FreeBSD's 4-byte AF header via `writev`.
+        pub fn write_packet(&self, packet: &[u8]) {
+            if packet.is_empty() || self.stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            let af: u32 = match packet[0] >> 4 {
+                4 => libc::AF_INET as u32,
+                6 => libc::AF_INET6 as u32,
+                _ => return,
+            };
+            let hdr = af.to_be_bytes();
+            let iov = [
+                libc::iovec {
+                    iov_base: hdr.as_ptr().cast::<c_void>().cast_mut(),
+                    iov_len: hdr.len(),
+                },
+                libc::iovec {
+                    iov_base: packet.as_ptr().cast::<c_void>().cast_mut(),
+                    iov_len: packet.len(),
+                },
+            ];
+            let raw_fd = self.fd.as_raw_fd();
+            if raw_fd < 0 {
+                return;
+            }
+            // SAFETY: iov points to valid hdr and packet buffers for the duration of writev.
+            let n = unsafe { libc::writev(raw_fd, iov.as_ptr(), 2) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock {
+                    trace!("FreeBSD TUN write dropped packet: {err}");
+                }
+            }
+        }
+    }
+
+    impl TunReader {
+        /// Reads one outbound IP packet from `/dev/tun`, stripping FreeBSD's 4-byte AF header.
+        pub async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut scratch = vec![0u8; buf.len().saturating_add(4)];
+            loop {
+                if self.stopping.load(Ordering::Relaxed) {
+                    return Ok(0);
+                }
+                let mut guard = self.async_fd.readable().await?;
+                match guard.try_io(|inner| {
+                    let raw_fd = inner.as_raw_fd();
+                    // SAFETY: scratch is valid writable storage of scratch.len() bytes.
+                    let n = unsafe {
+                        libc::read(raw_fd, scratch.as_mut_ptr().cast::<c_void>(), scratch.len())
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                }) {
+                    Ok(Ok(n)) => {
+                        if n <= 4 {
+                            continue;
+                        }
+                        let payload_len = (n - 4).min(buf.len());
+                        buf[..payload_len].copy_from_slice(&scratch[4..4 + payload_len]);
+                        return Ok(payload_len);
+                    }
+                    Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    }
+
+    pub fn lookup_ifindex(name: &str) -> Option<u32> {
+        let cname = CString::new(name).ok()?;
+        // SAFETY: cname is NUL-terminated.
+        let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+        if idx == 0 { None } else { Some(idx) }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 mod platform {
     use std::io;
     use std::sync::Arc;
