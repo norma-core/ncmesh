@@ -58,14 +58,14 @@ impl RuntimeMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Daemon => "Kernel Daemon (TUN)",
-            Self::LiveLocal => "Live Mesh (In-Process)",
+            Self::LiveLocal => "Local Mesh (In-Process)",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Daemon => "Daemon TUN",
-            Self::LiveLocal => "Live Mesh",
+            Self::LiveLocal => "Local Mesh",
         }
     }
 }

@@ -1,8 +1,8 @@
 //! Top-level `eframe::App` shell mirroring macOS `MainWindowView`:
 //! - Fixed 232pt sidebar (`Network`: Peers & Paths, Relays, Pair & Share; `System`: Live Events,
 //!   Tunnel & Security) with hairline border and live status footer.
-//! - Clean top toolbar with Connect/Disconnect, Live/Paused stream toggle, Engine Mode selector,
-//!   multi-interface TUN switcher, Light/Dark theme switch, and live status pill.
+//! - Clean top toolbar with Engine Mode selector, multi-interface TUN switcher,
+//!   Light/Dark theme switch, Connect/Disconnect (or Refresh), and single connection status pill.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Stroke, TextStyle, Vec2,
@@ -26,8 +26,6 @@ pub struct NcmeshDesktopApp {
     selected_tab: MainTab,
     view_state: UiViewState,
     dark_mode: bool,
-    live_stream: bool,
-    paused_state: Option<BackendState>,
     attached_ctx: bool,
 }
 
@@ -45,8 +43,6 @@ impl NcmeshDesktopApp {
             selected_tab: MainTab::Peers,
             view_state: UiViewState::default(),
             dark_mode,
-            live_stream: true,
-            paused_state: None,
             attached_ctx: false,
         }
     }
@@ -86,17 +82,8 @@ impl eframe::App for NcmeshDesktopApp {
             self.attached_ctx = true;
         }
 
-        let live_state = self.backend.snapshot_state();
-        let state = if self.live_stream {
-            self.paused_state = None;
-            live_state
-        } else {
-            self.paused_state
-                .get_or_insert_with(|| live_state.clone())
-                .clone()
-        };
-
-        let repaint = if self.live_stream && state.snapshot.running {
+        let state = self.backend.snapshot_state();
+        let repaint = if state.snapshot.running {
             self.settings.runtime().poll_interval()
         } else {
             self.settings.runtime().idle_repaint_interval()
@@ -229,7 +216,7 @@ impl NcmeshDesktopApp {
                 ui.spacing_mut().interact_size.y = bar_h;
                 ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
 
-                // Status Pill (exact 30px height)
+                // Status Pill (far right, exact 30px height)
                 toolbar_pill(
                     ui,
                     state.connection_label(),
@@ -239,6 +226,47 @@ impl NcmeshDesktopApp {
                     theme,
                     &self.settings,
                 );
+
+                // Connect / Disconnect (Local Mesh) or Refresh (Daemon) — directly beside status
+                if state.mode == RuntimeMode::LiveLocal {
+                    if state.snapshot.running {
+                        if secondary_button(
+                            ui,
+                            "Disconnect",
+                            true,
+                            ControlSize::Toolbar,
+                            theme,
+                            &self.settings,
+                        )
+                        .clicked()
+                        {
+                            self.backend.send(BackendCommand::Disconnect);
+                        }
+                    } else if primary_button(
+                        ui,
+                        "Connect",
+                        true,
+                        ControlSize::Toolbar,
+                        false,
+                        theme,
+                        &self.settings,
+                    )
+                    .clicked()
+                    {
+                        self.backend.send(BackendCommand::Connect);
+                    }
+                } else if secondary_button(
+                    ui,
+                    "Refresh",
+                    true,
+                    ControlSize::Toolbar,
+                    theme,
+                    &self.settings,
+                )
+                .clicked()
+                {
+                    self.backend.send(BackendCommand::RefreshNow);
+                }
 
                 // Light / Dark Theme Toggle (exact 30px height)
                 let theme_label = if self.dark_mode { "Light" } else { "Dark" };
@@ -323,73 +351,6 @@ impl NcmeshDesktopApp {
                                 .send(BackendCommand::SwitchMode(RuntimeMode::LiveLocal));
                         }
                     });
-
-                // Live / Paused Stream Toggle Pill (exact 30px height)
-                let live_pill = toolbar_pill(
-                    ui,
-                    if self.live_stream { "Live" } else { "Paused" },
-                    if self.live_stream {
-                        SemanticTone::Ok
-                    } else {
-                        SemanticTone::Neutral
-                    },
-                    true,
-                    true,
-                    theme,
-                    &self.settings,
-                )
-                .on_hover_text(if self.live_stream {
-                    "Pause live telemetry updates"
-                } else {
-                    "Resume live telemetry updates"
-                });
-                if live_pill.clicked() {
-                    self.live_stream = !self.live_stream;
-                    if self.live_stream {
-                        self.paused_state = None;
-                    }
-                }
-
-                // Connect / Disconnect (Live Mesh) or Refresh (Daemon) — exact 30px height
-                if state.mode == RuntimeMode::LiveLocal {
-                    if state.snapshot.running {
-                        if secondary_button(
-                            ui,
-                            "Disconnect",
-                            true,
-                            ControlSize::Toolbar,
-                            theme,
-                            &self.settings,
-                        )
-                        .clicked()
-                        {
-                            self.backend.send(BackendCommand::Disconnect);
-                        }
-                    } else if primary_button(
-                        ui,
-                        "Connect",
-                        true,
-                        ControlSize::Toolbar,
-                        false,
-                        theme,
-                        &self.settings,
-                    )
-                    .clicked()
-                    {
-                        self.backend.send(BackendCommand::Connect);
-                    }
-                } else if secondary_button(
-                    ui,
-                    "Refresh",
-                    true,
-                    ControlSize::Toolbar,
-                    theme,
-                    &self.settings,
-                )
-                .clicked()
-                {
-                    self.backend.send(BackendCommand::RefreshNow);
-                }
             });
         });
     }
