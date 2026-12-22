@@ -27,8 +27,8 @@ pub const fn tone_color(tone: SemanticTone, theme: ThemeColors) -> Color32 {
 /// Maps a snapshot string tone (`"ok"`, `"warn"`, `"err"`, etc.) to [`SemanticTone`].
 pub fn parse_tone(raw: &str) -> SemanticTone {
     match raw.to_ascii_lowercase().as_str() {
-        "ok" | "healthy" | "connected" | "direct" => SemanticTone::Ok,
-        "primary" | "info" | "relayed" | "udp" | "webrtc" => SemanticTone::Primary,
+        "ok" | "healthy" | "connected" | "direct" | "direct_udp" => SemanticTone::Ok,
+        "primary" | "info" | "relayed" | "relayed_udp" | "udp" | "webrtc" => SemanticTone::Primary,
         "warn" | "warning" | "reconnecting" | "degraded" | "tcp" | "relayed_tcp" => {
             SemanticTone::Warn
         }
