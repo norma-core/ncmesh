@@ -316,6 +316,26 @@ pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnS
             if r.healthy { "healthy" } else { "degraded" },
             false,
         );
+        w.comma();
+        w.key("resolved_endpoints");
+        w.begin_array();
+        for (ep_idx, ep) in r.resolved_endpoints.iter().enumerate() {
+            if ep_idx > 0 {
+                w.comma();
+            }
+            let addr_str = ep.addr.to_string();
+            let ip_str = ep.addr.ip().to_string();
+            let family = if ep.addr.is_ipv6() { "v6" } else { "v4" };
+            w.begin_object();
+            w.field_str("addr", &addr_str, true);
+            w.field_str("ip", &ip_str, false);
+            w.field_str("family", family, false);
+            w.field_opt_u64("rtt_ms", ep.rtt_ms, false);
+            w.field_str("status", ep.status.as_str(), false);
+            w.field_bool("live", ep.live, false);
+            w.end_object();
+        }
+        w.end_array();
         w.end_object();
     }
     w.end_array();
@@ -456,13 +476,29 @@ pub(crate) fn diagnostics_text(
             .rtt_ms
             .map(|m| format!("{m}ms"))
             .unwrap_or_else(|| "—".to_string());
+        let eps_detail = if relay.resolved_endpoints.is_empty() {
+            relay.ips.clone()
+        } else {
+            relay
+                .resolved_endpoints
+                .iter()
+                .map(|ep| {
+                    let st_tag = if ep.live { "live" } else { ep.status.as_str() };
+                    match ep.rtt_ms {
+                        Some(ms) => format!("{}({st_tag},{ms}ms)", ep.addr.ip()),
+                        None => format!("{}({st_tag})", ep.addr.ip()),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let _ = writeln!(
             out,
             "relay {} {}: {} ips=[{}] rtt={} loss={:.1}%",
             relay.addr,
             if relay.is_tcp { "TCP" } else { "UDP" },
             if relay.healthy { "HEALTHY" } else { "DEGRADED" },
-            relay.ips,
+            eps_detail,
             rtt,
             relay.loss_pct,
         );

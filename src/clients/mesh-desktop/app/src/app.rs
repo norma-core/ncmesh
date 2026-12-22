@@ -16,7 +16,8 @@ use crate::views::{
     show_tunnel_security_view,
 };
 use crate::widgets::{
-    eyebrow, hairline, primary_button, secondary_button, semantic_pill, tone_color,
+    ControlSize, eyebrow, hairline, primary_button, secondary_button, semantic_pill, tone_color,
+    toolbar_pill,
 };
 
 pub struct NcmeshDesktopApp {
@@ -204,7 +205,9 @@ impl eframe::App for NcmeshDesktopApp {
 impl NcmeshDesktopApp {
     fn show_toolbar(&mut self, ui: &mut egui::Ui, state: &BackendState, theme: ThemeColors) {
         let typo = self.settings.typography();
+        let bar_h = self.settings.layout().toolbar_control_height();
         ui.horizontal(|ui| {
+            ui.set_min_height(bar_h);
             ui.label(
                 RichText::new("ncmesh")
                     .size(typo.section_title())
@@ -222,31 +225,49 @@ impl NcmeshDesktopApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Status Pill
-                semantic_pill(
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().interact_size.y = bar_h;
+                ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
+
+                // Status Pill (exact 30px height)
+                toolbar_pill(
                     ui,
                     state.connection_label(),
                     state.connection_tone(),
                     true,
+                    false,
                     theme,
                     &self.settings,
                 );
 
-                // Light / Dark Theme Toggle
+                // Light / Dark Theme Toggle (exact 30px height)
                 let theme_label = if self.dark_mode { "Light" } else { "Dark" };
-                if secondary_button(ui, theme_label, true, true, theme, &self.settings).clicked() {
+                if secondary_button(
+                    ui,
+                    theme_label,
+                    true,
+                    ControlSize::Toolbar,
+                    theme,
+                    &self.settings,
+                )
+                .clicked()
+                {
                     self.dark_mode = !self.dark_mode;
                     apply_style(ui.ctx(), &self.settings, self.dark_mode);
                 }
 
-                // Multi-interface selector when attached to `ncmesh-vpnd`
+                // Multi-interface selector when attached to `ncmesh-vpnd` (exact 30px height)
                 if state.mode == RuntimeMode::Daemon && !state.daemon_tunnels.is_empty() {
                     let current = state
                         .selected_interface
                         .clone()
                         .unwrap_or_else(|| "Select TUN".to_string());
                     egui::ComboBox::from_id_salt("iface_selector")
-                        .selected_text(format!("TUN: {current}"))
+                        .selected_text(
+                            RichText::new(format!("TUN: {current}"))
+                                .size(typo.meta())
+                                .color(theme.primary_text),
+                        )
                         .show_ui(ui, |ui| {
                             for tun in &state.daemon_tunnels {
                                 let label =
@@ -267,9 +288,13 @@ impl NcmeshDesktopApp {
                         });
                 }
 
-                // Engine Mode Switcher
+                // Engine Mode Switcher (exact 30px height)
                 egui::ComboBox::from_id_salt("mode_selector")
-                    .selected_text(state.mode.short_label())
+                    .selected_text(
+                        RichText::new(state.mode.short_label())
+                            .size(typo.meta())
+                            .color(theme.primary_text),
+                    )
                     .show_ui(ui, |ui| {
                         let daemon_label = if state.daemon_available {
                             format!(
@@ -299,8 +324,8 @@ impl NcmeshDesktopApp {
                         }
                     });
 
-                // Live / Paused Stream Toggle Pill (mirrors macOS liveStreamButton)
-                let live_pill = semantic_pill(
+                // Live / Paused Stream Toggle Pill (exact 30px height)
+                let live_pill = toolbar_pill(
                     ui,
                     if self.live_stream { "Live" } else { "Paused" },
                     if self.live_stream {
@@ -309,10 +334,10 @@ impl NcmeshDesktopApp {
                         SemanticTone::Neutral
                     },
                     true,
+                    true,
                     theme,
                     &self.settings,
                 )
-                .interact(Sense::click())
                 .on_hover_text(if self.live_stream {
                     "Pause live telemetry updates"
                 } else {
@@ -325,21 +350,43 @@ impl NcmeshDesktopApp {
                     }
                 }
 
-                // Connect / Disconnect (Live Mesh) or Refresh (Daemon)
+                // Connect / Disconnect (Live Mesh) or Refresh (Daemon) — exact 30px height
                 if state.mode == RuntimeMode::LiveLocal {
                     if state.snapshot.running {
-                        if secondary_button(ui, "Disconnect", true, true, theme, &self.settings)
-                            .clicked()
+                        if secondary_button(
+                            ui,
+                            "Disconnect",
+                            true,
+                            ControlSize::Toolbar,
+                            theme,
+                            &self.settings,
+                        )
+                        .clicked()
                         {
                             self.backend.send(BackendCommand::Disconnect);
                         }
-                    } else if primary_button(ui, "Connect", true, false, theme, &self.settings)
-                        .clicked()
+                    } else if primary_button(
+                        ui,
+                        "Connect",
+                        true,
+                        ControlSize::Toolbar,
+                        false,
+                        theme,
+                        &self.settings,
+                    )
+                    .clicked()
                     {
                         self.backend.send(BackendCommand::Connect);
                     }
-                } else if secondary_button(ui, "Refresh", true, true, theme, &self.settings)
-                    .clicked()
+                } else if secondary_button(
+                    ui,
+                    "Refresh",
+                    true,
+                    ControlSize::Toolbar,
+                    theme,
+                    &self.settings,
+                )
+                .clicked()
                 {
                     self.backend.send(BackendCommand::RefreshNow);
                 }
@@ -403,14 +450,10 @@ impl NcmeshDesktopApp {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
-                    "{} peers max · MTU {}",
-                    settings.runtime().hub_max_peers(),
-                    state.snapshot.mtu
-                ))
-                .size(typo.eyebrow())
-                .monospace()
-                .color(theme.secondary_text),
+                RichText::new(format!("{} peers max", settings.runtime().hub_max_peers()))
+                    .size(typo.eyebrow())
+                    .monospace()
+                    .color(theme.secondary_text),
             );
             ui.label(
                 RichText::new(format!(

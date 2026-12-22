@@ -299,6 +299,15 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         public let active: Bool
     }
 
+    public struct RelayEndpointSnapshot: Decodable, Sendable {
+        public let addr: String
+        public let ip: String
+        public let family: String
+        public let rttMs: UInt64?
+        public let status: String
+        public let live: Bool
+    }
+
     public struct RelaySnapshot: Decodable, Sendable {
         public let addr: String
         public let proto: String
@@ -307,6 +316,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         public let rttMs: UInt64?
         public let lossPct: Double
         public let status: String
+        public let resolvedEndpoints: [RelayEndpointSnapshot]?
     }
 
     public struct EventSnapshot: Decodable, Sendable {

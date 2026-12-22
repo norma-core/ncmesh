@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use log::debug;
-use ncmesh::NodeId;
 use ncmesh::service::{MeshEvent, MeshHandle, PeerEvent, TransportKind};
+use ncmesh::{CircuitId, NodeId, RelayTrace, RelayTransport};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
@@ -62,16 +62,100 @@ pub(crate) fn format_utc_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-pub(crate) fn describe_transport(fqdn: &str, transport: &TransportKind) -> (&'static str, String) {
+fn short_circuit_hex(cid: &CircuitId) -> String {
+    let b = cid.as_bytes();
+    format!("{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3])
+}
+
+fn format_transport_concrete(transport: &TransportKind) -> String {
     match transport {
-        TransportKind::Direct(addr) => ("ok", format!("{fqdn} using Direct UDP ({addr}).")),
-        TransportKind::Relayed { relay, .. } => {
-            ("primary", format!("{fqdn} using Relayed UDP via {relay}."))
-        }
-        TransportKind::RelayedTcp { relay, .. } => {
-            ("warn", format!("{fqdn} using Tier-3 TCP/443 via {relay}."))
-        }
+        TransportKind::Direct(addr) => format!("Direct UDP (QUIC cover, {addr})"),
+        TransportKind::Relayed { relay, circuit_id } => format!(
+            "Relayed UDP (QUIC cover, {relay}, cid {})",
+            short_circuit_hex(circuit_id)
+        ),
+        TransportKind::RelayedTcp { relay, circuit_id } => format!(
+            "Relayed TCP/443 (TLS 1.3 cover, {relay}, cid {})",
+            short_circuit_hex(circuit_id)
+        ),
     }
+}
+
+pub(crate) fn describe_transport(fqdn: &str, transport: &TransportKind) -> (&'static str, String) {
+    let tone = match transport {
+        TransportKind::Direct(_) => "ok",
+        TransportKind::Relayed { .. } => "primary",
+        TransportKind::RelayedTcp { .. } => "warn",
+    };
+    (
+        tone,
+        format!("{fqdn} via {}.", format_transport_concrete(transport)),
+    )
+}
+
+fn describe_migration(
+    fqdn: &str,
+    prev: Option<&TransportKind>,
+    next: &TransportKind,
+) -> (&'static str, String, String) {
+    let (tone, title) = match (prev, next) {
+        (Some(TransportKind::Direct(_)), TransportKind::Direct(_)) => {
+            ("ok", format!("Direct UDP endpoint updated ({fqdn})"))
+        }
+        (_, TransportKind::Direct(_)) => ("ok", format!("Upgraded to Direct UDP ({fqdn})")),
+        (_, TransportKind::RelayedTcp { .. }) => {
+            ("warn", format!("Switched to TCP/443 cover ({fqdn})"))
+        }
+        (Some(TransportKind::Relayed { .. }), TransportKind::Relayed { .. })
+        | (Some(TransportKind::RelayedTcp { .. }), TransportKind::Relayed { .. }) => {
+            ("primary", format!("Relay circuit switched ({fqdn})"))
+        }
+        (_, TransportKind::Relayed { .. }) => {
+            ("primary", format!("Path migrated to Relayed UDP ({fqdn})"))
+        }
+    };
+    let detail = match prev {
+        Some(old) => format!(
+            "{} → {}.",
+            format_transport_concrete(old),
+            format_transport_concrete(next)
+        ),
+        None => format!("Active path: {}.", format_transport_concrete(next)),
+    };
+    (tone, title, detail)
+}
+
+fn format_relay_trace_detail(trace: &RelayTrace, transport: Option<&TransportKind>) -> String {
+    let hops = trace.links().len();
+    let ingress = match trace.client_transport() {
+        RelayTransport::WebRtc => "WebRTC",
+        RelayTransport::Tcp => "TCP/TLS",
+        RelayTransport::Udp => "UDP/QUIC",
+        RelayTransport::Unknown => "Relay",
+    };
+    let mut links: Vec<String> = Vec::with_capacity(hops);
+    for (idx, link) in trace.links().enumerate() {
+        let short = &link.id_hex()[..8.min(link.id_hex().len())];
+        let kind = if idx == 0 {
+            ingress
+        } else {
+            match link.incoming {
+                RelayTransport::Tcp => "Trunk TCP",
+                RelayTransport::Udp => "Trunk UDP",
+                RelayTransport::WebRtc => "WebRTC",
+                RelayTransport::Unknown => "Trunk",
+            }
+        };
+        links.push(format!("r-{short}({kind})"));
+    }
+    let egress = transport
+        .map(format_transport_concrete)
+        .unwrap_or_else(|| "Relayed".to_string());
+    format!(
+        "{hops}-hop {} · remote ingress {ingress} · [{}] → {egress}.",
+        if hops > 1 { "federated trunk" } else { "relay" },
+        links.join(" → ")
+    )
 }
 
 pub(crate) fn spawn_rx_dispatch_task(
@@ -439,6 +523,7 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                     if let Ok(mut st) = state.write()
                         && let Ok(entry) = st.router.upsert_peer(peer_id, None, None)
                     {
+                        let prev_transport = entry.transport.clone();
                         entry.connected = true;
                         entry.reconnecting = false;
                         entry.transport = Some(transport.clone());
@@ -447,31 +532,29 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                         }
                         entry.migrations_total = entry.migrations_total.saturating_add(1);
                         let fqdn = entry.fqdn(&settings);
-                        let (tone, detail) = describe_transport(&fqdn, &transport);
-                        st.push_event(
-                            "route",
-                            tone,
-                            format!("Path migrated ({fqdn})"),
-                            detail,
-                            &settings,
-                        );
+                        let (tone, title, detail) =
+                            describe_migration(&fqdn, prev_transport.as_ref(), &transport);
+                        st.push_event("route", tone, title, detail, &settings);
                     }
                 }
                 MeshEvent::PeerClosed { peer_id, reason } => {
                     if let Ok(mut st) = state.write()
                         && let Some(entry) = st.router.peer_mut(&peer_id)
                     {
+                        let was_connected = entry.connected;
                         entry.connected = false;
                         entry.reconnecting = false;
                         entry.connected_since = None;
-                        let fqdn = entry.fqdn(&settings);
-                        st.push_event(
-                            "route",
-                            "warn",
-                            format!("{fqdn} offline"),
-                            format!("Session closed (code={reason})."),
-                            &settings,
-                        );
+                        if was_connected && reason != 0 {
+                            let fqdn = entry.fqdn(&settings);
+                            st.push_event(
+                                "route",
+                                "warn",
+                                format!("{fqdn} offline"),
+                                format!("Stream namespace closed (code={reason})."),
+                                &settings,
+                            );
+                        }
                     }
                 }
             }
@@ -492,19 +575,82 @@ pub(crate) fn spawn_peer_event_task(
                     if let Ok(mut st) = state.write() {
                         let relay_only = st.relay_only;
                         if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
+                            let was_connected = entry.connected;
+                            let prev_transport = entry.transport.clone();
+                            let prev_trace = entry.relay_trace;
                             let rekeyed = entry.apply_mesh_status(&status, relay_only, &settings);
                             let fqdn = entry.fqdn(&settings);
+                            let role = if status.is_initiator {
+                                "initiator"
+                            } else {
+                                "responder"
+                            };
+                            let mut pending_events: Vec<(
+                                &'static str,
+                                &'static str,
+                                String,
+                                String,
+                            )> = Vec::new();
                             if rekeyed {
-                                st.push_event(
+                                pending_events.push((
                                     "security",
                                     "ok",
                                     format!("PQ session rekey ({fqdn})"),
                                     format!(
-                                        "{fqdn} · ML-KEM-768 + ML-DSA-65 · durable floor #{}.",
+                                        "ML-KEM-768 + ML-DSA-65 + SHA-384 · durable floor #{} ({role}).",
                                         status.floor
                                     ),
-                                    &settings,
-                                );
+                                ));
+                            }
+                            if status.relay_trace != prev_trace
+                                && let Some(ref trace) = status.relay_trace
+                                && trace.links().len() > 0
+                            {
+                                pending_events.push((
+                                    "route",
+                                    "primary",
+                                    format!("Relay hops updated ({fqdn})"),
+                                    format_relay_trace_detail(trace, status.transport.as_ref()),
+                                ));
+                            }
+                            // Detect confirmed TCP/443 trunk reconnect / token handover where
+                            // relay address stayed the same on an already-connected peer.
+                            if was_connected
+                                && !rekeyed
+                                && status.relay_trace == prev_trace
+                                && let (
+                                    Some(TransportKind::RelayedTcp {
+                                        relay: prev_r,
+                                        circuit_id: prev_cid,
+                                    }),
+                                    Some(TransportKind::RelayedTcp {
+                                        relay: cur_r,
+                                        circuit_id: cur_cid,
+                                    }),
+                                ) = (prev_transport.as_ref(), status.transport.as_ref())
+                                && prev_r == cur_r
+                            {
+                                let detail = if prev_cid != cur_cid {
+                                    format!(
+                                        "TLS 1.3 TCP/443 circuit handover via {cur_r} (cid {} → {}).",
+                                        short_circuit_hex(prev_cid),
+                                        short_circuit_hex(cur_cid)
+                                    )
+                                } else {
+                                    format!(
+                                        "Confirmed TLS 1.3 TCP/443 reconnect via {cur_r} (cid {}).",
+                                        short_circuit_hex(cur_cid)
+                                    )
+                                };
+                                pending_events.push((
+                                    "route",
+                                    "warn",
+                                    format!("TCP/443 trunk renewed ({fqdn})"),
+                                    detail,
+                                ));
+                            }
+                            for (kind, tone, title, detail) in pending_events {
+                                st.push_event(kind, tone, title, detail, &settings);
                             }
                         }
                     }
@@ -517,17 +663,18 @@ pub(crate) fn spawn_peer_event_task(
                         entry.reconnecting = false;
                         entry.connected_since = None;
                         let fqdn = entry.fqdn(&settings);
-                        let detail = match peer_code {
-                            Some(code) => format!("Peer sent authenticated CLOSE (code={code})."),
-                            None => "Peer session timed out or closed locally.".to_string(),
+                        let (title, detail) = match peer_code {
+                            Some(code) => (
+                                format!("Authenticated CLOSE ({fqdn})"),
+                                format!("Peer sent authenticated RECORD_CLOSE (code={code})."),
+                            ),
+                            None => (
+                                format!("Session closed ({fqdn})"),
+                                "Peer stopped answering, hit hard session expiry, or closed locally."
+                                    .to_string(),
+                            ),
                         };
-                        st.push_event(
-                            "route",
-                            "warn",
-                            format!("Session closed ({fqdn})"),
-                            detail,
-                            &settings,
-                        );
+                        st.push_event("route", "warn", title, detail, &settings);
                     }
                 }
             }
@@ -578,7 +725,7 @@ pub(crate) fn spawn_status_poll_task(
                         "security",
                         "ok",
                         format!("PQ session rekey ({fqdn})"),
-                        format!("{fqdn} · ML-KEM-768 + ML-DSA-65 · durable floor #{floor}."),
+                        format!("ML-KEM-768 + ML-DSA-65 + SHA-384 · durable floor #{floor}."),
                         &settings,
                     );
                 }

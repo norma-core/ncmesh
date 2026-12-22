@@ -646,7 +646,7 @@ impl Default for VpnSettings {
             max_peers: 128,
             max_relays: 32,
             max_dns_concurrent_lookups: 8,
-            max_relay_resolved_ips: 4,
+            max_relay_resolved_ips: 16,
             max_in_flight_diag_pongs: 16,
             max_persisted_state_bytes: 256 * 1024,
             max_persisted_state_lines: 512,
@@ -747,6 +747,12 @@ impl VpnSettings {
     /// Builder override for per-relay reachability probe timeout (useful in deterministic tests).
     pub fn with_relay_probe_timeout(mut self, timeout: Duration) -> Self {
         self.relay_probe_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Builder override for maximum resolved IPs tracked per relay domain (useful in deterministic tests).
+    pub fn with_max_relay_resolved_ips(mut self, cap: usize) -> Self {
+        self.max_relay_resolved_ips = cap.max(1);
         self
     }
 

@@ -83,10 +83,14 @@ struct RelaysView: View {
                     subline: nil
                 )
             } else {
+                let resolvedIpTotal = store.relays.reduce(0) { $0 + $1.resolvedEndpoints.count }
+                let poolSubline = resolvedIpTotal > 0
+                    ? "\(store.relaysTotal) \(store.relaysTotal == 1 ? "endpoint" : "endpoints") · \(resolvedIpTotal) \(resolvedIpTotal == 1 ? "IP" : "IPs")"
+                    : "\(store.relaysTotal) \(store.relaysTotal == 1 ? "endpoint" : "endpoints")"
                 summaryCell(
                     title: "Configured Pool",
                     primary: "\(store.configuredUdpRelays) UDP · \(store.configuredTcpRelays) TCP",
-                    subline: "\(store.relaysTotal) \(store.relaysTotal == 1 ? "endpoint" : "endpoints")"
+                    subline: poolSubline
                 )
 
                 HairlineDivider(axis: .vertical, subtle: true)
@@ -265,68 +269,134 @@ struct RelaysView: View {
     }
 
     private func relayRow(_ relay: RelayItem) -> some View {
-        HStack(spacing: DS.space12) {
+        let multiIp = relay.resolvedEndpoints.count > 1
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: DS.space12) {
-                StatusDotView(tone: tone(for: relay.health), size: 8)
+                HStack(spacing: DS.space12) {
+                    StatusDotView(tone: tone(for: relay.health), size: 8)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: DS.space8) {
-                        Text(relay.address)
-                            .font(DS.Typography.uiMonoMedium)
-                            .foregroundStyle(DS.Colors.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: DS.space8) {
+                            Text(relay.address)
+                                .font(DS.Typography.uiMonoMedium)
+                                .foregroundStyle(DS.Colors.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
 
-                        SemanticPill(
-                            text: relay.proto.rawValue,
-                            tone: relay.proto == .udp ? .primary : .warn,
-                            isMonospaced: true,
-                            horizontalPadding: 8,
-                            verticalPadding: 2
-                        )
+                            SemanticPill(
+                                text: relay.proto.rawValue,
+                                tone: relay.proto == .udp ? .primary : .warn,
+                                isMonospaced: true,
+                                horizontalPadding: 8,
+                                verticalPadding: 2
+                            )
+
+                            if multiIp {
+                                let healthyCount = relay.resolvedEndpoints.filter { $0.health == .healthy }.count
+                                SemanticPill(
+                                    text: "\(healthyCount)/\(relay.resolvedEndpoints.count) IPs",
+                                    tone: healthyCount == relay.resolvedEndpoints.count ? .ok : (healthyCount > 0 ? .warn : .error),
+                                    isMonospaced: true,
+                                    horizontalPadding: 8,
+                                    verticalPadding: 2
+                                )
+                            }
+                        }
+
+                        if !multiIp {
+                            Text(relay.resolvedIps)
+                                .font(DS.Typography.metaMono)
+                                .monospacedDigit()
+                                .foregroundStyle(DS.Colors.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text(relay.resolvedIps)
+                Text(relay.scope)
+                    .font(DS.Typography.uiBody)
+                    .foregroundStyle(DS.Colors.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 210, alignment: .leading)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(relay.health == .degraded ? "Degraded" : relay.rttText)
+                        .font(DS.Typography.uiMonoMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(relay.health == .degraded ? DS.Colors.error : DS.Colors.primaryText)
+                    Text(relay.lossText)
                         .font(DS.Typography.metaMono)
                         .monospacedDigit()
                         .foregroundStyle(DS.Colors.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                }
+                .frame(width: 100, alignment: .trailing)
+
+                HStack {
+                    Spacer()
+                    Button("Remove") {
+                        store.removeRelay(id: relay.id)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                }
+                .frame(width: 96)
+            }
+
+            if multiIp {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(relay.resolvedEndpoints) { ep in
+                        HStack(spacing: DS.space8) {
+                            StatusDotView(tone: tone(for: ep.health), size: 6)
+                            Text(ep.ip)
+                                .font(DS.Typography.metaMono)
+                                .monospacedDigit()
+                                .foregroundStyle(DS.Colors.primaryText)
+                            SemanticPill(
+                                text: ep.family.lowercased() == "v6" ? "IPv6" : "IPv4",
+                                tone: .neutral,
+                                isMonospaced: true,
+                                horizontalPadding: 6,
+                                verticalPadding: 1
+                            )
+                            if ep.isLive {
+                                SemanticPill(
+                                    text: "Active",
+                                    tone: .ok,
+                                    isMonospaced: true,
+                                    horizontalPadding: 6,
+                                    verticalPadding: 1
+                                )
+                            }
+                            Spacer()
+                            Text(endpointRttText(ep))
+                                .font(DS.Typography.metaMono)
+                                .monospacedDigit()
+                                .foregroundStyle(ep.health == .degraded ? DS.Colors.error : DS.Colors.secondaryText)
+                                .frame(width: 100, alignment: .trailing)
+                            Spacer()
+                                .frame(width: 96)
+                        }
+                        .padding(.leading, 20)
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(relay.scope)
-                .font(DS.Typography.uiBody)
-                .foregroundStyle(DS.Colors.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: 210, alignment: .leading)
-
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(relay.health == .degraded ? "Degraded" : relay.rttText)
-                    .font(DS.Typography.uiMonoMedium)
-                    .monospacedDigit()
-                    .foregroundStyle(relay.health == .degraded ? DS.Colors.error : DS.Colors.primaryText)
-                Text(relay.lossText)
-                    .font(DS.Typography.metaMono)
-                    .monospacedDigit()
-                    .foregroundStyle(DS.Colors.secondaryText)
-            }
-            .frame(width: 100, alignment: .trailing)
-
-            HStack {
-                Spacer()
-                Button("Remove") {
-                    store.removeRelay(id: relay.id)
-                }
-                .buttonStyle(SecondaryActionButtonStyle(compact: true))
-            }
-            .frame(width: 96)
         }
         .padding(.horizontal, DS.space16)
         .padding(.vertical, 13)
         .hairlineRowHighlight(isSelected: false)
+    }
+
+    private func endpointRttText(_ ep: RelayEndpointItem) -> String {
+        if let rtt = ep.rttMs {
+            return "\(rtt) ms"
+        }
+        switch ep.health {
+        case .healthy: return "Active"
+        case .probing: return "Probing…"
+        case .degraded: return "Unreachable"
+        }
     }
 
     private func tone(for health: RelayHealth) -> SemanticTone {

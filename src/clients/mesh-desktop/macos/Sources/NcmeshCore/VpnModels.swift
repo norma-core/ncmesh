@@ -515,12 +515,41 @@ public enum RelayHealth: String, Sendable, Hashable {
     case probing
 }
 
+public struct RelayEndpointItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public var addr: String
+    public var ip: String
+    public var family: String
+    public var rttMs: UInt64?
+    public var health: RelayHealth
+    public var isLive: Bool
+
+    public init(
+        id: String? = nil,
+        addr: String,
+        ip: String,
+        family: String,
+        rttMs: UInt64? = nil,
+        health: RelayHealth,
+        isLive: Bool = false
+    ) {
+        self.id = id ?? addr
+        self.addr = addr
+        self.ip = ip
+        self.family = family
+        self.rttMs = rttMs
+        self.health = health
+        self.isLive = isLive
+    }
+}
+
 public struct RelayItem: Identifiable, Hashable, Sendable {
     public let id: String
     public var address: String
     public var proto: RelayProtocol
     public var scope: String
     public var resolvedIps: String
+    public var resolvedEndpoints: [RelayEndpointItem]
     public var rttText: String
     public var lossText: String
     public var health: RelayHealth
@@ -532,6 +561,7 @@ public struct RelayItem: Identifiable, Hashable, Sendable {
         proto: RelayProtocol,
         scope: String,
         resolvedIps: String,
+        resolvedEndpoints: [RelayEndpointItem] = [],
         rttText: String,
         lossText: String,
         health: RelayHealth,
@@ -542,6 +572,7 @@ public struct RelayItem: Identifiable, Hashable, Sendable {
         self.proto = proto
         self.scope = scope
         self.resolvedIps = resolvedIps
+        self.resolvedEndpoints = resolvedEndpoints
         self.rttText = rttText
         self.lossText = lossText
         self.health = health

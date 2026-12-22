@@ -285,12 +285,32 @@ public enum SnapshotMapper {
         } else {
             rttText = "Active"
         }
+        let resolvedEndpoints: [RelayEndpointItem] = (r.resolvedEndpoints ?? []).map { ep in
+            let epHealth: RelayHealth
+            switch ep.status.lowercased() {
+            case "healthy", "ok", "online":
+                epHealth = .healthy
+            case "pending", "probing", "resolving":
+                epHealth = .probing
+            default:
+                epHealth = .degraded
+            }
+            return RelayEndpointItem(
+                addr: ep.addr,
+                ip: ep.ip,
+                family: ep.family,
+                rttMs: ep.rttMs,
+                health: epHealth,
+                isLive: ep.live
+            )
+        }
         return RelayItem(
             id: "\(r.proto)-\(r.addr)",
             address: r.addr,
             proto: proto,
             scope: r.scope,
             resolvedIps: r.ips,
+            resolvedEndpoints: resolvedEndpoints,
             rttText: rttText,
             lossText: String(format: "%.1f%%", r.lossPct),
             health: health,

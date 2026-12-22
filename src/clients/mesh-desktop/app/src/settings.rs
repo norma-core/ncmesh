@@ -94,18 +94,22 @@ impl ThemeColors {
         v.widgets.noninteractive.weak_bg_fill = self.card_bg;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.border);
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.noninteractive.corner_radius = eframe::egui::CornerRadius::same(8);
         v.widgets.inactive.bg_fill = self.card_bg;
         v.widgets.inactive.weak_bg_fill = self.card_bg;
         v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.border);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.inactive.corner_radius = eframe::egui::CornerRadius::same(8);
         v.widgets.hovered.bg_fill = self.table_header_bg;
         v.widgets.hovered.weak_bg_fill = self.table_header_bg;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.accent);
         v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.primary_text);
+        v.widgets.hovered.corner_radius = eframe::egui::CornerRadius::same(8);
         v.widgets.active.bg_fill = self.accent;
         v.widgets.active.weak_bg_fill = self.accent;
         v.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent);
         v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        v.widgets.active.corner_radius = eframe::egui::CornerRadius::same(8);
         v
     }
 }
@@ -157,6 +161,26 @@ impl<'a> LayoutSettings<'a> {
 
     pub const fn table_radius(&self) -> u8 {
         11
+    }
+
+    pub const fn toolbar_control_height(&self) -> f32 {
+        30.0
+    }
+
+    pub const fn control_height(&self) -> f32 {
+        34.0
+    }
+
+    pub const fn compact_control_height(&self) -> f32 {
+        28.0
+    }
+
+    pub const fn pill_height(&self) -> f32 {
+        22.0
+    }
+
+    pub const fn column_gutter(&self) -> f32 {
+        28.0
     }
 
     pub const fn input_radius(&self) -> u8 {

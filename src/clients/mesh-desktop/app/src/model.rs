@@ -387,6 +387,22 @@ pub struct EdgeSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct RelayEndpointSnapshot {
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub live: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct RelaySnapshot {
     #[serde(default)]
     pub addr: String,
@@ -402,6 +418,8 @@ pub struct RelaySnapshot {
     pub loss_pct: f64,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub resolved_endpoints: Vec<RelayEndpointSnapshot>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -566,13 +584,33 @@ mod tests {
                 "peers_total": 1
             },
             "peers": [],
-            "relays": [],
+            "relays": [
+                {
+                    "addr": "mesh.normacore.dev:443",
+                    "proto": "UDP",
+                    "scope": "Operator · DNS Pool (2/3 IPs)",
+                    "ips": "157.230.241.17 · 2a03:b0c0:3:d0::1 (+1)",
+                    "rtt_ms": 18,
+                    "loss_pct": 33.3,
+                    "status": "healthy",
+                    "resolved_endpoints": [
+                        {"addr": "157.230.241.17:443", "ip": "157.230.241.17", "family": "v4", "rtt_ms": 18, "status": "healthy", "live": true},
+                        {"addr": "[2a03:b0c0:3:d0::1]:443", "ip": "2a03:b0c0:3:d0::1", "family": "v6", "rtt_ms": 22, "status": "healthy", "live": false},
+                        {"addr": "165.22.10.5:443", "ip": "165.22.10.5", "family": "v4", "rtt_ms": null, "status": "unreachable", "live": false}
+                    ]
+                }
+            ],
             "events": []
         }"#;
         let snap: VpnSnapshot = serde_json::from_str(raw).expect("valid snapshot");
         assert!(snap.running);
         assert_eq!(snap.mtu, 1280);
         assert_eq!(snap.local.fqdn, "workstation.mesh");
+        assert_eq!(snap.relays.len(), 1);
+        assert_eq!(snap.relays[0].resolved_endpoints.len(), 3);
+        assert!(snap.relays[0].resolved_endpoints[0].live);
+        assert_eq!(snap.relays[0].resolved_endpoints[1].family, "v6");
+        assert_eq!(snap.relays[0].resolved_endpoints[2].status, "unreachable");
         assert_eq!(format_bytes(snap.metrics.rx_bytes_total), "2.0 KiB");
         assert_eq!(format_uptime(snap.uptime_sec), "1m 35s");
     }

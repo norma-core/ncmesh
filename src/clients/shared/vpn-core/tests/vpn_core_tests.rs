@@ -56,7 +56,7 @@ fn settings_expose_centralized_defaults_and_overrides() {
     assert_eq!(s.limits().per_peer_udp_relay_cap(), 4);
     assert_eq!(s.limits().per_peer_tcp_relay_cap(), 2);
     assert_eq!(s.limits().max_dns_concurrent_lookups(), 8);
-    assert_eq!(s.limits().max_relay_resolved_ips(), 4);
+    assert_eq!(s.limits().max_relay_resolved_ips(), 16);
     assert_eq!(s.timers().dns_refresh_interval(), Duration::from_secs(60));
     assert_eq!(s.timers().dns_lookup_timeout(), Duration::from_secs(2));
     assert_eq!(s.timers().relay_probe_timeout(), Duration::from_secs(2));

@@ -5,8 +5,8 @@
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Margin, Pos2, Rect, Response,
+    RichText, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2,
 };
 use qrcode::QrCode;
 
@@ -71,11 +71,51 @@ pub fn hairline_card(
         .show(ui, add_contents);
 }
 
+/// Standardized control height tier so sibling buttons, inputs, pills, and combo boxes
+/// in the same row always match pixel-for-pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSize {
+    /// Primary action bars & form rows (`34px`).
+    Standard,
+    /// Top toolbar items (`30px`).
+    Toolbar,
+    /// Compact inspector action strips & table row buttons (`28px`).
+    Compact,
+}
+
+impl ControlSize {
+    pub fn height(self, settings: &DesktopUiSettings) -> f32 {
+        let layout = settings.layout();
+        match self {
+            Self::Standard => layout.control_height(),
+            Self::Toolbar => layout.toolbar_control_height(),
+            Self::Compact => layout.compact_control_height(),
+        }
+    }
+
+    pub fn font_size(self, settings: &DesktopUiSettings) -> f32 {
+        let typo = settings.typography();
+        match self {
+            Self::Standard => typo.ui_body(),
+            Self::Toolbar | Self::Compact => typo.meta(),
+        }
+    }
+
+    pub const fn h_pad(self) -> f32 {
+        match self {
+            Self::Standard => 14.0,
+            Self::Toolbar => 12.0,
+            Self::Compact => 10.0,
+        }
+    }
+}
+
 /// Crisp primary accent action button (mirrors macOS `PrimaryActionButtonStyle`).
 pub fn primary_button(
     ui: &mut egui::Ui,
     label: &str,
     enabled: bool,
+    size: ControlSize,
     full_width: bool,
     theme: ThemeColors,
     settings: &DesktopUiSettings,
@@ -85,24 +125,29 @@ pub fn primary_button(
     } else {
         Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 100)
     };
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(settings.typography().ui_body())
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(fill)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(settings.layout().control_radius()))
-    .min_size(Vec2::new(
-        if full_width {
-            ui.available_width().max(100.0)
-        } else {
-            0.0
-        },
-        34.0,
-    ));
-    ui.add_enabled(enabled, btn)
+    let h = size.height(settings);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(size.h_pad(), 0.0);
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .size(size.font_size(settings))
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
+        .min_size(Vec2::new(
+            if full_width {
+                ui.available_width().max(100.0)
+            } else {
+                0.0
+            },
+            h,
+        ));
+        ui.add_enabled(enabled, btn)
+    })
+    .inner
 }
 
 /// Crisp secondary hairline button (mirrors macOS `SecondaryActionButtonStyle`).
@@ -110,28 +155,56 @@ pub fn secondary_button(
     ui: &mut egui::Ui,
     label: &str,
     enabled: bool,
-    compact: bool,
+    size: ControlSize,
     theme: ThemeColors,
     settings: &DesktopUiSettings,
 ) -> Response {
-    let typo = settings.typography();
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(if compact { typo.meta() } else { typo.ui_body() })
-            .color(if enabled {
+    let h = size.height(settings);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(size.h_pad(), 0.0);
+        let btn = egui::Button::new(RichText::new(label).size(size.font_size(settings)).color(
+            if enabled {
                 theme.primary_text
             } else {
                 theme.tertiary_text
-            }),
-    )
-    .fill(theme.card_bg)
-    .stroke(Stroke::new(1.0_f32, theme.border))
-    .corner_radius(CornerRadius::same(settings.layout().control_radius()))
-    .min_size(Vec2::new(0.0, if compact { 28.0 } else { 34.0 }));
-    ui.add_enabled(enabled, btn)
+            },
+        ))
+        .fill(theme.card_bg)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
+        .min_size(Vec2::new(0.0, h));
+        ui.add_enabled(enabled, btn)
+    })
+    .inner
 }
 
-/// Copy button with transient `"Copied ✓"` confirmation state.
+/// Crisp destructive confirmation button using the exact same [`ControlSize`] geometry.
+pub fn danger_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: ControlSize,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) -> Response {
+    let h = size.height(settings);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(size.h_pad(), 0.0);
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .size(size.font_size(settings))
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(theme.error)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
+        .min_size(Vec2::new(0.0, h));
+        ui.add(btn)
+    })
+    .inner
+}
+
+/// Copy button with transient `"Copied ✓"` confirmation state and uniform [`ControlSize`].
 #[allow(clippy::too_many_arguments)]
 pub fn copy_button(
     ui: &mut egui::Ui,
@@ -139,6 +212,7 @@ pub fn copy_button(
     text_to_copy: &str,
     copied_slot: &mut Option<Instant>,
     prominent: bool,
+    size: ControlSize,
     full_width: bool,
     theme: ThemeColors,
     settings: &DesktopUiSettings,
@@ -148,13 +222,101 @@ pub fn copy_button(
     let display = if recently_copied { "Copied ✓" } else { label };
     let enabled = !text_to_copy.is_empty();
     let resp = if prominent {
-        primary_button(ui, display, enabled, full_width, theme, settings)
+        primary_button(ui, display, enabled, size, full_width, theme, settings)
     } else {
-        secondary_button(ui, display, enabled, !full_width, theme, settings)
+        secondary_button(ui, display, enabled, size, theme, settings)
     };
     if resp.clicked() && enabled {
         ui.ctx().copy_text(text_to_copy.to_string());
         *copied_slot = Some(Instant::now());
+    }
+}
+
+/// Single-line text input locked to an exact [`ControlSize`] height so it aligns
+/// pixel-for-pixel with adjacent buttons and combo boxes.
+#[allow(clippy::too_many_arguments)]
+pub fn styled_text_input(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    width: f32,
+    size: ControlSize,
+    hint: &str,
+    monospace: bool,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) -> Response {
+    let h = size.height(settings);
+    let inner_h = (h - 2.0).max(20.0);
+    egui::Frame::new()
+        .fill(theme.input_bg)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                let mut edit = TextEdit::singleline(value)
+                    .frame(false)
+                    .desired_width((width - 22.0).max(60.0))
+                    .vertical_align(Align::Center)
+                    .hint_text(hint);
+                if monospace {
+                    edit = edit.font(egui::TextStyle::Monospace);
+                }
+                ui.add(edit)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Toolbar status/toggle pill locked to exact `toolbar_control_height()` (`30px`) so every
+/// control in the top bar shares identical vertical height and center alignment.
+pub fn toolbar_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: SemanticTone,
+    show_dot: bool,
+    clickable: bool,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) -> Response {
+    let color = tone_color(tone, theme);
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
+    let stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 76),
+    );
+    let h = settings.layout().toolbar_control_height();
+    let inner_h = (h - 2.0).max(20.0);
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(settings.layout().control_radius()))
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if show_dot {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.5, color);
+                }
+                ui.label(
+                    RichText::new(label)
+                        .size(settings.typography().meta())
+                        .strong()
+                        .color(color),
+                );
+            });
+        })
+        .response;
+    if clickable {
+        resp.interact(Sense::click())
+    } else {
+        resp
     }
 }
 
@@ -168,7 +330,7 @@ pub fn eyebrow(ui: &mut egui::Ui, text: &str, theme: ThemeColors, settings: &Des
     );
 }
 
-/// Renders a crisp semantic badge pill with optional status dot.
+/// Renders a crisp inline semantic badge pill (`22px` fixed height) with optional status dot.
 pub fn semantic_pill(
     ui: &mut egui::Ui,
     label: &str,
@@ -183,27 +345,114 @@ pub fn semantic_pill(
         1.0_f32,
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 76),
     );
+    let inner_h = (settings.layout().pill_height() - 2.0).max(16.0);
     egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(10, 4))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(9, 0))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 if show_dot {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 3.5, color);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.0, color);
                 }
                 ui.label(
                     RichText::new(label)
-                        .size(settings.typography().meta())
+                        .size(settings.typography().eyebrow())
                         .strong()
                         .color(color),
                 );
             });
         })
         .response
+}
+
+/// Balanced two-column split with an explicit generous gutter (replacing cramped `ui.columns(2)`).
+pub fn two_column_split(
+    ui: &mut egui::Ui,
+    gutter: f32,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let avail = ui.available_width().max(480.0);
+    let col_w = ((avail - gutter) * 0.5).max(200.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, 0.0),
+            egui::Layout::top_down(Align::LEFT),
+            left,
+        );
+        ui.add_space(gutter);
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, 0.0),
+            egui::Layout::top_down(Align::LEFT),
+            right,
+        );
+    });
+}
+
+/// Balanced 3-column hairline card strip with crisp vertical dividers (mirrors macOS `capacityStrip`).
+pub fn three_column_strip(
+    ui: &mut egui::Ui,
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+    c0: impl FnOnce(&mut egui::Ui),
+    c1: impl FnOnce(&mut egui::Ui),
+    c2: impl FnOnce(&mut egui::Ui),
+) {
+    hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
+        let avail = ui.available_width().max(540.0);
+        let col_w = ((avail - 2.0) / 3.0).max(160.0);
+        let resp = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 0.0),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(18))
+                        .show(ui, c0);
+                },
+            );
+            ui.add_space(1.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 0.0),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(18))
+                        .show(ui, c1);
+                },
+            );
+            ui.add_space(1.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 0.0),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(18))
+                        .show(ui, c2);
+                },
+            );
+        });
+        let rect = resp.response.rect;
+        let x1 = rect.left() + col_w;
+        let x2 = rect.left() + col_w * 2.0 + 1.0;
+        let stroke = Stroke::new(1.0_f32, theme.subtle_border);
+        ui.painter().line_segment(
+            [Pos2::new(x1, rect.top()), Pos2::new(x1, rect.bottom())],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(x2, rect.top()), Pos2::new(x2, rect.bottom())],
+            stroke,
+        );
+    });
 }
 
 /// Smooth horizontal progress bar (mirrors macOS `RelaysView.meterCell`).

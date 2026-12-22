@@ -632,8 +632,14 @@ impl VpnEngine {
                     route_detail,
                     &self.config.settings,
                 );
+                let cover_note = if st.relay_only {
+                    "QUIC/UDP + TLS 1.3/TCP cover · relay-only (direct probes & hints suppressed)"
+                } else {
+                    "QUIC/UDP + TLS 1.3/TCP cover · encrypted ENDPOINT_HINTS"
+                };
                 let detail = format!(
-                    "Bound {local_addr} · {} · MTU {} · strict src_ip filter active.",
+                    "ncmesh {} · Bound {local_addr} · {cover_note} · {} · MTU {} · strict src_ip filter.",
+                    env!("CARGO_PKG_VERSION"),
                     plan.ipv6_prefix,
                     self.config.settings.tunnel().mtu()
                 );
