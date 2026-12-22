@@ -190,6 +190,24 @@ fn set_toast(
 }
 
 #[cfg(unix)]
+fn format_daemon_ipc_error(socket_path: &std::path::Path, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => format!(
+            "Local ncmesh-vpnd service is stopped ({} unavailable)",
+            socket_path.display()
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "Permission denied on {} (check daemon socket group)",
+            socket_path.display()
+        ),
+        std::io::ErrorKind::TimedOut => {
+            "Local ncmesh-vpnd service did not respond in time".to_string()
+        }
+        _ => format!("Daemon IPC error ({}): {err}", socket_path.display()),
+    }
+}
+
+#[cfg(unix)]
 async fn daemon_ipc(
     launch: &BackendLaunchConfig,
     linux_settings: &LinuxVpnSettings,
@@ -201,7 +219,7 @@ async fn daemon_ipc(
         linux_settings,
     )
     .await
-    .map_err(|err| err.to_string())
+    .map_err(|err| format_daemon_ipc_error(&launch.socket_path, &err))
 }
 
 #[cfg(not(unix))]
@@ -894,6 +912,8 @@ async fn refresh_snapshot_only(
         g.daemon_available = tunnels_probe.is_some();
         if let Some(tunnels) = tunnels_probe {
             g.daemon_tunnels = tunnels;
+        } else {
+            g.daemon_tunnels.clear();
         }
         match snap_res {
             Ok(snap) => {
@@ -902,6 +922,11 @@ async fn refresh_snapshot_only(
             }
             Err(err) => {
                 debug!("snapshot refresh error: {err}");
+                if mode == RuntimeMode::Daemon && !g.daemon_available {
+                    // Clear stale Connected snapshot/peers when the local daemon stops.
+                    g.snapshot = VpnSnapshot::default();
+                    g.share_uri = None;
+                }
                 g.last_error = Some(err);
             }
         }

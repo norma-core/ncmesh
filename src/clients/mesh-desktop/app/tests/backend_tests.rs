@@ -178,7 +178,42 @@ async fn backend_auto_attaches_to_multi_interface_daemon_ipc() {
         "switching interface must refresh snapshot for ncmesh1"
     );
 
-    drop(backend);
+    // Stop the local daemon (which removes vpnd.sock) and verify the desktop app
+    // resets stale Connected state and reports a clean service-stopped message
+    // instead of raw "No such file or directory".
     let _ = shutdown_tx.send(true);
     let _ = srv_task.await;
+    backend.send(BackendCommand::RefreshNow);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stopped_cleanly = false;
+    while Instant::now() < deadline {
+        let st = backend.snapshot_state();
+        if !st.daemon_available
+            && !st.snapshot.running
+            && st.daemon_tunnels.is_empty()
+            && st.share_uri.is_none()
+            && st
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Local ncmesh-vpnd service is stopped"))
+        {
+            assert!(
+                !st.last_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("No such file or directory"),
+                "must not leak raw ENOENT OS error string"
+            );
+            stopped_cleanly = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        stopped_cleanly,
+        "stopping local daemon must clear stale Connected state cleanly"
+    );
+
+    drop(backend);
 }
