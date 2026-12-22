@@ -176,7 +176,17 @@ pub fn show_peers_view(
     }
 
     // Clean 5-column Hairline Peers Table (Peer | Transport | RTT | Loss | Throughput)
+    // Deterministic left-to-right column widths so columns never overlap at any window size.
     hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
+        let table_inner_w = (ui.available_width() - 32.0).max(520.0);
+        let col_gap = 8.0_f32;
+        let tp_w = 136.0_f32;
+        let loss_w = 56.0_f32;
+        let rtt_w = 68.0_f32;
+        let transport_w = 132.0_f32;
+        let peer_w =
+            (table_inner_w - tp_w - loss_w - rtt_w - transport_w - col_gap * 4.0).max(120.0);
+
         // Table Header
         egui::Frame::new()
             .fill(theme.table_header_bg)
@@ -189,37 +199,36 @@ pub fn show_peers_view(
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.allocate_ui(Vec2::new(220.0, 18.0), |ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    ui.allocate_ui(Vec2::new(peer_w, 18.0), |ui| {
+                        ui.set_min_width(peer_w);
+                        ui.set_max_width(peer_w);
                         eyebrow(ui, "Peer", theme, settings);
                     });
-                    ui.allocate_ui(Vec2::new(150.0, 18.0), |ui| {
+                    ui.allocate_ui(Vec2::new(transport_w, 18.0), |ui| {
+                        ui.set_min_width(transport_w);
+                        ui.set_max_width(transport_w);
                         eyebrow(ui, "Transport", theme, settings);
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.allocate_ui(Vec2::new(156.0, 18.0), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    eyebrow(ui, "Throughput", theme, settings);
-                                },
-                            );
+                    ui.allocate_ui(Vec2::new(rtt_w, 18.0), |ui| {
+                        ui.set_min_width(rtt_w);
+                        ui.set_max_width(rtt_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            eyebrow(ui, "RTT", theme, settings);
                         });
-                        ui.allocate_ui(Vec2::new(70.0, 18.0), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    eyebrow(ui, "Loss", theme, settings);
-                                },
-                            );
+                    });
+                    ui.allocate_ui(Vec2::new(loss_w, 18.0), |ui| {
+                        ui.set_min_width(loss_w);
+                        ui.set_max_width(loss_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            eyebrow(ui, "Loss", theme, settings);
                         });
-                        ui.allocate_ui(Vec2::new(78.0, 18.0), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    eyebrow(ui, "RTT", theme, settings);
-                                },
-                            );
+                    });
+                    ui.allocate_ui(Vec2::new(tp_w, 18.0), |ui| {
+                        ui.set_min_width(tp_w);
+                        ui.set_max_width(tp_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            eyebrow(ui, "Throughput", theme, settings);
                         });
                     });
                 });
@@ -253,46 +262,54 @@ pub fn show_peers_view(
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.set_width(ui.available_width());
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot_rect.center(),
-                                4.0,
-                                tone_color(parse_tone(&peer.status), theme),
-                            );
-                            ui.add_space(4.0);
-
-                            ui.allocate_ui(Vec2::new(204.0, 36.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&peer.name)
-                                                .size(typo.body_row())
-                                                .strong()
-                                                .color(theme.primary_text),
-                                        );
-                                        if peer.is_active_exit {
-                                            semantic_pill(
-                                                ui,
-                                                "EXIT",
-                                                SemanticTone::Primary,
-                                                false,
-                                                theme,
-                                                settings,
-                                            );
-                                        }
-                                    });
-                                    ui.label(
-                                        RichText::new(&peer.short_id)
-                                            .size(typo.eyebrow())
-                                            .monospace()
-                                            .color(theme.secondary_text),
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            ui.allocate_ui(Vec2::new(peer_w, 36.0), |ui| {
+                                ui.set_min_width(peer_w);
+                                ui.set_max_width(peer_w);
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot_rect.center(),
+                                        4.0,
+                                        tone_color(parse_tone(&peer.status), theme),
                                     );
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&peer.name)
+                                                        .size(typo.body_row())
+                                                        .strong()
+                                                        .color(theme.primary_text),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if peer.is_active_exit {
+                                                semantic_pill(
+                                                    ui,
+                                                    "EXIT",
+                                                    SemanticTone::Primary,
+                                                    false,
+                                                    theme,
+                                                    settings,
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(&peer.short_id)
+                                                .size(typo.eyebrow())
+                                                .monospace()
+                                                .color(theme.secondary_text),
+                                        );
+                                    });
                                 });
                             });
 
-                            ui.allocate_ui(Vec2::new(150.0, 32.0), |ui| {
+                            ui.allocate_ui(Vec2::new(transport_w, 32.0), |ui| {
+                                ui.set_min_width(transport_w);
+                                ui.set_max_width(transport_w);
                                 semantic_pill(
                                     ui,
                                     if snap.running {
@@ -311,87 +328,80 @@ pub fn show_peers_view(
                                 );
                             });
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.allocate_ui(Vec2::new(156.0, 36.0), |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::top_down(egui::Align::RIGHT),
-                                            |ui| {
-                                                let mbps =
-                                                    if snap.running && peer.status == "connected" {
-                                                        format!(
-                                                            "RX {:.1} / TX {:.1}M",
-                                                            peer.rx_mbps, peer.tx_mbps
-                                                        )
-                                                    } else {
-                                                        "—".to_string()
-                                                    };
-                                                ui.label(
-                                                    RichText::new(mbps)
-                                                        .size(typo.ui_body())
-                                                        .monospace()
-                                                        .color(theme.primary_text),
-                                                );
-                                                let total =
-                                                    peer.rx_bytes.saturating_add(peer.tx_bytes);
-                                                if total > 0 || peer.status == "connected" {
-                                                    ui.label(
-                                                        RichText::new(format_bytes(total))
-                                                            .size(typo.eyebrow())
-                                                            .monospace()
-                                                            .color(theme.secondary_text),
-                                                    );
-                                                }
-                                            },
+                            ui.allocate_ui(Vec2::new(rtt_w, 24.0), |ui| {
+                                ui.set_min_width(rtt_w);
+                                ui.set_max_width(rtt_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let rtt = if snap.running {
+                                            peer.rtt_ms
+                                                .or(peer.last_ping_rtt_ms)
+                                                .map(|m| format!("{m} ms"))
+                                                .unwrap_or_else(|| "—".to_string())
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(
+                                            RichText::new(rtt)
+                                                .size(typo.ui_body())
+                                                .monospace()
+                                                .strong()
+                                                .color(theme.primary_text),
                                         );
-                                    });
+                                    },
+                                );
+                            });
 
-                                    ui.allocate_ui(Vec2::new(70.0, 24.0), |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let loss = if snap.running {
-                                                    peer.loss_pct
-                                                        .map(|l| format!("{l:.1}%"))
-                                                        .unwrap_or_else(|| "—".to_string())
-                                                } else {
-                                                    "—".to_string()
-                                                };
-                                                ui.label(
-                                                    RichText::new(loss)
-                                                        .size(typo.ui_body())
-                                                        .monospace()
-                                                        .color(theme.secondary_text),
-                                                );
-                                            },
+                            ui.allocate_ui(Vec2::new(loss_w, 24.0), |ui| {
+                                ui.set_min_width(loss_w);
+                                ui.set_max_width(loss_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let loss = if snap.running {
+                                            peer.loss_pct
+                                                .map(|l| format!("{l:.1}%"))
+                                                .unwrap_or_else(|| "—".to_string())
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(
+                                            RichText::new(loss)
+                                                .size(typo.ui_body())
+                                                .monospace()
+                                                .color(theme.secondary_text),
                                         );
-                                    });
+                                    },
+                                );
+                            });
 
-                                    ui.allocate_ui(Vec2::new(78.0, 24.0), |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let rtt = if snap.running {
-                                                    peer.rtt_ms
-                                                        .or(peer.last_ping_rtt_ms)
-                                                        .map(|m| format!("{m} ms"))
-                                                        .unwrap_or_else(|| "—".to_string())
-                                                } else {
-                                                    "—".to_string()
-                                                };
-                                                ui.label(
-                                                    RichText::new(rtt)
-                                                        .size(typo.ui_body())
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(theme.primary_text),
-                                                );
-                                            },
+                            ui.allocate_ui(Vec2::new(tp_w, 36.0), |ui| {
+                                ui.set_min_width(tp_w);
+                                ui.set_max_width(tp_w);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                                    let mbps = if snap.running && peer.status == "connected" {
+                                        format!("{:.1}/{:.1}M", peer.rx_mbps, peer.tx_mbps)
+                                    } else {
+                                        "—".to_string()
+                                    };
+                                    ui.label(
+                                        RichText::new(mbps)
+                                            .size(typo.ui_body())
+                                            .monospace()
+                                            .color(theme.primary_text),
+                                    );
+                                    let total = peer.rx_bytes.saturating_add(peer.tx_bytes);
+                                    if total > 0 || peer.status == "connected" {
+                                        ui.label(
+                                            RichText::new(format_bytes(total))
+                                                .size(typo.eyebrow())
+                                                .monospace()
+                                                .color(theme.secondary_text),
                                         );
-                                    });
-                                },
-                            );
+                                    }
+                                });
+                            });
                         });
                     })
                     .response
@@ -1286,8 +1296,15 @@ pub fn show_relays_view(
 
     ui.add_space(layout.space_lg());
 
-    // Hairline Relays Table
+    // Hairline Relays Table — deterministic left-to-right columns so Endpoint, Scope, RTT, and Action never overlap
     hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
+        let table_inner_w = (ui.available_width() - 32.0).max(520.0);
+        let col_gap = 10.0_f32;
+        let action_w = 80.0_f32;
+        let rtt_w = 96.0_f32;
+        let scope_w = 172.0_f32;
+        let endpoint_w = (table_inner_w - action_w - rtt_w - scope_w - col_gap * 3.0).max(180.0);
+
         egui::Frame::new()
             .fill(theme.table_header_bg)
             .corner_radius(CornerRadius {
@@ -1299,29 +1316,29 @@ pub fn show_relays_view(
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.set_width(ui.available_width());
-                    eyebrow(ui, "Endpoint", theme, settings);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.allocate_ui(Vec2::new(86.0, 18.0), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    eyebrow(ui, "Action", theme, settings);
-                                },
-                            );
+                    ui.spacing_mut().item_spacing.x = col_gap;
+                    ui.allocate_ui(Vec2::new(endpoint_w, 18.0), |ui| {
+                        ui.set_min_width(endpoint_w);
+                        ui.set_max_width(endpoint_w);
+                        eyebrow(ui, "Endpoint", theme, settings);
+                    });
+                    ui.allocate_ui(Vec2::new(scope_w, 18.0), |ui| {
+                        ui.set_min_width(scope_w);
+                        ui.set_max_width(scope_w);
+                        eyebrow(ui, "Scope", theme, settings);
+                    });
+                    ui.allocate_ui(Vec2::new(rtt_w, 18.0), |ui| {
+                        ui.set_min_width(rtt_w);
+                        ui.set_max_width(rtt_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            eyebrow(ui, "RTT / Loss", theme, settings);
                         });
-                        ui.allocate_ui(Vec2::new(110.0, 18.0), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    eyebrow(ui, "RTT / Loss", theme, settings);
-                                },
-                            );
-                        });
-                        ui.allocate_ui(Vec2::new(195.0, 18.0), |ui| {
-                            ui.set_min_width(195.0);
-                            ui.set_max_width(195.0);
-                            eyebrow(ui, "Scope", theme, settings);
+                    });
+                    ui.allocate_ui(Vec2::new(action_w, 18.0), |ui| {
+                        ui.set_min_width(action_w);
+                        ui.set_max_width(action_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            eyebrow(ui, "Action", theme, settings);
                         });
                     });
                 });
@@ -1357,249 +1374,267 @@ pub fn show_relays_view(
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.set_width(ui.available_width());
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                4.0,
-                                tone_color(parse_tone(&relay.status), theme),
-                            );
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&relay.addr)
-                                            .size(typo.ui_body())
-                                            .monospace()
-                                            .strong()
-                                            .color(theme.primary_text),
-                                    );
-                                    semantic_pill(
-                                        ui,
-                                        &relay.proto,
-                                        if relay.proto.eq_ignore_ascii_case("tcp") {
-                                            SemanticTone::Warn
-                                        } else {
-                                            SemanticTone::Primary
-                                        },
-                                        false,
-                                        theme,
-                                        settings,
-                                    );
-                                    if multi_ip {
-                                        let badge = format!(
-                                            "{healthy_ips}/{} IPs {}",
-                                            relay.resolved_endpoints.len(),
-                                            if expanded { "[-]" } else { "[+]" }
-                                        );
-                                        let tone = if healthy_ips == relay.resolved_endpoints.len()
-                                        {
-                                            SemanticTone::Ok
-                                        } else if healthy_ips > 0 {
-                                            SemanticTone::Warn
-                                        } else {
-                                            SemanticTone::Error
-                                        };
-                                        let resp =
-                                            semantic_pill(ui, &badge, tone, false, theme, settings)
-                                                .interact(Sense::click())
-                                                .on_hover_text(
-                                                    "Click to expand or collapse resolved IPs",
-                                                );
-                                        if resp.clicked() {
-                                            if expanded {
-                                                view.collapsed_relays.insert(relay_key.clone());
-                                            } else {
-                                                view.collapsed_relays.remove(&relay_key);
-                                            }
-                                        }
-                                    }
-                                });
-                                if !expanded {
-                                    ui.label(
-                                        RichText::new(if relay.ips.is_empty() {
-                                            "resolving…"
-                                        } else {
-                                            &relay.ips
-                                        })
-                                        .size(typo.eyebrow())
-                                        .monospace()
-                                        .color(theme.secondary_text),
-                                    );
-                                }
-                            });
+                            ui.spacing_mut().item_spacing.x = col_gap;
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.allocate_ui(Vec2::new(86.0, 28.0), |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if secondary_button(
-                                                    ui,
-                                                    "Remove",
-                                                    true,
-                                                    ControlSize::Compact,
-                                                    theme,
-                                                    settings,
-                                                )
-                                                .clicked()
-                                                {
-                                                    backend.send(BackendCommand::RemoveRelay {
-                                                        address: relay.addr.clone(),
-                                                        is_tcp: relay
-                                                            .proto
-                                                            .eq_ignore_ascii_case("tcp"),
-                                                    });
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.allocate_ui(Vec2::new(110.0, 34.0), |ui| {
-                                        ui.with_layout(
-                                            egui::Layout::top_down(egui::Align::RIGHT),
-                                            |ui| {
-                                                let degraded =
-                                                    relay.status.eq_ignore_ascii_case("degraded");
-                                                let rtt = if degraded {
-                                                    "Degraded".to_string()
-                                                } else {
-                                                    relay
-                                                        .rtt_ms
-                                                        .map(|m| format!("{m} ms"))
-                                                        .unwrap_or_else(|| "probing…".to_string())
-                                                };
-                                                ui.label(
-                                                    RichText::new(rtt)
+                            // Column 1: Endpoint (hostname + proto on line 1; multi-IP toggle or IP text on line 2)
+                            ui.allocate_ui(Vec2::new(endpoint_w, 0.0), |ui| {
+                                ui.set_min_width(endpoint_w);
+                                ui.set_max_width(endpoint_w);
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (dot, _) = ui
+                                        .allocate_exact_size(Vec2::new(9.0, 22.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        4.0,
+                                        tone_color(parse_tone(&relay.status), theme),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&relay.addr)
                                                         .size(typo.ui_body())
                                                         .monospace()
                                                         .strong()
-                                                        .color(if degraded {
-                                                            theme.error
-                                                        } else {
-                                                            theme.primary_text
-                                                        }),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:.1}% loss",
-                                                        relay.loss_pct
-                                                    ))
+                                                        .color(theme.primary_text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&relay.addr);
+                                            semantic_pill(
+                                                ui,
+                                                &relay.proto,
+                                                if relay.proto.eq_ignore_ascii_case("tcp") {
+                                                    SemanticTone::Warn
+                                                } else {
+                                                    SemanticTone::Primary
+                                                },
+                                                false,
+                                                theme,
+                                                settings,
+                                            );
+                                        });
+                                        if multi_ip {
+                                            let badge = format!(
+                                                "{healthy_ips}/{} IPs {}",
+                                                relay.resolved_endpoints.len(),
+                                                if expanded { "[-]" } else { "[+]" }
+                                            );
+                                            let tone =
+                                                if healthy_ips == relay.resolved_endpoints.len() {
+                                                    SemanticTone::Ok
+                                                } else if healthy_ips > 0 {
+                                                    SemanticTone::Warn
+                                                } else {
+                                                    SemanticTone::Error
+                                                };
+                                            let resp = semantic_pill(
+                                                ui, &badge, tone, false, theme, settings,
+                                            )
+                                            .interact(Sense::click())
+                                            .on_hover_text(
+                                                "Click to expand or collapse resolved IPs",
+                                            );
+                                            if resp.clicked() {
+                                                if expanded {
+                                                    view.collapsed_relays.insert(relay_key.clone());
+                                                } else {
+                                                    view.collapsed_relays.remove(&relay_key);
+                                                }
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(if relay.ips.is_empty() {
+                                                        "resolving…"
+                                                    } else {
+                                                        &relay.ips
+                                                    })
                                                     .size(typo.eyebrow())
                                                     .monospace()
                                                     .color(theme.secondary_text),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+
+                            // Column 2: Scope
+                            ui.allocate_ui(Vec2::new(scope_w, 34.0), |ui| {
+                                ui.set_min_width(scope_w);
+                                ui.set_max_width(scope_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&relay.scope)
+                                            .size(typo.ui_body())
+                                            .color(theme.secondary_text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&relay.scope);
+                            });
+
+                            // Column 3: RTT / Loss
+                            ui.allocate_ui(Vec2::new(rtt_w, 34.0), |ui| {
+                                ui.set_min_width(rtt_w);
+                                ui.set_max_width(rtt_w);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                                    let degraded = relay.status.eq_ignore_ascii_case("degraded");
+                                    let rtt = if degraded {
+                                        "Degraded".to_string()
+                                    } else {
+                                        relay
+                                            .rtt_ms
+                                            .map(|m| format!("{m} ms"))
+                                            .unwrap_or_else(|| "probing…".to_string())
+                                    };
+                                    ui.label(
+                                        RichText::new(rtt)
+                                            .size(typo.ui_body())
+                                            .monospace()
+                                            .strong()
+                                            .color(if degraded {
+                                                theme.error
+                                            } else {
+                                                theme.primary_text
+                                            }),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{:.1}% loss", relay.loss_pct))
+                                            .size(typo.eyebrow())
+                                            .monospace()
+                                            .color(theme.secondary_text),
+                                    );
+                                });
+                            });
+
+                            // Column 4: Action
+                            ui.allocate_ui(Vec2::new(action_w, 28.0), |ui| {
+                                ui.set_min_width(action_w);
+                                ui.set_max_width(action_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if secondary_button(
+                                            ui,
+                                            "Remove",
+                                            true,
+                                            ControlSize::Compact,
+                                            theme,
+                                            settings,
+                                        )
+                                        .clicked()
+                                        {
+                                            backend.send(BackendCommand::RemoveRelay {
+                                                address: relay.addr.clone(),
+                                                is_tcp: relay.proto.eq_ignore_ascii_case("tcp"),
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                        // Per-IP breakdown aligned to the exact same column tracks
+                        if expanded {
+                            ui.add_space(8.0);
+                            let ip_left_w = endpoint_w + col_gap + scope_w;
+                            for ep in &relay.resolved_endpoints {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    ui.allocate_ui(Vec2::new(ip_left_w, 22.0), |ui| {
+                                        ui.set_min_width(ip_left_w);
+                                        ui.set_max_width(ip_left_w);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(20.0);
+                                            let ep_tone =
+                                                match ep.status.to_ascii_lowercase().as_str() {
+                                                    "healthy" => SemanticTone::Ok,
+                                                    "pending" => SemanticTone::Warn,
+                                                    _ => SemanticTone::Error,
+                                                };
+                                            let (ep_dot, _) = ui.allocate_exact_size(
+                                                Vec2::splat(7.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                ep_dot.center(),
+                                                3.0,
+                                                tone_color(ep_tone, theme),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(&ep.ip)
+                                                    .size(typo.meta())
+                                                    .monospace()
+                                                    .color(theme.primary_text),
+                                            );
+                                            let fam = if ep.family.eq_ignore_ascii_case("v6") {
+                                                "IPv6"
+                                            } else {
+                                                "IPv4"
+                                            };
+                                            semantic_pill(
+                                                ui,
+                                                fam,
+                                                SemanticTone::Neutral,
+                                                false,
+                                                theme,
+                                                settings,
+                                            );
+                                            if ep.live {
+                                                semantic_pill(
+                                                    ui,
+                                                    "Active",
+                                                    SemanticTone::Ok,
+                                                    false,
+                                                    theme,
+                                                    settings,
+                                                );
+                                            }
+                                        });
+                                    });
+
+                                    ui.allocate_ui(Vec2::new(rtt_w, 22.0), |ui| {
+                                        ui.set_min_width(rtt_w);
+                                        ui.set_max_width(rtt_w);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let (lbl, col) =
+                                                    match (ep.status.as_str(), ep.rtt_ms) {
+                                                        ("healthy", Some(ms)) => {
+                                                            (format!("{ms} ms"), theme.primary_text)
+                                                        }
+                                                        ("healthy", None) => {
+                                                            ("Active".to_string(), theme.ok)
+                                                        }
+                                                        ("pending", _) => (
+                                                            "probing…".to_string(),
+                                                            theme.secondary_text,
+                                                        ),
+                                                        _ => {
+                                                            ("Unreachable".to_string(), theme.error)
+                                                        }
+                                                    };
+                                                ui.label(
+                                                    RichText::new(lbl)
+                                                        .size(typo.meta())
+                                                        .monospace()
+                                                        .color(col),
                                                 );
                                             },
                                         );
                                     });
 
-                                    ui.allocate_ui(Vec2::new(195.0, 24.0), |ui| {
-                                        ui.set_min_width(195.0);
-                                        ui.set_max_width(195.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&relay.scope)
-                                                    .size(typo.ui_body())
-                                                    .color(theme.secondary_text),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&relay.scope);
-                                    });
-                                },
-                            );
-                        });
-
-                        // Per-IP breakdown when a relay domain resolves to multiple IPs
-                        if expanded {
-                            ui.add_space(8.0);
-                            for ep in &relay.resolved_endpoints {
-                                ui.horizontal(|ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add_space(22.0);
-                                    let ep_tone = match ep.status.to_ascii_lowercase().as_str() {
-                                        "healthy" => SemanticTone::Ok,
-                                        "pending" => SemanticTone::Warn,
-                                        _ => SemanticTone::Error,
-                                    };
-                                    let (ep_dot, _) =
-                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        ep_dot.center(),
-                                        3.0,
-                                        tone_color(ep_tone, theme),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(&ep.ip)
-                                            .size(typo.meta())
-                                            .monospace()
-                                            .color(theme.primary_text),
-                                    );
-                                    let fam = if ep.family.eq_ignore_ascii_case("v6") {
-                                        "IPv6"
-                                    } else {
-                                        "IPv4"
-                                    };
-                                    semantic_pill(
-                                        ui,
-                                        fam,
-                                        SemanticTone::Neutral,
-                                        false,
-                                        theme,
-                                        settings,
-                                    );
-                                    if ep.live {
-                                        semantic_pill(
-                                            ui,
-                                            "Active",
-                                            SemanticTone::Ok,
-                                            false,
-                                            theme,
-                                            settings,
-                                        );
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_space(86.0);
-                                            ui.allocate_ui(Vec2::new(110.0, 20.0), |ui| {
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let (lbl, col) =
-                                                            match (ep.status.as_str(), ep.rtt_ms) {
-                                                                ("healthy", Some(ms)) => (
-                                                                    format!("{ms} ms"),
-                                                                    theme.primary_text,
-                                                                ),
-                                                                ("healthy", None) => {
-                                                                    ("Active".to_string(), theme.ok)
-                                                                }
-                                                                ("pending", _) => (
-                                                                    "probing…".to_string(),
-                                                                    theme.secondary_text,
-                                                                ),
-                                                                _ => (
-                                                                    "Unreachable".to_string(),
-                                                                    theme.error,
-                                                                ),
-                                                            };
-                                                        ui.label(
-                                                            RichText::new(lbl)
-                                                                .size(typo.meta())
-                                                                .monospace()
-                                                                .color(col),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                        },
+                                    ui.allocate_exact_size(
+                                        Vec2::new(action_w, 1.0),
+                                        Sense::hover(),
                                     );
                                 });
                                 ui.add_space(2.0);
