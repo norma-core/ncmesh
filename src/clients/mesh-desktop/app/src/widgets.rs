@@ -533,10 +533,14 @@ pub fn three_column_strip(
 ) {
     hairline_card(ui, theme, settings, Margin::ZERO, |ui| {
         let avail = ui.available_width().max(540.0);
-        let col_w = ((avail - 2.0) / 3.0).max(160.0);
+        let col_w = ((avail - 2.0) / 3.0).floor().max(160.0);
+        let pad = 18.0_f32;
+        let inner_w = (col_w - pad * 2.0).max(120.0);
+        let mut div1_x = 0.0_f32;
+        let mut div2_x = 0.0_f32;
         let resp = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
+            let r0 = ui.allocate_ui_with_layout(
                 Vec2::new(col_w, 0.0),
                 egui::Layout::top_down(Align::LEFT),
                 |ui| {
@@ -544,9 +548,31 @@ pub fn three_column_strip(
                     ui.set_max_width(col_w);
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
-                        .show(ui, c0);
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            c0(ui);
+                        });
                 },
             );
+            div1_x = r0.response.rect.right() + 0.5;
+            ui.add_space(1.0);
+            let r1 = ui.allocate_ui_with_layout(
+                Vec2::new(col_w, 0.0),
+                egui::Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            c1(ui);
+                        });
+                },
+            );
+            div2_x = r1.response.rect.right() + 0.5;
             ui.add_space(1.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(col_w, 0.0),
@@ -556,32 +582,28 @@ pub fn three_column_strip(
                     ui.set_max_width(col_w);
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
-                        .show(ui, c1);
-                },
-            );
-            ui.add_space(1.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, 0.0),
-                egui::Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.set_min_width(col_w);
-                    ui.set_max_width(col_w);
-                    egui::Frame::new()
-                        .inner_margin(Margin::same(18))
-                        .show(ui, c2);
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            c2(ui);
+                        });
                 },
             );
         });
         let rect = resp.response.rect;
-        let x1 = rect.left() + col_w;
-        let x2 = rect.left() + col_w * 2.0 + 1.0;
         let stroke = Stroke::new(1.0_f32, theme.subtle_border);
         ui.painter().line_segment(
-            [Pos2::new(x1, rect.top()), Pos2::new(x1, rect.bottom())],
+            [
+                Pos2::new(div1_x, rect.top()),
+                Pos2::new(div1_x, rect.bottom()),
+            ],
             stroke,
         );
         ui.painter().line_segment(
-            [Pos2::new(x2, rect.top()), Pos2::new(x2, rect.bottom())],
+            [
+                Pos2::new(div2_x, rect.top()),
+                Pos2::new(div2_x, rect.bottom()),
+            ],
             stroke,
         );
     });
