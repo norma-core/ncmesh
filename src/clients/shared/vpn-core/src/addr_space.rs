@@ -1000,13 +1000,13 @@ mod unix_probe {
     const AF_INET: u8 = 2;
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const AF_INET6: u8 = 30;
+    pub(super) const AF_INET6: u8 = 30;
     #[cfg(target_os = "linux")]
-    const AF_INET6: u8 = 10;
+    pub(super) const AF_INET6: u8 = 10;
     #[cfg(target_os = "freebsd")]
-    const AF_INET6: u8 = 28;
+    pub(super) const AF_INET6: u8 = 28;
     #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
-    const AF_INET6: u8 = 24;
+    pub(super) const AF_INET6: u8 = 24;
     #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
@@ -1015,7 +1015,7 @@ mod unix_probe {
         target_os = "openbsd",
         target_os = "netbsd"
     )))]
-    const AF_INET6: u8 = 10;
+    pub(super) const AF_INET6: u8 = 10;
 
     #[cfg(any(
         target_os = "macos",
@@ -2405,7 +2405,7 @@ mod tests {
         assert_eq!(m64.to_bits().leading_ones(), 64);
 
         // Truncated IPv6 netmask (sa_len=10, sa_family=AF_INET6, 2 bytes of 0xff -> /16).
-        let v6_mask_16 = [10u8, 30, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        let v6_mask_16 = [10u8, unix_probe::AF_INET6, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
         let m16 = decode_bsd_ipv6_netmask(&v6_mask_16).expect("expected /16 IPv6 mask");
         assert_eq!(m16.to_bits().leading_ones(), 16);
 
