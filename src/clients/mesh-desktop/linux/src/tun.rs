@@ -322,8 +322,7 @@ mod platform {
 
             let one: c_int = 1;
             // SAFETY: TUNSIFHEAD expects a pointer to c_int on a /dev/tun fd.
-            #[allow(clippy::useless_conversion)]
-            let rc = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSIFHEAD as libc::Ioctl, &one) };
+            let rc = unsafe { libc::ioctl(owned.as_raw_fd(), TUNSIFHEAD, &one) };
             if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
