@@ -345,7 +345,7 @@ pub(crate) async fn refresh_relays_once(
                     String::new()
                 };
                 summaries.push(format!(
-                    "{} {proto} → {}{overflow}",
+                    "{} {proto} -> {}{overflow}",
                     r.addr,
                     ip_parts.join(", ")
                 ));

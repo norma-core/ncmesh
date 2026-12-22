@@ -116,7 +116,7 @@ fn describe_migration(
     };
     let detail = match prev {
         Some(old) => format!(
-            "{} → {}.",
+            "{} -> {}.",
             format_transport_concrete(old),
             format_transport_concrete(next)
         ),
@@ -152,9 +152,9 @@ fn format_relay_trace_detail(trace: &RelayTrace, transport: Option<&TransportKin
         .map(format_transport_concrete)
         .unwrap_or_else(|| "Relayed".to_string());
     format!(
-        "{hops}-hop {} · remote ingress {ingress} · [{}] → {egress}.",
+        "{hops}-hop {} · remote ingress {ingress} · [{}] -> {egress}.",
         if hops > 1 { "federated trunk" } else { "relay" },
-        links.join(" → ")
+        links.join(" -> ")
     )
 }
 
@@ -632,7 +632,7 @@ pub(crate) fn spawn_peer_event_task(
                             {
                                 let detail = if prev_cid != cur_cid {
                                     format!(
-                                        "TLS 1.3 TCP/443 circuit handover via {cur_r} (cid {} → {}).",
+                                        "TLS 1.3 TCP/443 circuit handover via {cur_r} (cid {} -> {}).",
                                         short_circuit_hex(prev_cid),
                                         short_circuit_hex(cur_cid)
                                     )

@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke, TextEdit, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, TextEdit, Vec2};
 use ncmesh_vpn_core::{UriPreview, VpnSettings};
 
 use crate::backend::{BackendCommand, BackendHandle};
@@ -20,8 +20,8 @@ use crate::settings::{DesktopUiSettings, ThemeColors};
 use crate::widgets::{
     ControlSize, QrTextureCache, copy_button, danger_button, dual_telemetry_chart, eyebrow,
     hairline, hairline_card, hop_topology_strip, parse_tone, primary_button, progress_bar,
-    secondary_button, semantic_pill, styled_text_input, three_column_strip, tone_color,
-    two_column_split,
+    secondary_button, segmented_control, semantic_pill, styled_text_input, three_column_strip,
+    tone_color, two_column_split,
 };
 
 /// Mutable UI-only form, filter, and copy-feedback state kept local to the render thread.
@@ -321,7 +321,7 @@ pub fn show_peers_view(
                                                 let mbps =
                                                     if snap.running && peer.status == "connected" {
                                                         format!(
-                                                            "↓{:.1} / ↑{:.1}M",
+                                                            "RX {:.1} / TX {:.1}M",
                                                             peer.rx_mbps, peer.tx_mbps
                                                         )
                                                     } else {
@@ -806,7 +806,7 @@ fn show_peer_inspector(
                 settings,
             );
 
-            let tp_val = format!("↓{:.1} / ↑{:.1} Mbps", peer.rx_mbps, peer.tx_mbps);
+            let tp_val = format!("RX {:.1} / TX {:.1} Mbps", peer.rx_mbps, peer.tx_mbps);
             let tp_sub = format!("{} rx · {} tx pkts", peer.rx_packets, peer.tx_packets);
             stat_cell(
                 &mut cols[2],
@@ -819,7 +819,7 @@ fn show_peer_inspector(
 
             let bytes_val = format_bytes(peer.rx_bytes.saturating_add(peer.tx_bytes));
             let bytes_sub = format!(
-                "↓{} · ↑{}",
+                "RX {} · TX {}",
                 format_bytes(peer.rx_bytes),
                 format_bytes(peer.tx_bytes)
             );
@@ -894,18 +894,18 @@ fn show_peer_inspector(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "● ↓{:.1} / ↑{:.1} Mbps",
+                            "RX {:.1} / TX {:.1} Mbps",
                             peer.rx_mbps, peer.tx_mbps
                         ))
                         .size(typo.eyebrow())
                         .monospace()
                         .color(theme.ok),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     let rtt_lbl = peer
                         .rtt_ms
-                        .map(|m| format!("● {m} ms"))
-                        .unwrap_or_else(|| "● — ms".to_string());
+                        .map(|m| format!("RTT {m} ms"))
+                        .unwrap_or_else(|| "RTT — ms".to_string());
                     ui.label(
                         RichText::new(rtt_lbl)
                             .size(typo.eyebrow())
@@ -1394,7 +1394,7 @@ pub fn show_relays_view(
                                         let badge = format!(
                                             "{healthy_ips}/{} IPs {}",
                                             relay.resolved_endpoints.len(),
-                                            if expanded { "▾" } else { "▸" }
+                                            if expanded { "[-]" } else { "[+]" }
                                         );
                                         let tone = if healthy_ips == relay.resolved_endpoints.len()
                                         {
@@ -1989,52 +1989,17 @@ pub fn show_events_view(
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Segmented Filter Pill Track (matching LiveEventsView.segmentedFilterControl)
-            egui::Frame::new()
-                .fill(theme.sidebar_bg)
-                .stroke(Stroke::new(1.0_f32, theme.border))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for filter in [EventFilter::All, EventFilter::Route, EventFilter::Security]
-                        {
-                            let active = view.event_filter == filter;
-                            let fill = if active {
-                                theme.card_bg
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke = if active {
-                                Stroke::new(1.0_f32, theme.border)
-                            } else {
-                                Stroke::NONE
-                            };
-                            let resp = egui::Frame::new()
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(12, 5))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(filter.label()).size(typo.meta()).color(
-                                            if active {
-                                                theme.primary_text
-                                            } else {
-                                                theme.secondary_text
-                                            },
-                                        ),
-                                    );
-                                })
-                                .response
-                                .interact(Sense::click());
-                            if resp.clicked() {
-                                view.event_filter = filter;
-                            }
-                        }
-                    });
-                });
+            segmented_control(
+                ui,
+                &mut view.event_filter,
+                &[
+                    (EventFilter::All, "All"),
+                    (EventFilter::Route, "Routes"),
+                    (EventFilter::Security, "Security"),
+                ],
+                theme,
+                settings,
+            );
         });
     });
 
@@ -2074,13 +2039,15 @@ pub fn show_events_view(
                 .inner_margin(Margin::symmetric(4, 14))
                 .show(ui, |ui| {
                     let avail = ui.available_width().max(320.0);
-                    let ts_w = 78.0_f32;
-                    let body_w = (avail - ts_w - 28.0).max(180.0);
+                    let dot_w = 22.0_f32;
+                    let gap_w = 12.0_f32;
+                    let ts_w = 82.0_f32;
+                    let body_w = (avail - dot_w - gap_w - ts_w).max(180.0);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui(Vec2::new(20.0, 20.0), |ui| {
+                        ui.allocate_ui(Vec2::new(dot_w, 22.0), |ui| {
                             let (dot, _) =
-                                ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(12.0, 22.0), Sense::hover());
                             ui.painter().circle_filled(
                                 dot.center(),
                                 4.0,
@@ -2091,7 +2058,10 @@ pub fn show_events_view(
                             Vec2::new(body_w, 0.0),
                             egui::Layout::top_down(egui::Align::LEFT),
                             |ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.label(
                                         RichText::new(&ev.title)
                                             .size(typo.body_row())
@@ -2116,7 +2086,7 @@ pub fn show_events_view(
                                         settings,
                                     );
                                 });
-                                ui.add_space(3.0);
+                                ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&ev.detail)
@@ -2127,11 +2097,13 @@ pub fn show_events_view(
                                 );
                             },
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(gap_w);
                         ui.allocate_ui_with_layout(
-                            Vec2::new(ts_w, 18.0),
+                            Vec2::new(ts_w, 22.0),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
+                                ui.set_min_width(ts_w);
+                                ui.set_max_width(ts_w);
                                 ui.label(
                                     RichText::new(&ev.ts)
                                         .size(typo.meta())

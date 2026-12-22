@@ -219,7 +219,7 @@ pub fn copy_button(
 ) {
     let recently_copied =
         copied_slot.is_some_and(|t| t.elapsed() < settings.runtime().copy_feedback_duration());
-    let display = if recently_copied { "Copied ✓" } else { label };
+    let display = if recently_copied { "Copied!" } else { label };
     let enabled = !text_to_copy.is_empty();
     let resp = if prominent {
         primary_button(ui, display, enabled, size, full_width, theme, settings)
@@ -397,6 +397,98 @@ pub fn semantic_pill(
     )
 }
 
+/// Content-measured horizontal segmented control (`30px` height) that always renders
+/// segments left-to-right and never stretches or clips inside `right_to_left` headers.
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    selected: &mut T,
+    items: &[(T, &str)],
+    theme: ThemeColors,
+    settings: &DesktopUiSettings,
+) {
+    let font = FontId::proportional(settings.typography().meta());
+    let pad = 3.0_f32;
+    let gap = 3.0_f32;
+    let seg_h_pad = 12.0_f32;
+    let outer_h = settings.layout().toolbar_control_height();
+    let inner_h = (outer_h - pad * 2.0).max(20.0);
+
+    let measured: Vec<(T, egui::text::LayoutJob, f32)> = items
+        .iter()
+        .map(|&(val, label)| {
+            let color = if *selected == val {
+                theme.primary_text
+            } else {
+                theme.secondary_text
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), color);
+            let w = (galley.size().x + seg_h_pad * 2.0).ceil();
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                label,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+            (val, job, w)
+        })
+        .collect();
+
+    let total_w: f32 = pad * 2.0
+        + measured.iter().map(|(_, _, w)| *w).sum::<f32>()
+        + gap * items.len().saturating_sub(1) as f32;
+
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, outer_h), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, CornerRadius::same(9), theme.sidebar_bg);
+    painter.rect_stroke(
+        track_rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0_f32, theme.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = track_rect.left() + pad;
+    let y = track_rect.top() + pad;
+    for (idx, (val, job, seg_w)) in measured.into_iter().enumerate() {
+        let seg_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(seg_w, inner_h));
+        let resp = ui.interact(
+            seg_rect,
+            ui.id().with(("segmented_item", idx)),
+            Sense::click(),
+        );
+        let active = *selected == val;
+        if active {
+            ui.painter()
+                .rect_filled(seg_rect, CornerRadius::same(6), theme.card_bg);
+            ui.painter().rect_stroke(
+                seg_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, theme.border),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(seg_rect, CornerRadius::same(6), theme.row_hover);
+        }
+        let galley = ui.painter().layout_job(job);
+        let text_pos = Pos2::new(
+            seg_rect.center().x - galley.size().x * 0.5,
+            seg_rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, theme.primary_text);
+        if resp.clicked() {
+            *selected = val;
+        }
+        x += seg_w + gap;
+    }
+}
+
 /// Balanced two-column split with an explicit generous gutter (replacing cramped `ui.columns(2)`).
 pub fn two_column_split(
     ui: &mut egui::Ui,
@@ -411,13 +503,21 @@ pub fn two_column_split(
         ui.allocate_ui_with_layout(
             Vec2::new(col_w, 0.0),
             egui::Layout::top_down(Align::LEFT),
-            left,
+            |ui| {
+                ui.set_min_width(col_w);
+                ui.set_max_width(col_w);
+                left(ui);
+            },
         );
         ui.add_space(gutter);
         ui.allocate_ui_with_layout(
             Vec2::new(col_w, 0.0),
             egui::Layout::top_down(Align::LEFT),
-            right,
+            |ui| {
+                ui.set_min_width(col_w);
+                ui.set_max_width(col_w);
+                right(ui);
+            },
         );
     });
 }
@@ -440,6 +540,8 @@ pub fn three_column_strip(
                 Vec2::new(col_w, 0.0),
                 egui::Layout::top_down(Align::LEFT),
                 |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, c0);
@@ -450,6 +552,8 @@ pub fn three_column_strip(
                 Vec2::new(col_w, 0.0),
                 egui::Layout::top_down(Align::LEFT),
                 |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, c1);
@@ -460,6 +564,8 @@ pub fn three_column_strip(
                 Vec2::new(col_w, 0.0),
                 egui::Layout::top_down(Align::LEFT),
                 |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
                     egui::Frame::new()
                         .inner_margin(Margin::same(18))
                         .show(ui, c2);
@@ -632,9 +738,9 @@ pub fn hop_topology_strip(
                 ui.vertical(|ui| {
                     ui.add_space(6.0);
                     let edge_text = if edge.rtt.is_empty() {
-                        format!("── {} ──▶", edge.label)
+                        format!("-- {} -->", edge.label)
                     } else {
-                        format!("── {} ({}) ──▶", edge.label, edge.rtt)
+                        format!("-- {} ({}) -->", edge.label, edge.rtt)
                     };
                     ui.label(
                         RichText::new(edge_text)
