@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ncmesh_vpn_linux::LinuxVpnSettings;
 use ncmesh_vpn_linux::ipc::{JsonValue, encode_object};
+use serde_json::Value;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,6 +24,10 @@ struct Cli {
     /// Target interface name when `ncmesh-vpnd` manages multiple tunnels.
     #[arg(short = 'i', long)]
     interface: Option<String>,
+
+    /// Output raw JSON response from the daemon IPC socket (useful for scripts).
+    #[arg(long, global = true)]
+    json: bool,
 
     #[command(subcommand)]
     command: Cmd,
@@ -203,6 +208,222 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
     Ok(encode_object(&fields))
 }
 
+/// Formats an IPC daemon response for human CLI consumption (unless `--json` is set).
+/// Returns `(stdout_or_stderr_text, is_error)`.
+fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
+    if json_mode {
+        let is_err = serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(Value::as_bool))
+            == Some(false);
+        return (raw.to_string(), is_err);
+    }
+
+    // `diagnostics` returns plain text directly from the daemon.
+    if matches!(cmd, Cmd::Diagnostics) && !raw.trim_start().starts_with('{') {
+        return (raw.to_string(), false);
+    }
+
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (raw.to_string(), false);
+    };
+
+    if val.get("ok").and_then(Value::as_bool) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("request failed");
+        return (format!("error: {msg}"), true);
+    }
+
+    match cmd {
+        Cmd::Share { .. } => {
+            if let Some(uri) = val.get("uri").and_then(Value::as_str) {
+                (uri.to_string(), false)
+            } else {
+                (raw.to_string(), false)
+            }
+        }
+        Cmd::List => {
+            let Some(tunnels) = val.get("tunnels").and_then(Value::as_array) else {
+                return (raw.to_string(), false);
+            };
+            if tunnels.is_empty() {
+                return ("No tunnels running.".to_string(), false);
+            }
+            let mut lines = Vec::with_capacity(tunnels.len() + 1);
+            lines.push(format!(
+                "{:<12} {:<8} {:<39} {:<16} {}",
+                "INTERFACE", "STATUS", "OVERLAY IPV6", "OVERLAY IPV4", "PREFIXES"
+            ));
+            for t in tunnels {
+                let iface = t.get("interface").and_then(Value::as_str).unwrap_or("-");
+                let status = if t.get("running").and_then(Value::as_bool).unwrap_or(false) {
+                    "up"
+                } else {
+                    "down"
+                };
+                let v6 = t
+                    .get("local_overlay_ipv6")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let v4 = t
+                    .get("local_cgnat_ipv4")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                let v6p = t
+                    .get("overlay_ipv6_prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let v4p = t
+                    .get("cgnat_ipv4_prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("IPv6-only");
+                lines.push(format!(
+                    "{iface:<12} {status:<8} {v6:<39} {v4:<16} {v6p}, {v4p}"
+                ));
+            }
+            (lines.join("\n"), false)
+        }
+        Cmd::Info => {
+            let mut lines = Vec::new();
+            let s = |k: &str| val.get(k).and_then(Value::as_str);
+            if let Some(iface) = s("interface_name") {
+                let ifx = val
+                    .get("ifindex")
+                    .and_then(Value::as_i64)
+                    .map(|n| format!(" (ifindex {n})"))
+                    .unwrap_or_default();
+                lines.push(format!("Interface:   {iface}{ifx}"));
+            }
+            if let Some(v6) = s("local_overlay_ipv6") {
+                let p = s("overlay_ipv6_prefix").unwrap_or("");
+                lines.push(format!("Overlay v6:  {v6} ({p})"));
+            }
+            if let Some(v4) = s("local_cgnat_ipv4") {
+                let p = s("cgnat_ipv4_prefix").unwrap_or("IPv6-only");
+                lines.push(format!("Overlay v4:  {v4} ({p})"));
+            }
+            if let Some(dom) = s("split_dns_domain") {
+                let enabled = val
+                    .get("split_dns_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                lines.push(format!(
+                    "Split DNS:   *.{dom} ({})",
+                    if enabled { "enabled" } else { "disabled" }
+                ));
+            }
+            if let Some(exit) = s("exit_node_id") {
+                lines.push(format!("Exit Node:   {exit}"));
+            }
+            if let Some(probe) = s("address_space_probe_source") {
+                lines.push(format!("Route Probe: {probe}"));
+            }
+            if let Some(dir) = s("state_dir") {
+                lines.push(format!("State Dir:   {dir}"));
+            }
+            if lines.is_empty() {
+                (raw.to_string(), false)
+            } else {
+                (lines.join("\n"), false)
+            }
+        }
+        Cmd::Status => {
+            let mut lines = Vec::new();
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let version = val.get("version").and_then(Value::as_str).unwrap_or("");
+            let local = val.get("local");
+            let fqdn = local
+                .and_then(|l| l.get("fqdn"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let v6 = local
+                .and_then(|l| l.get("overlay_ipv6"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let v4 = local
+                .and_then(|l| l.get("cgnat_ipv4"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let listen = local
+                .and_then(|l| l.get("listen_addr"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let mtu = val.get("mtu").and_then(Value::as_u64).unwrap_or(1280);
+            lines.push(format!(
+                "Node:   {fqdn}  status={status}  version={version}  mtu={mtu}"
+            ));
+            lines.push(format!("Local:  v6={v6}  v4={v4}  listen={listen}"));
+
+            if let Some(peers) = val.get("peers").and_then(Value::as_array) {
+                lines.push(format!("\nPeers ({}):", peers.len()));
+                if peers.is_empty() {
+                    lines.push("  (none paired)".to_string());
+                } else {
+                    for p in peers {
+                        let name = p.get("fqdn").and_then(Value::as_str).unwrap_or("-");
+                        let st = p.get("status").and_then(Value::as_str).unwrap_or("-");
+                        let tr = p
+                            .get("transport_label")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let rtt = p
+                            .get("rtt_ms")
+                            .and_then(Value::as_u64)
+                            .map(|m| format!("{m} ms"))
+                            .unwrap_or_else(|| "-".to_string());
+                        let pv6 = p.get("overlay_ipv6").and_then(Value::as_str).unwrap_or("-");
+                        let pv4 = p.get("cgnat_ipv4").and_then(Value::as_str).unwrap_or("-");
+                        lines.push(format!(
+                            "  {name:<24} {st:<10} {tr:<16} {rtt:<8} {pv6}  {pv4}"
+                        ));
+                    }
+                }
+            }
+
+            if let Some(relays) = val.get("relays").and_then(Value::as_array) {
+                lines.push(format!("\nRelays ({}):", relays.len()));
+                for r in relays {
+                    let addr = r.get("addr").and_then(Value::as_str).unwrap_or("-");
+                    let proto = r.get("proto").and_then(Value::as_str).unwrap_or("-");
+                    let st = r.get("status").and_then(Value::as_str).unwrap_or("-");
+                    let rtt = r
+                        .get("rtt_ms")
+                        .and_then(Value::as_u64)
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "-".to_string());
+                    lines.push(format!("  {addr:<28} {proto:<4} {st:<10} {rtt}"));
+                    if let Some(eps) = r.get("resolved_endpoints").and_then(Value::as_array) {
+                        for ep in eps {
+                            let ip = ep.get("ip").and_then(Value::as_str).unwrap_or("-");
+                            let ep_st = ep.get("status").and_then(Value::as_str).unwrap_or("-");
+                            let ep_rtt = ep
+                                .get("rtt_ms")
+                                .and_then(Value::as_u64)
+                                .map(|m| format!("{m} ms"))
+                                .unwrap_or_else(|| ep_st.to_string());
+                            let live = if ep.get("live").and_then(Value::as_bool).unwrap_or(false) {
+                                " [active]"
+                            } else {
+                                ""
+                            };
+                            lines.push(format!("    - {ip:<39} {ep_rtt}{live}"));
+                        }
+                    }
+                }
+            }
+
+            (lines.join("\n"), false)
+        }
+        Cmd::Diagnostics => (raw.to_string(), false),
+        _ => ("ok".to_string(), false),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -221,10 +442,12 @@ async fn main() -> ExitCode {
 
     match ncmesh_vpn_linux::ipc::unix_socket::send_ipc_request(&sock, &req, &settings).await {
         Ok(resp) => {
-            println!("{resp}");
-            if resp.contains(r#""ok":false"#) {
+            let (out, is_err) = format_response(&cli.command, &resp, cli.json);
+            if is_err {
+                eprintln!("{out}");
                 ExitCode::FAILURE
             } else {
+                println!("{out}");
                 ExitCode::SUCCESS
             }
         }
@@ -240,4 +463,35 @@ fn main() -> ExitCode {
     let _ = Cli::parse();
     eprintln!("ncmesh-vpnctl requires Unix domain sockets.");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_prints_raw_uri_by_default_and_json_when_requested() {
+        let cmd = Cmd::Share {
+            public: false,
+            no_relays: false,
+            direct: false,
+        };
+        let raw = r#"{"ok":true,"uri":"ncmesh://example?r=mesh.normacore.dev:443"}"#;
+        let (plain, err) = format_response(&cmd, raw, false);
+        assert!(!err);
+        assert_eq!(plain, "ncmesh://example?r=mesh.normacore.dev:443");
+
+        let (as_json, err_json) = format_response(&cmd, raw, true);
+        assert!(!err_json);
+        assert_eq!(as_json, raw);
+    }
+
+    #[test]
+    fn error_response_sets_error_flag_and_formats_message() {
+        let cmd = Cmd::Wake;
+        let raw = r#"{"ok":false,"error":"unknown interface"}"#;
+        let (msg, err) = format_response(&cmd, raw, false);
+        assert!(err);
+        assert_eq!(msg, "error: unknown interface");
+    }
 }
