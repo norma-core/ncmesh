@@ -2074,24 +2074,24 @@ pub fn show_events_view(
                 hairline(ui, true, theme);
             }
             egui::Frame::new()
-                .inner_margin(Margin::symmetric(4, 14))
+                .inner_margin(Margin::symmetric(0, 14))
                 .show(ui, |ui| {
                     let avail = ui.available_width().max(320.0);
-                    let dot_w = 22.0_f32;
-                    let gap_w = 12.0_f32;
+                    let dot_w = 8.0_f32;
+                    let dot_gap = 10.0_f32;
+                    let ts_gap = 12.0_f32;
                     let ts_w = 82.0_f32;
-                    let body_w = (avail - dot_w - gap_w - ts_w).max(180.0);
+                    let body_w = (avail - dot_w - dot_gap - ts_gap - ts_w).max(180.0);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui(Vec2::new(dot_w, 22.0), |ui| {
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::new(12.0, 22.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                4.0,
-                                tone_color(parse_tone(&ev.tone), theme),
-                            );
-                        });
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(dot_w, 22.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            4.0,
+                            tone_color(parse_tone(&ev.tone), theme),
+                        );
+                        ui.add_space(dot_gap);
                         ui.allocate_ui_with_layout(
                             Vec2::new(body_w, 0.0),
                             egui::Layout::top_down(egui::Align::LEFT),
@@ -2135,7 +2135,7 @@ pub fn show_events_view(
                                 );
                             },
                         );
-                        ui.add_space(gap_w);
+                        ui.add_space(ts_gap);
                         ui.allocate_ui_with_layout(
                             Vec2::new(ts_w, 22.0),
                             egui::Layout::right_to_left(egui::Align::Center),
