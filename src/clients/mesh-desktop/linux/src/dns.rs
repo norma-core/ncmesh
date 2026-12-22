@@ -80,9 +80,9 @@ pub async fn apply_split_dns(
         debug!(
             "FreeBSD uses local_unbound/resolvconf; skipping resolvectl on {iface} (virtual *.mesh DNS active on TUN resolver IPs)"
         );
-        return DnsApplyOutcome::Unavailable(
+        DnsApplyOutcome::Unavailable(
             "FreeBSD uses local_unbound/resolvconf; configure a forward-zone for .mesh".to_string(),
-        );
+        )
     }
 
     #[cfg(not(target_os = "freebsd"))]
@@ -126,7 +126,7 @@ pub async fn revert_split_dns(iface: &str, settings: &LinuxVpnSettings) -> DnsAp
     #[cfg(target_os = "freebsd")]
     {
         let _ = (iface, settings);
-        return DnsApplyOutcome::Unavailable("FreeBSD does not use resolvectl".to_string());
+        DnsApplyOutcome::Unavailable("FreeBSD does not use resolvectl".to_string())
     }
 
     #[cfg(not(target_os = "freebsd"))]
