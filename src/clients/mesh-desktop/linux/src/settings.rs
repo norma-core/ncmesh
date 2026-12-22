@@ -101,9 +101,25 @@ impl<'a> IpcSettings<'a> {
         self.0.max_ipc_clients
     }
 
-    /// POSIX permission mode applied to the daemon's Unix domain socket.
+    /// POSIX permission mode applied to the daemon's Unix domain socket (`0600` root-only,
+    /// or `0660` when `socket_group` is configured).
     pub const fn socket_mode(&self) -> u32 {
         self.0.socket_mode
+    }
+
+    /// Effective POSIX permission mode (`0660` when `socket_group` is set, else `socket_mode`).
+    pub fn effective_socket_mode(&self) -> u32 {
+        if self.0.socket_group.is_some() {
+            self.0.socket_group_mode
+        } else {
+            self.0.socket_mode
+        }
+    }
+
+    /// Optional POSIX group name or numeric GID granted `0660` access to the IPC socket
+    /// so an unprivileged `ncmesh-desktop` user can attach to the kernel daemon.
+    pub fn socket_group(&self) -> Option<&str> {
+        self.0.socket_group.as_deref()
     }
 
     /// POSIX permission mode applied to created state directories (`0700`).
@@ -193,6 +209,8 @@ pub struct LinuxVpnSettings {
     max_ipc_response_bytes: usize,
     max_ipc_clients: usize,
     socket_mode: u32,
+    socket_group_mode: u32,
+    socket_group: Option<String>,
     state_dir_mode: u32,
 
     route_sync_interval: Duration,
@@ -227,6 +245,8 @@ impl Default for LinuxVpnSettings {
             max_ipc_response_bytes: 2 * 1024 * 1024,
             max_ipc_clients: 32,
             socket_mode: 0o600,
+            socket_group_mode: 0o660,
+            socket_group: None,
             state_dir_mode: 0o700,
 
             route_sync_interval: Duration::from_secs(5),
@@ -259,5 +279,13 @@ impl LinuxVpnSettings {
 
     pub fn netlink(&self) -> NetlinkSettings<'_> {
         NetlinkSettings(self)
+    }
+
+    /// Grants `0660` group access on the IPC socket to `group` (name or numeric GID).
+    pub fn with_socket_group(mut self, group: Option<String>) -> Self {
+        self.socket_group = group
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        self
     }
 }

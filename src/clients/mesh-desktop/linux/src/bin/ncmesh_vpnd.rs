@@ -24,6 +24,11 @@ struct Args {
     #[arg(long)]
     socket: Option<PathBuf>,
 
+    /// Optional POSIX group name or numeric GID granted `0660` IPC socket access
+    /// so an unprivileged `ncmesh-desktop` GUI can attach to the kernel daemon.
+    #[arg(long)]
+    socket_group: Option<String>,
+
     /// Primary TUN interface name (ignored when --tunnel is supplied).
     #[arg(long)]
     interface: Option<String>,
@@ -143,7 +148,7 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
 async fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
-    let settings = LinuxVpnSettings::default();
+    let settings = LinuxVpnSettings::default().with_socket_group(args.socket_group.clone());
 
     let specs = match build_tunnel_specs(&args, &settings) {
         Ok(s) => s,

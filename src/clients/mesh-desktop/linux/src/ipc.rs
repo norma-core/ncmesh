@@ -367,6 +367,7 @@ impl<'a> JsonParser<'a> {
 
 #[cfg(unix)]
 pub mod unix_socket {
+    use std::ffi::CString;
     use std::future::Future;
     use std::io;
     use std::os::unix::fs::PermissionsExt;
@@ -380,6 +381,39 @@ pub mod unix_socket {
 
     use crate::ipc::{IpcRequest, encode_error};
     use crate::settings::LinuxVpnSettings;
+
+    /// Resolves a POSIX group name or numeric GID using reentrant `getgrnam_r`.
+    fn resolve_group_gid(spec: &str) -> io::Result<u32> {
+        if let Ok(gid) = spec.parse::<u32>() {
+            return Ok(gid);
+        }
+        let cname = CString::new(spec)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid group name"))?;
+        let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: `cname` is NUL-terminated; `grp`, `buf`, and `result` are valid writable buffers.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                grp.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if result.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("group '{spec}' not found"),
+            ));
+        }
+        // SAFETY: `result` is non-null and points to initialized `grp`.
+        Ok(unsafe { (*result).gr_gid })
+    }
 
     /// Bound Unix domain socket IPC server with bounded concurrency, line cap, and timeout.
     pub struct UnixIpcServer {
@@ -411,7 +445,18 @@ pub mod unix_socket {
             }
 
             let listener = UnixListener::bind(&socket_path)?;
-            let perms = std::fs::Permissions::from_mode(settings.ipc().socket_mode());
+            if let Some(group_spec) = settings.ipc().socket_group() {
+                let gid = resolve_group_gid(group_spec)?;
+                if let Some(parent) = socket_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::os::unix::fs::chown(parent, None, Some(gid));
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750));
+                }
+                std::os::unix::fs::chown(&socket_path, None, Some(gid))?;
+            }
+            let perms = std::fs::Permissions::from_mode(settings.ipc().effective_socket_mode());
             std::fs::set_permissions(&socket_path, perms)?;
 
             Ok(Self {
