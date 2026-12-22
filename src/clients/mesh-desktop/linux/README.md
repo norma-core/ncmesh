@@ -61,8 +61,29 @@ sudo target/release/ncmesh-vpnctl -i ncmesh0 exit --clear
 - Single/multi-interface daemon: `systemd/ncmesh-vpnd.service`
 - Per-interface independent instances: `systemd/ncmesh-vpnd@.service`
   ```sh
+  sudo install -m 0755 target/release/ncmesh-vpnd target/release/ncmesh-vpnctl /usr/local/bin/
+  sudo install -m 0644 systemd/ncmesh-vpnd.service systemd/ncmesh-vpnd@.service /etc/systemd/system/
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now ncmesh-vpnd
+  # or per-interface instances:
   sudo systemctl enable --now ncmesh-vpnd@ncmesh0
   sudo systemctl enable --now ncmesh-vpnd@work
+  ```
+
+## OpenRC Service (Gentoo / Alpine / Non-Systemd)
+
+- Init script: `openrc/ncmesh-vpnd` (uses `supervise-daemon`, supports symlinked multi-interface instances)
+- Config defaults: `openrc/ncmesh-vpnd.confd`
+  ```sh
+  install -m 0755 target/release/ncmesh-vpnd target/release/ncmesh-vpnctl /usr/local/bin/
+  install -m 0755 openrc/ncmesh-vpnd /etc/init.d/ncmesh-vpnd
+  install -m 0644 openrc/ncmesh-vpnd.confd /etc/conf.d/ncmesh-vpnd
+  rc-update add ncmesh-vpnd default
+  rc-service ncmesh-vpnd start
+  # optional second interface:
+  ln -s ncmesh-vpnd /etc/init.d/ncmesh-vpnd.work
+  rc-update add ncmesh-vpnd.work default
+  rc-service ncmesh-vpnd.work start
   ```
 
 ## Verification
