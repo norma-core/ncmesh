@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ncmesh VPN
+Comment=Post-quantum peer-to-peer mesh VPN client
+Exec=ncmesh-desktop
+Icon=network-vpn
+Terminal=false
+Categories=Network;Security;
+Keywords=vpn;mesh;ncmesh;tunnel;
