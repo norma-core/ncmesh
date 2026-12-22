@@ -893,19 +893,16 @@ fn show_peer_inspector(
                 eyebrow(ui, "Live Telemetry", theme, settings);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "RX {:.1} / TX {:.1} Mbps",
-                            peer.rx_mbps, peer.tx_mbps
-                        ))
-                        .size(typo.eyebrow())
-                        .monospace()
-                        .color(theme.ok),
+                        RichText::new(format!("{:.1}/{:.1} Mbps", peer.rx_mbps, peer.tx_mbps))
+                            .size(typo.eyebrow())
+                            .monospace()
+                            .color(theme.ok),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     let rtt_lbl = peer
                         .rtt_ms
-                        .map(|m| format!("RTT {m} ms"))
-                        .unwrap_or_else(|| "RTT — ms".to_string());
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "— ms".to_string());
                     ui.label(
                         RichText::new(rtt_lbl)
                             .size(typo.eyebrow())
@@ -1186,23 +1183,20 @@ pub fn show_relays_view(
             );
         },
         |c1| {
-            c1.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Healthy Relays")
-                        .size(typo.ui_body())
-                        .color(theme.secondary_text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{healthy} / {total} reachable"))
-                            .size(typo.meta())
-                            .monospace()
-                            .strong()
-                            .color(theme.primary_text),
-                    );
-                });
-            });
-            c1.add_space(12.0);
+            c1.label(
+                RichText::new("Healthy Relays")
+                    .size(typo.ui_body())
+                    .color(theme.secondary_text),
+            );
+            c1.add_space(4.0);
+            c1.label(
+                RichText::new(format!("{healthy} / {total} reachable"))
+                    .size(typo.body_row())
+                    .monospace()
+                    .strong()
+                    .color(theme.primary_text),
+            );
+            c1.add_space(8.0);
             progress_bar(
                 c1,
                 frac,
@@ -1324,7 +1318,9 @@ pub fn show_relays_view(
                                 },
                             );
                         });
-                        ui.allocate_ui(Vec2::new(180.0, 18.0), |ui| {
+                        ui.allocate_ui(Vec2::new(195.0, 18.0), |ui| {
+                            ui.set_min_width(195.0);
+                            ui.set_max_width(195.0);
                             eyebrow(ui, "Scope", theme, settings);
                         });
                     });
@@ -1499,12 +1495,18 @@ pub fn show_relays_view(
                                         );
                                     });
 
-                                    ui.allocate_ui(Vec2::new(180.0, 24.0), |ui| {
-                                        ui.label(
-                                            RichText::new(&relay.scope)
-                                                .size(typo.ui_body())
-                                                .color(theme.secondary_text),
-                                        );
+                                    ui.allocate_ui(Vec2::new(195.0, 24.0), |ui| {
+                                        ui.set_min_width(195.0);
+                                        ui.set_max_width(195.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&relay.scope)
+                                                    .size(typo.ui_body())
+                                                    .color(theme.secondary_text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&relay.scope);
                                     });
                                 },
                             );
@@ -1948,12 +1950,13 @@ fn preview_row(
                 .size(typo.ui_body())
                 .color(theme.secondary_text),
         );
+        ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut rt = RichText::new(value).size(typo.ui_body()).color(value_color);
             if mono {
                 rt = rt.monospace().strong();
             }
-            ui.label(rt);
+            ui.add(egui::Label::new(rt).truncate()).on_hover_text(value);
         });
     });
     ui.add_space(4.0);
@@ -2383,6 +2386,7 @@ fn spec_row(
     settings: &DesktopUiSettings,
 ) {
     let typo = settings.typography();
+    let display = if value.is_empty() { "—" } else { value };
     ui.add_space(9.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -2390,14 +2394,19 @@ fn spec_row(
                 .size(typo.ui_body())
                 .color(theme.secondary_text),
         );
+        ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(if value.is_empty() { "—" } else { value })
-                    .size(typo.ui_body())
-                    .monospace()
-                    .strong()
-                    .color(theme.primary_text),
-            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(display)
+                        .size(typo.ui_body())
+                        .monospace()
+                        .strong()
+                        .color(theme.primary_text),
+                )
+                .truncate(),
+            )
+            .on_hover_text(display);
         });
     });
     ui.add_space(9.0);
