@@ -388,6 +388,7 @@ mod tests {
             dns_server_ipv4: Some(Ipv4Addr::new(100, 64, 0, 53)),
             split_dns_enabled: true,
             cgnat_ipv4_enabled: true,
+            exit_server: false,
             exit_node_id: None,
             underlay_excluded_ips: Vec::new(),
             probe_source_summary: "getifaddrs + netlink(RTM_GETROUTE)".to_string(),

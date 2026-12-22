@@ -253,8 +253,8 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
             }
             let mut lines = Vec::with_capacity(tunnels.len() + 1);
             lines.push(format!(
-                "{:<12} {:<8} {:<39} {:<16} {}",
-                "INTERFACE", "STATUS", "OVERLAY IPV6", "OVERLAY IPV4", "PREFIXES"
+                "{:<12} {:<8} {:<22} {:<39} {:<16} {}",
+                "INTERFACE", "STATUS", "MODE", "OVERLAY IPV6", "OVERLAY IPV4", "PREFIXES"
             ));
             for t in tunnels {
                 let iface = t.get("interface").and_then(Value::as_str).unwrap_or("-");
@@ -262,6 +262,17 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                     "up"
                 } else {
                     "down"
+                };
+                let is_exit_server = t
+                    .get("exit_server")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_ephemeral = t.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
+                let mode = match (is_exit_server, is_ephemeral) {
+                    (true, true) => "exit-server,ephemeral",
+                    (true, false) => "exit-server",
+                    (false, true) => "ephemeral",
+                    (false, false) => "client",
                 };
                 let v6 = t
                     .get("local_overlay_ipv6")
@@ -280,7 +291,7 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                     .and_then(Value::as_str)
                     .unwrap_or("IPv6-only");
                 lines.push(format!(
-                    "{iface:<12} {status:<8} {v6:<39} {v4:<16} {v6p}, {v4p}"
+                    "{iface:<12} {status:<8} {mode:<22} {v6:<39} {v4:<16} {v6p}, {v4p}"
                 ));
             }
             (lines.join("\n"), false)
@@ -296,11 +307,11 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                     .unwrap_or_default();
                 lines.push(format!("Interface:   {iface}{ifx}"));
             }
-            if let Some(v6) = s("local_overlay_ipv6") {
+            if let Some(v6) = s("local_overlay_ipv6").or_else(|| s("overlay_ipv6")) {
                 let p = s("overlay_ipv6_prefix").unwrap_or("");
                 lines.push(format!("Overlay v6:  {v6} ({p})"));
             }
-            if let Some(v4) = s("local_cgnat_ipv4") {
+            if let Some(v4) = s("local_cgnat_ipv4").or_else(|| s("cgnat_ipv4")) {
                 let p = s("cgnat_ipv4_prefix").unwrap_or("IPv6-only");
                 lines.push(format!("Overlay v4:  {v4} ({p})"));
             }
@@ -314,10 +325,30 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                     if enabled { "enabled" } else { "disabled" }
                 ));
             }
+            if let Some(exit_srv) = val.get("exit_server").and_then(Value::as_bool) {
+                if exit_srv {
+                    let wan = s("exit_wan_interface")
+                        .map(|w| format!(" (WAN: {w})"))
+                        .unwrap_or_default();
+                    lines.push(format!("Exit Server: enabled{wan}"));
+                } else {
+                    lines.push("Exit Server: disabled".to_string());
+                }
+            }
+            if let Some(eph) = val.get("ephemeral").and_then(Value::as_bool) {
+                lines.push(format!(
+                    "Identity:    {}",
+                    if eph {
+                        "ephemeral (RAM-only)"
+                    } else {
+                        "persistent"
+                    }
+                ));
+            }
             if let Some(exit) = s("exit_node_id") {
                 lines.push(format!("Exit Node:   {exit}"));
             }
-            if let Some(probe) = s("address_space_probe_source") {
+            if let Some(probe) = s("address_space_probe_source").or_else(|| s("probe_source")) {
                 lines.push(format!("Route Probe: {probe}"));
             }
             if let Some(dir) = s("state_dir") {
@@ -493,5 +524,30 @@ mod tests {
         let (msg, err) = format_response(&cmd, raw, false);
         assert!(err);
         assert_eq!(msg, "error: unknown interface");
+    }
+
+    #[test]
+    fn info_and_list_display_exit_server_and_ephemeral_status() {
+        let info_json = r#"{"ok":true,"interface_name":"ncmesh0","ifindex":4,"state_dir":"/run/ncmesh-ephemeral/ncmesh0-123-0001","split_dns_domain":"mesh","split_dns_enabled":true,"exit_server":true,"ephemeral":true,"exit_wan_interface":"eth0","overlay_ipv6":"fd00::1","overlay_ipv6_prefix":"fd00::/16","cgnat_ipv4":"100.64.0.2","cgnat_ipv4_prefix":"100.64.0.0/10","probe_source":"getifaddrs + netlink(RTM_GETROUTE)"}"#;
+        let (info_out, info_err) = format_response(&Cmd::Info, info_json, false);
+        assert!(!info_err);
+        assert!(
+            info_out.contains("Exit Server: enabled (WAN: eth0)"),
+            "{info_out}"
+        );
+        assert!(
+            info_out.contains("Identity:    ephemeral (RAM-only)"),
+            "{info_out}"
+        );
+        assert!(
+            info_out.contains("Overlay v6:  fd00::1 (fd00::/16)"),
+            "{info_out}"
+        );
+
+        let list_json = r#"{"ok":true,"tunnels":[{"interface":"ncmesh0","ifindex":4,"state_dir":"/run/ncmesh-ephemeral/ncmesh0-123-0001","running":true,"local_overlay_ipv6":"fd00::1","local_cgnat_ipv4":"100.64.0.2","overlay_ipv6_prefix":"fd00::/16","cgnat_ipv4_prefix":"100.64.0.0/10","split_dns_enabled":true,"split_dns_domain":"mesh","exit_server":true,"ephemeral":true,"exit_node_id":null,"probe_source":"netlink"}]}"#;
+        let (list_out, list_err) = format_response(&Cmd::List, list_json, false);
+        assert!(!list_err);
+        assert!(list_out.contains("MODE"), "{list_out}");
+        assert!(list_out.contains("exit-server,ephemeral"), "{list_out}");
     }
 }

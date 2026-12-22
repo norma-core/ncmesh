@@ -24,6 +24,8 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::dns::{apply_split_dns, revert_split_dns};
+use crate::ephemeral::EphemeralStateDir;
+use crate::exit_nat::{ExitNatHandle, ExitNatSpec};
 use crate::ipc::{
     IpcRequest, JsonValue, TunnelSummary, encode_error, encode_object, encode_ok,
     encode_tunnel_list,
@@ -34,7 +36,7 @@ use crate::route_plan::{
     LinuxRoutePlan, RouteDelta, build_route_plan, sanitize_dns_domain, validate_interface_name,
 };
 use crate::settings::LinuxVpnSettings;
-use crate::tun::{TunDevice, TunReader};
+use crate::tun::{TunDevice, TunReader, lookup_ifname};
 
 /// Configuration for one Linux kernel TUN interface managed by [`DaemonManager`].
 #[derive(Debug, Clone)]
@@ -48,6 +50,13 @@ pub struct TunnelSpec {
     pub relay_only: bool,
     pub split_dns: bool,
     pub cgnat_ipv4: bool,
+    /// Enable server-side Exit Node packet forwarding and OS NAT/masquerade.
+    pub exit_server: bool,
+    /// Generate a fresh RAM-only identity under `state_dir` (must reside on tmpfs/ramfs)
+    /// and securely wipe + remove it on shutdown.
+    pub ephemeral: bool,
+    /// Optional explicit WAN egress interface for `--exit-server` NAT (auto-detected if None).
+    pub exit_wan_interface: Option<String>,
     pub exit_node_id: Option<String>,
     pub dns_domain: Option<String>,
     pub manage_dns: bool,
@@ -66,6 +75,9 @@ impl TunnelSpec {
             relay_only: false,
             split_dns: true,
             cgnat_ipv4: true,
+            exit_server: false,
+            ephemeral: false,
+            exit_wan_interface: None,
             exit_node_id: None,
             dns_domain: None,
             manage_dns: true,
@@ -87,11 +99,14 @@ struct ManagedTunnel {
     spec: TunnelSpec,
     interface: String,
     ifindex: u32,
+    active_state_dir: PathBuf,
     dns_domain: String,
     engine: Arc<VpnEngine>,
     stopping: Arc<AtomicBool>,
     applied: Mutex<AppliedKernelState>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    exit_nat: Mutex<Option<ExitNatHandle>>,
+    ephemeral_dir: Mutex<Option<EphemeralStateDir>>,
 }
 
 /// Multi-interface Linux VPN daemon manager.
@@ -126,16 +141,47 @@ impl DaemonManager {
 
         let mut seen_ifaces = HashSet::new();
         let mut seen_dirs = HashSet::new();
+        let mut exit_server_count = 0usize;
         for spec in &specs {
             validate_interface_name(&spec.interface, &settings)?;
             if !seen_ifaces.insert(spec.interface.clone()) {
                 return Err(format!("duplicate interface name '{}'", spec.interface));
             }
-            if !seen_dirs.insert(spec.state_dir.clone()) {
+            if !spec.ephemeral && !seen_dirs.insert(spec.state_dir.clone()) {
                 return Err(format!(
                     "duplicate state directory '{}'",
                     spec.state_dir.display()
                 ));
+            }
+            if spec.ephemeral && spec.seed_dir.is_some() {
+                return Err(format!(
+                    "tunnel '{}': --ephemeral cannot be combined with --seed-dir",
+                    spec.interface
+                ));
+            }
+            if spec.exit_server && spec.exit_node_id.is_some() {
+                return Err(format!(
+                    "tunnel '{}': --exit-server cannot be combined with --exit-node",
+                    spec.interface
+                ));
+            }
+            if let Some(ref wan) = spec.exit_wan_interface {
+                validate_interface_name(wan, &settings)?;
+                if wan == &spec.interface {
+                    return Err(format!(
+                        "tunnel '{}': --exit-wan-iface must differ from TUN interface",
+                        spec.interface
+                    ));
+                }
+            }
+            if spec.exit_server {
+                exit_server_count += 1;
+                if exit_server_count > 1 {
+                    return Err(
+                        "at most one --exit-server tunnel is supported per ncmesh-vpnd instance"
+                            .to_string(),
+                    );
+                }
             }
             if let Some(ref d) = spec.dns_domain {
                 sanitize_dns_domain(d)?;
@@ -198,7 +244,7 @@ impl DaemonManager {
                 TunnelSummary {
                     interface: t.interface.clone(),
                     ifindex: t.ifindex,
-                    state_dir: t.spec.state_dir.display().to_string(),
+                    state_dir: t.active_state_dir.display().to_string(),
                     running: snap.as_ref().is_some_and(|s| s.running),
                     local_overlay_ipv6: snap
                         .as_ref()
@@ -220,6 +266,8 @@ impl DaemonManager {
                         .and_then(|s| s.cgnat_ipv4_prefix.map(|c| c.to_string())),
                     split_dns_enabled: snap.as_ref().is_some_and(|s| s.split_dns_enabled),
                     split_dns_domain: t.dns_domain.clone(),
+                    exit_server: t.spec.exit_server,
+                    ephemeral: t.spec.ephemeral,
                     exit_node_id: snap.as_ref().and_then(|s| s.exit_node_id.clone()),
                     probe_source: snap
                         .map(|s| s.probe_source_summary)
@@ -253,6 +301,12 @@ impl DaemonManager {
             "get_diagnostics" => engine.diagnostics_text(),
             "get_tunnel_info" => {
                 let snap = engine.route_snapshot().ok();
+                let active_wan = tunnel
+                    .exit_nat
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|h| h.wan_iface().to_string());
                 let mut fields = vec![
                     ("ok", JsonValue::Bool(true)),
                     (
@@ -262,13 +316,18 @@ impl DaemonManager {
                     ("ifindex", JsonValue::Int(i64::from(tunnel.ifindex))),
                     (
                         "state_dir",
-                        JsonValue::String(tunnel.spec.state_dir.display().to_string()),
+                        JsonValue::String(tunnel.active_state_dir.display().to_string()),
                     ),
                     (
                         "split_dns_domain",
                         JsonValue::String(tunnel.dns_domain.clone()),
                     ),
+                    ("exit_server", JsonValue::Bool(tunnel.spec.exit_server)),
+                    ("ephemeral", JsonValue::Bool(tunnel.spec.ephemeral)),
                 ];
+                if let Some(wan) = active_wan {
+                    fields.push(("exit_wan_interface", JsonValue::String(wan)));
+                }
                 if let Some(s) = snap {
                     fields.push((
                         "overlay_ipv6",
@@ -287,6 +346,7 @@ impl DaemonManager {
                         ));
                         fields.push(("cgnat_ipv4_prefix", JsonValue::String(v4.to_string())));
                     }
+                    fields.push(("split_dns_enabled", JsonValue::Bool(s.split_dns_enabled)));
                     fields.push(("probe_source", JsonValue::String(s.probe_source_summary)));
                 }
                 encode_object(&fields)
@@ -303,6 +363,11 @@ impl DaemonManager {
             }
             "set_exit_node" => {
                 let peer_id = req.get_non_empty_str("peer_id");
+                if tunnel.spec.exit_server && peer_id.is_some() {
+                    return encode_error(
+                        "Cannot activate a client Exit Node on an interface running in --exit-server mode",
+                    );
+                }
                 if let Err(err) = engine.set_exit_node(peer_id) {
                     return encode_error(&err.to_string());
                 }
@@ -452,6 +517,43 @@ impl DaemonManager {
             if let Err(err) = self.sync_tunnel_routes(tunnel, true).await {
                 warn!("route re-sync on {} failed: {err}", tunnel.interface);
             }
+            if tunnel.spec.exit_server
+                && tunnel.spec.exit_wan_interface.is_none()
+                && let Ok(snap) = tunnel.engine.route_snapshot()
+                && let Ok(new_wan) =
+                    detect_wan_interface(&self.netlink, &self.own_ifindexes, &tunnel.interface)
+            {
+                let mut nat_guard = tunnel.exit_nat.lock().await;
+                let changed = nat_guard
+                    .as_ref()
+                    .is_none_or(|h| h.wan_iface() != new_wan.as_str());
+                if changed {
+                    let nat_spec = ExitNatSpec {
+                        tun_iface: tunnel.interface.clone(),
+                        wan_iface: new_wan.clone(),
+                        overlay_v6_cidr: snap.overlay_ipv6_prefix,
+                        overlay_v4_cidr: snap
+                            .cgnat_ipv4_enabled
+                            .then_some(snap.cgnat_ipv4_prefix)
+                            .flatten(),
+                    };
+                    match ExitNatHandle::activate(&nat_spec, &self.settings).await {
+                        Ok(new_handle) => {
+                            *nat_guard = Some(new_handle);
+                            info!(
+                                "Re-scoped exit-server NAT on {} to new WAN interface '{}'",
+                                tunnel.interface, new_wan
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "failed to re-scope exit-server NAT on {} to '{}': {err}",
+                                tunnel.interface, new_wan
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -523,38 +625,78 @@ async fn start_single_tunnel(
     existing_ifindexes: &HashSet<u32>,
     settings: &LinuxVpnSettings,
 ) -> Result<Arc<ManagedTunnel>, String> {
-    ensure_state_dir(&spec.state_dir, settings)?;
+    let (active_state_dir, mut ephemeral_dir) = if spec.ephemeral {
+        let eph = EphemeralStateDir::create(&spec.state_dir, &spec.interface, settings)?;
+        let path = eph.path().to_path_buf();
+        (path, Some(eph))
+    } else {
+        ensure_state_dir(&spec.state_dir, settings)?;
+        (spec.state_dir.clone(), None)
+    };
 
     let dns_domain = match &spec.dns_domain {
         Some(raw) => sanitize_dns_domain(raw)?,
         None => settings.tunnel().default_split_dns_domain().to_string(),
     };
 
-    let mut cfg = VpnConfig::new(&spec.state_dir, spec.listen_addr);
-    cfg.seed_dir = spec.seed_dir.clone();
+    let mut cfg = VpnConfig::new(&active_state_dir, spec.listen_addr);
+    cfg.seed_dir = if spec.ephemeral {
+        None
+    } else {
+        spec.seed_dir.clone()
+    };
     cfg.node_name = spec.node_name.clone();
     cfg.use_default_relays = spec.use_default_relays;
     cfg.relay_only = spec.relay_only;
+    cfg.exit_server = spec.exit_server;
     cfg.settings = VpnSettings::default();
     cfg.address_space_override = spec.address_space_override.clone();
 
-    let engine =
-        Arc::new(VpnEngine::new(cfg).map_err(|err| {
-            format!("failed to create VpnEngine for '{}': {err}", spec.interface)
-        })?);
+    let engine = match VpnEngine::new(cfg) {
+        Ok(e) => Arc::new(e),
+        Err(err) => {
+            if let Some(mut eph) = ephemeral_dir.take() {
+                eph.cleanup();
+            }
+            return Err(format!(
+                "failed to create VpnEngine for '{}': {err}",
+                spec.interface
+            ));
+        }
+    };
     let _ = engine.set_split_dns(spec.split_dns);
     let _ = engine.set_cgnat_ipv4(spec.cgnat_ipv4);
-    if let Some(ref exit_id) = spec.exit_node_id {
+    if !spec.exit_server
+        && let Some(ref exit_id) = spec.exit_node_id
+    {
         let _ = engine.set_exit_node(Some(exit_id));
     }
 
-    let tun_dev = TunDevice::open(&spec.interface)
-        .map_err(|err| format!("failed to open /dev/net/tun '{}': {err}", spec.interface))?;
+    let tun_dev = match TunDevice::open(&spec.interface) {
+        Ok(d) => d,
+        Err(err) => {
+            if let Some(mut eph) = ephemeral_dir.take() {
+                eph.cleanup();
+            }
+            return Err(format!(
+                "failed to open /dev/net/tun '{}': {err}",
+                spec.interface
+            ));
+        }
+    };
     let actual_iface = tun_dev.name().to_string();
     let ifindex = tun_dev.ifindex();
-    let (reader, writer, stopping) = tun_dev
-        .into_parts()
-        .map_err(|err| format!("failed to initialize async TUN '{actual_iface}': {err}"))?;
+    let (reader, writer, stopping) = match tun_dev.into_parts() {
+        Ok(parts) => parts,
+        Err(err) => {
+            if let Some(mut eph) = ephemeral_dir.take() {
+                eph.cleanup();
+            }
+            return Err(format!(
+                "failed to initialize async TUN '{actual_iface}': {err}"
+            ));
+        }
+    };
 
     let cb: InboundCallback = Arc::new(move |packet: &[u8], _af: u8| {
         writer.write_packet(packet);
@@ -563,6 +705,9 @@ async fn start_single_tunnel(
 
     if let Err(err) = engine.start_async().await {
         engine.set_inbound_callback(None);
+        if let Some(mut eph) = ephemeral_dir.take() {
+            eph.cleanup();
+        }
         return Err(format!(
             "failed to start VpnEngine on '{actual_iface}': {err}"
         ));
@@ -573,6 +718,9 @@ async fn start_single_tunnel(
         Err(err) => {
             engine.set_inbound_callback(None);
             let _ = engine.stop_async().await;
+            if let Some(mut eph) = ephemeral_dir.take() {
+                eph.cleanup();
+            }
             return Err(format!(
                 "failed to read RouteSnapshot on '{actual_iface}': {err}"
             ));
@@ -587,11 +735,14 @@ async fn start_single_tunnel(
         spec,
         interface: actual_iface.clone(),
         ifindex,
+        active_state_dir,
         dns_domain,
         engine,
         stopping: Arc::clone(&stopping),
         applied: Mutex::new(AppliedKernelState::default()),
         reader_task: Mutex::new(None),
+        exit_nat: Mutex::new(None),
+        ephemeral_dir: Mutex::new(ephemeral_dir),
     });
 
     if let Err(err) = netlink.set_link_up_and_mtu(ifindex, initial_plan.mtu_bytes) {
@@ -620,6 +771,39 @@ async fn start_single_tunnel(
         }
     }
 
+    if tunnel.spec.exit_server {
+        let wan_iface = match tunnel.spec.exit_wan_interface.clone() {
+            Some(wan) => wan,
+            None => match detect_wan_interface(netlink, &own_set, &actual_iface) {
+                Ok(wan) => wan,
+                Err(err) => {
+                    teardown_single_tunnel(&tunnel, netlink, settings).await;
+                    return Err(err);
+                }
+            },
+        };
+        let nat_spec = ExitNatSpec {
+            tun_iface: actual_iface.clone(),
+            wan_iface,
+            overlay_v6_cidr: snap.overlay_ipv6_prefix,
+            overlay_v4_cidr: snap
+                .cgnat_ipv4_enabled
+                .then_some(snap.cgnat_ipv4_prefix)
+                .flatten(),
+        };
+        match ExitNatHandle::activate(&nat_spec, settings).await {
+            Ok(handle) => {
+                *tunnel.exit_nat.lock().await = Some(handle);
+            }
+            Err(err) => {
+                teardown_single_tunnel(&tunnel, netlink, settings).await;
+                return Err(format!(
+                    "failed to activate exit-server OS NAT/forwarding on '{actual_iface}': {err}"
+                ));
+            }
+        }
+    }
+
     let pkt_buf_len = settings.tunnel().tun_packet_buf_len();
     let reader_engine = Arc::clone(&tunnel.engine);
     let reader_iface = actual_iface.clone();
@@ -634,18 +818,49 @@ async fn start_single_tunnel(
         snap.detected_conflicts.join("; ")
     };
     info!(
-        "ncmesh Linux TUN online: iface={actual_iface} ifindex={ifindex} ipv6={} v6Prefix={} v4Prefix={} probeSource={} conflicts={} mtu={}",
+        "ncmesh Linux TUN online: iface={actual_iface} ifindex={ifindex} ipv6={} v6Prefix={} v4Prefix={} exitServer={} ephemeral={} probeSource={} conflicts={} mtu={}",
         snap.local_overlay_ipv6,
         snap.overlay_ipv6_prefix,
         snap.cgnat_ipv4_prefix
             .map(|c| c.to_string())
             .unwrap_or_else(|| "unavailable".to_string()),
+        tunnel.spec.exit_server,
+        tunnel.spec.ephemeral,
         snap.probe_source_summary,
         conflicts,
         snap.mtu
     );
 
     Ok(tunnel)
+}
+
+fn detect_wan_interface(
+    netlink: &NetlinkClient,
+    own_ifindexes: &HashSet<u32>,
+    tun_iface: &str,
+) -> Result<String, String> {
+    let gws = netlink
+        .query_default_gateways(own_ifindexes)
+        .map_err(|err| format!("failed to query default gateway for exit-server WAN: {err}"))?;
+    let oif = gws
+        .v4
+        .map(|g| g.oif)
+        .or_else(|| gws.v6.map(|g| g.oif))
+        .ok_or_else(|| {
+            "could not auto-detect WAN egress interface (no default route found; pass --exit-wan-iface <iface>)"
+                .to_string()
+        })?;
+    let wan = lookup_ifname(oif).ok_or_else(|| {
+        format!(
+            "failed to resolve WAN interface name for ifindex {oif}; pass --exit-wan-iface <iface>"
+        )
+    })?;
+    if wan == tun_iface {
+        return Err(format!(
+            "auto-detected default route points to TUN '{tun_iface}'; pass --exit-wan-iface <iface>"
+        ));
+    }
+    Ok(wan)
 }
 
 async fn run_outbound_tun_loop(
@@ -855,6 +1070,10 @@ async fn teardown_single_tunnel(
         let _ = revert_split_dns(&tunnel.interface, settings).await;
     }
 
+    if let Some(mut nat) = tunnel.exit_nat.lock().await.take() {
+        nat.teardown().await;
+    }
+
     {
         let mut state = tunnel.applied.lock().await;
         let overlay_metric = settings.tunnel().overlay_route_metric();
@@ -916,6 +1135,9 @@ async fn teardown_single_tunnel(
     }
 
     let _ = tunnel.engine.stop_async().await;
+    if let Some(mut eph) = tunnel.ephemeral_dir.lock().await.take() {
+        eph.cleanup();
+    }
     info!("ncmesh Linux TUN stopped: iface={}", tunnel.interface);
 }
 

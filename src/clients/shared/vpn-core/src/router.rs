@@ -11,7 +11,7 @@ use ncmesh::{MeshAddress, MeshError, NodeId, RelayTrace, RelayTransport};
 
 use crate::addr_space::AddressSpacePlan;
 use crate::json::JsonWriter;
-use crate::packet::DnsLookup;
+use crate::packet::{DnsLookup, is_valid_exit_ip};
 use crate::persistence::PersistedPeer;
 use crate::settings::VpnSettings;
 
@@ -829,6 +829,7 @@ pub struct Router {
     ipv4_to_node: HashMap<Ipv4Addr, NodeId>,
     name_to_node: HashMap<String, NodeId>,
     active_exit_node: Option<NodeId>,
+    exit_server: bool,
 }
 
 impl Router {
@@ -848,6 +849,7 @@ impl Router {
             .ipv4_prefix
             .map(|c| c.derive_host_ip(&local.node_id, &settings))
             .unwrap_or(local.canonical_ipv4);
+        let exit_server = settings.exit_server().default_enabled();
         Self {
             settings,
             address_space,
@@ -858,6 +860,7 @@ impl Router {
             ipv4_to_node: HashMap::new(),
             name_to_node: HashMap::new(),
             active_exit_node: None,
+            exit_server,
         }
     }
 
@@ -934,6 +937,14 @@ impl Router {
 
     pub fn active_exit_node(&self) -> Option<NodeId> {
         self.active_exit_node
+    }
+
+    pub fn exit_server(&self) -> bool {
+        self.exit_server
+    }
+
+    pub fn set_exit_server(&mut self, enabled: bool) {
+        self.exit_server = enabled;
     }
 
     pub fn peer(&self, node_id: &NodeId) -> Option<&PeerEntry> {
@@ -1169,6 +1180,86 @@ impl Router {
     /// Returns whether `sender` is BOTH authorized (`can_exit`) and currently active as Exit Node.
     pub fn is_authorized_active_exit(&self, sender: &NodeId) -> bool {
         self.active_exit_node == Some(*sender) && self.peers.get(sender).is_some_and(|p| p.can_exit)
+    }
+
+    /// Returns whether `peer_id` is authorized to forward exit traffic through this node
+    /// when server-side Exit Node mode (`exit_server`) is enabled.
+    pub fn is_authorized_exit_client(&self, peer_id: &NodeId) -> bool {
+        self.exit_server && self.peers.get(peer_id).is_some_and(|p| p.can_exit)
+    }
+
+    /// Resolves the outbound route for an IP packet read from the local TUN device,
+    /// enforcing exit-server return-traffic authorization when `exit_server` is enabled.
+    ///
+    /// When `exit_server == false`, behaves identically to [`Self::resolve_outbound`].
+    /// When `exit_server == true`:
+    /// - Local-origin traffic (`src_ip == local.overlay_ipv6 / local.cgnat_ipv4`) routes to any
+    ///   known mesh peer as usual.
+    /// - External return traffic (`is_valid_exit_ip(src_ip)`) addressed to a known peer's
+    ///   overlay IP is forwarded ONLY if that peer is explicitly authorized (`can_exit == true`).
+    /// - Peer-to-peer lateral traffic, loopback/link-local/DNS-spoofed sources, or return traffic
+    ///   for unauthorized/unknown peers is dropped.
+    pub fn resolve_outbound_with_src(
+        &self,
+        src_ip: IpAddr,
+        dst_ip: IpAddr,
+        cgnat_enabled: bool,
+    ) -> OutboundRoute {
+        if !self.exit_server {
+            return self.resolve_outbound(dst_ip, cgnat_enabled);
+        }
+
+        let is_local_src = match src_ip {
+            IpAddr::V6(v6) => v6 == self.local.overlay_ipv6,
+            IpAddr::V4(v4) => cgnat_enabled && v4 == self.local.cgnat_ipv4,
+        };
+
+        match dst_ip {
+            IpAddr::V6(v6) => {
+                if v6 == self.local.overlay_ipv6 {
+                    return OutboundRoute::Local;
+                }
+                if let Some(&peer_id) = self.ipv6_to_node.get(&v6) {
+                    if is_local_src
+                        || (self.is_authorized_exit_client(&peer_id)
+                            && is_valid_exit_ip(src_ip, &self.address_space, &self.settings))
+                    {
+                        return OutboundRoute::Peer(peer_id);
+                    }
+                    return OutboundRoute::Drop;
+                }
+                if is_local_src
+                    && is_routable_exit_dst(dst_ip, &self.address_space, &self.settings)
+                    && let Some(exit_id) = self.active_exit_node
+                    && self.is_authorized_active_exit(&exit_id)
+                {
+                    return OutboundRoute::ExitNode(exit_id);
+                }
+                OutboundRoute::Drop
+            }
+            IpAddr::V4(v4) => {
+                if cgnat_enabled && v4 == self.local.cgnat_ipv4 {
+                    return OutboundRoute::Local;
+                }
+                if cgnat_enabled && let Some(&peer_id) = self.ipv4_to_node.get(&v4) {
+                    if is_local_src
+                        || (self.is_authorized_exit_client(&peer_id)
+                            && is_valid_exit_ip(src_ip, &self.address_space, &self.settings))
+                    {
+                        return OutboundRoute::Peer(peer_id);
+                    }
+                    return OutboundRoute::Drop;
+                }
+                if is_local_src
+                    && is_routable_exit_dst(dst_ip, &self.address_space, &self.settings)
+                    && let Some(exit_id) = self.active_exit_node
+                    && self.is_authorized_active_exit(&exit_id)
+                {
+                    return OutboundRoute::ExitNode(exit_id);
+                }
+                OutboundRoute::Drop
+            }
+        }
     }
 
     /// Resolves the outbound route for an IP packet read from the local TUN device.

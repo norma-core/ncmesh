@@ -56,6 +56,39 @@ sudo target/release/ncmesh-vpnctl -i ncmesh0 exit <peer>
 sudo target/release/ncmesh-vpnctl -i ncmesh0 exit --clear
 ```
 
+## RAM-Only Ephemeral Exit Server (`--exit-server --ephemeral`)
+
+Run a stateless, RAM-only Exit Node that never writes `.crypto_seed` to persistent disk,
+enables Linux IP forwarding + scoped `nftables` masquerade (`table inet ncmesh_exit`), and
+cleanly deletes its rules, restores sysctls, and securely wipes its ephemeral identity on
+shutdown:
+
+```sh
+sudo target/release/ncmesh-vpnd \
+  --interface ncmesh0 \
+  --exit-server \
+  --ephemeral \
+  --socket /run/ncmesh/vpnd.sock
+# Optional: pin WAN egress interface explicitly via --exit-wan-iface eth0
+```
+
+- **RAM-only identity (`--ephemeral`)**: creates a `0700` per-run directory under
+  `/run/ncmesh-ephemeral`, verifies `tmpfs`/`ramfs` via `statfs` (refusing persistent disk),
+  generates a fresh `ncmesh` identity purely in RAM, and overwrites + unlinks `.crypto_seed`
+  and removes the directory on shutdown or drop.
+- **Scoped forwarding & NAT (`--exit-server`)**: saves and enables
+  `/proc/sys/net/ipv4/ip_forward` and `/proc/sys/net/ipv6/conf/all/forwarding`, loads an
+  isolated `table inet ncmesh_exit` (`iifname "<tun>" oifname "<wan>" masquerade`, strict
+  `<tun>` ↔ `<wan>` forward accept, and drops for peer-to-peer / loopback / link-local /
+  overlay ranges), and deletes `table inet ncmesh_exit` + restores prior sysctls on shutdown.
+- **Per-peer authorization**: `vpn-core` enforces strict canonical `src_ip` anti-spoof and
+  only forwards external egress/return traffic for explicitly authorized peers:
+  ```sh
+  sudo target/release/ncmesh-vpnctl info
+  sudo target/release/ncmesh-vpnctl share
+  sudo target/release/ncmesh-vpnctl allow-exit <peer> true
+  ```
+
 ## Systemd Units
 
 - Single/multi-interface daemon: `systemd/ncmesh-vpnd.service`

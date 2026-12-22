@@ -111,6 +111,7 @@ pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnS
     w.field_bool("relay_only", st.relay_only, false);
     w.field_bool("split_dns_enabled", st.split_dns_enabled, false);
     w.field_bool("cgnat_ipv4_enabled", st.cgnat_ipv4_enabled, false);
+    w.field_bool("exit_server", st.router.exit_server(), false);
     let exit_hex = st.router.active_exit_node().map(|n| n.to_string());
     w.field_opt_str("exit_node_id", exit_hex.as_deref(), false);
     w.field_u64("uptime_sec", uptime_sec, false);
@@ -384,13 +385,14 @@ pub(crate) fn diagnostics_text(
     let mut out = String::with_capacity(diag.text_initial_capacity());
     let _ = writeln!(
         out,
-        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={}",
+        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={} · exit_server={}",
         env!("CARGO_PKG_VERSION"),
         if st.running { "online" } else { "offline" },
         tun.mtu(),
         plan.ipv6_prefix,
         cgnat_summary,
         st.relay_only,
+        st.router.exit_server(),
     );
     let probe_source_str = if plan.probe_source_summary.is_empty() {
         "static override"

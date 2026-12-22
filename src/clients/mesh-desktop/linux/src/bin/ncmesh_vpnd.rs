@@ -14,7 +14,8 @@ use clap::Parser;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use log::{error, info};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-use ncmesh_vpn_linux::{DaemonManager, LinuxVpnSettings, TunnelSpec};
+use ncmesh_vpn_linux::DaemonManager;
+use ncmesh_vpn_linux::{LinuxVpnSettings, TunnelSpec};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -84,9 +85,27 @@ struct Args {
     /// Optional Exit Node peer ID or name to activate on startup.
     #[arg(long)]
     exit_node: Option<String>,
+
+    /// Act as a server-side Exit Node (enable OS IP forwarding, scoped NAT/masquerade,
+    /// and egress forwarding for explicitly authorized peers).
+    #[arg(long)]
+    exit_server: bool,
+
+    /// Generate a fresh RAM-only ephemeral identity (tmpfs/ramfs) and securely wipe +
+    /// remove `.crypto_seed` and all state on shutdown (never writes to persistent disk).
+    #[arg(long)]
+    ephemeral: bool,
+
+    /// Optional WAN egress interface name for `--exit-server` NAT/masquerade
+    /// (auto-detected from the host default gateway if omitted).
+    #[arg(long)]
+    exit_wan_iface: Option<String>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", test)),
+    allow(dead_code)
+)]
 fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 3 {
@@ -108,14 +127,40 @@ fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;
     spec.manage_dns = !args.no_manage_dns;
+    spec.exit_server = args.exit_server;
+    spec.ephemeral = args.ephemeral;
+    spec.exit_wan_interface = args.exit_wan_iface.clone();
     spec.exit_node_id = args.exit_node.clone();
     if parts.len() == 3 && !parts[2].trim().is_empty() {
         spec.dns_domain = Some(parts[2].trim().to_string());
     }
+    validate_spec_flags(&spec)?;
     Ok(spec)
 }
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", test)),
+    allow(dead_code)
+)]
+fn validate_spec_flags(spec: &TunnelSpec) -> Result<(), String> {
+    if spec.ephemeral && spec.seed_dir.is_some() {
+        return Err(
+            "--ephemeral cannot be combined with --seed-dir (ephemeral identities must be generated fresh in RAM)"
+                .to_string(),
+        );
+    }
+    if spec.exit_server && spec.exit_node_id.is_some() {
+        return Err(
+            "--exit-server cannot be combined with --exit-node on the same interface".to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", test)),
+    allow(dead_code)
+)]
 fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<TunnelSpec>, String> {
     if !args.tunnels.is_empty() {
         return args
@@ -129,10 +174,15 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
         .interface
         .clone()
         .unwrap_or_else(|| settings.tunnel().default_interface_name().to_string());
-    let state_dir = args
-        .state_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(settings.ipc().default_state_dir()).join(&iface));
+    let state_dir = if args.ephemeral {
+        args.state_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(settings.ephemeral().default_base_dir()))
+    } else {
+        args.state_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(settings.ipc().default_state_dir()).join(&iface))
+    };
 
     let mut spec = TunnelSpec::new(iface, state_dir);
     spec.seed_dir = args.seed_dir.clone();
@@ -143,8 +193,12 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;
     spec.manage_dns = !args.no_manage_dns;
+    spec.exit_server = args.exit_server;
+    spec.ephemeral = args.ephemeral;
+    spec.exit_wan_interface = args.exit_wan_iface.clone();
     spec.dns_domain = args.dns_domain.clone();
     spec.exit_node_id = args.exit_node.clone();
+    validate_spec_flags(&spec)?;
     Ok(vec![spec])
 }
 
@@ -236,4 +290,49 @@ fn main() -> ExitCode {
     let _ = Args::parse();
     eprintln!("ncmesh-vpnd requires Linux (/dev/net/tun) or FreeBSD (/dev/tun).");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_ephemeral_exit_server_spec_using_ram_base_dir() {
+        let settings = LinuxVpnSettings::default();
+        let args = Args::parse_from([
+            "ncmesh-vpnd",
+            "--interface",
+            "ncmesh0",
+            "--exit-server",
+            "--ephemeral",
+            "--exit-wan-iface",
+            "eth0",
+        ]);
+        let specs = build_tunnel_specs(&args, &settings).expect("valid specs");
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert!(spec.exit_server);
+        assert!(spec.ephemeral);
+        assert_eq!(spec.exit_wan_interface.as_deref(), Some("eth0"));
+        assert_eq!(
+            spec.state_dir,
+            PathBuf::from(settings.ephemeral().default_base_dir())
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_exit_server_and_ephemeral_flag_combinations() {
+        let settings = LinuxVpnSettings::default();
+        let conflict_exit =
+            Args::parse_from(["ncmesh-vpnd", "--exit-server", "--exit-node", "peer1"]);
+        assert!(build_tunnel_specs(&conflict_exit, &settings).is_err());
+
+        let conflict_seed = Args::parse_from([
+            "ncmesh-vpnd",
+            "--ephemeral",
+            "--seed-dir",
+            "/var/lib/ncmesh/seed",
+        ]);
+        assert!(build_tunnel_specs(&conflict_seed, &settings).is_err());
+    }
 }

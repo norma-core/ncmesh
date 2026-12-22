@@ -15,7 +15,7 @@ use crate::diag_ping::{DiagFrame, decode_frame, encode_pong};
 use crate::engine::{EngineState, InboundCallback};
 use crate::packet::{
     AntiSpoofVerdict, IpVersion, parse_ip_packet, translate_ipv4_packet, translate_ipv6_packet,
-    validate_inbound_source,
+    validate_inbound_destination, validate_inbound_source,
 };
 use crate::relay_probe::{listener_reaches, refresh_relays_once};
 use crate::settings::VpnSettings;
@@ -394,6 +394,12 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                             Ok(parsed) => {
                                 let cgnat_enabled = st.cgnat_ipv4_enabled;
                                 let is_active_exit = st.router.is_authorized_active_exit(&peer_id);
+                                let exit_server_enabled = st.router.exit_server();
+                                let peer_exit_authorized =
+                                    st.router.is_authorized_exit_client(&peer_id);
+                                let local_canon_v6 = st.router.local().canonical_ipv6;
+                                let local_canon_v4 =
+                                    cgnat_enabled.then_some(st.router.local().canonical_ipv4);
                                 let Some(peer) = st.router.peer(&peer_id) else {
                                     continue;
                                 };
@@ -405,7 +411,7 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                                 let peer_host_v4 = peer.cgnat_ipv4;
                                 let peer_v4 = cgnat_enabled.then_some(peer_canon_v4);
                                 let plan = st.router.address_space();
-                                let v = validate_inbound_source(
+                                let src_verdict = validate_inbound_source(
                                     &parsed,
                                     peer_canon_v6,
                                     peer_v4,
@@ -413,19 +419,45 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                                     plan,
                                     &settings,
                                 );
-                                if v == AntiSpoofVerdict::DropSpoofed {
+                                let dst_verdict = if src_verdict == AntiSpoofVerdict::Allow {
+                                    validate_inbound_destination(
+                                        &parsed,
+                                        local_canon_v6,
+                                        local_canon_v4,
+                                        is_active_exit,
+                                        exit_server_enabled,
+                                        peer_exit_authorized,
+                                        plan,
+                                        &settings,
+                                    )
+                                } else {
+                                    AntiSpoofVerdict::DropSpoofed
+                                };
+                                if src_verdict == AntiSpoofVerdict::DropSpoofed
+                                    || dst_verdict == AntiSpoofVerdict::DropSpoofed
+                                {
                                     let peer_fqdn = peer.fqdn(&settings);
                                     if let Some(p_mut) = st.router.peer_mut(&peer_id) {
                                         p_mut.spoof_drops = p_mut.spoof_drops.saturating_add(1);
                                     }
+                                    let reason_detail = if src_verdict
+                                        == AntiSpoofVerdict::DropSpoofed
+                                    {
+                                        format!(
+                                            "Dropped unauthorized inbound src_ip={} from peer {}",
+                                            parsed.src_ip, peer_fqdn
+                                        )
+                                    } else {
+                                        format!(
+                                            "Dropped unauthorized inbound dst_ip={} (src_ip={}) from peer {}",
+                                            parsed.dst_ip, parsed.src_ip, peer_fqdn
+                                        )
+                                    };
                                     st.push_event(
                                         "security",
                                         "err",
                                         format!("L3 anti-spoof drop ({peer_fqdn})"),
-                                        format!(
-                                            "Dropped unauthorized inbound src_ip={} from peer {}",
-                                            parsed.src_ip, peer_fqdn
-                                        ),
+                                        reason_detail,
                                         &settings,
                                     );
                                     counters.spoof_drops_total.fetch_add(1, Ordering::Relaxed);

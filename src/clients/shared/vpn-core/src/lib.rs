@@ -25,8 +25,9 @@ pub use diag_ping::{
 pub use engine::{InboundCallback, RouteSnapshot, VpnConfig, VpnEngine, VpnError};
 pub use packet::{
     AntiSpoofVerdict, DnsLookup, IpVersion, PacketError, ParsedPacket, SplitDnsOutcome,
-    build_ipv4_udp_packet, build_ipv6_udp_packet, maybe_answer_mesh_dns, parse_ip_packet,
-    translate_ipv4_packet, translate_ipv6_packet, validate_inbound_source,
+    build_ipv4_udp_packet, build_ipv6_udp_packet, is_valid_exit_ip, maybe_answer_mesh_dns,
+    parse_ip_packet, translate_ipv4_packet, translate_ipv6_packet, validate_inbound_destination,
+    validate_inbound_source,
 };
 pub use router::{
     LocalIdentity, OutboundRoute, PeerEntry, Router, UriPreview, deterministic_cgnat_ipv4,

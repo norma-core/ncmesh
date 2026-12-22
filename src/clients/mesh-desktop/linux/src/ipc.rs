@@ -116,6 +116,8 @@ pub struct TunnelSummary {
     pub cgnat_ipv4_prefix: Option<String>,
     pub split_dns_enabled: bool,
     pub split_dns_domain: String,
+    pub exit_server: bool,
+    pub ephemeral: bool,
     pub exit_node_id: Option<String>,
     pub probe_source: String,
 }
@@ -160,6 +162,8 @@ pub fn encode_tunnel_list(tunnels: &[TunnelSummary]) -> String {
                 "split_dns_domain",
                 JsonValue::String(t.split_dns_domain.clone()),
             ),
+            ("exit_server", JsonValue::Bool(t.exit_server)),
+            ("ephemeral", JsonValue::Bool(t.ephemeral)),
             (
                 "exit_node_id",
                 match &t.exit_node_id {
@@ -641,11 +645,15 @@ mod tests {
             cgnat_ipv4_prefix: Some("100.64.0.0/10".to_string()),
             split_dns_enabled: true,
             split_dns_domain: "mesh".to_string(),
+            exit_server: true,
+            ephemeral: true,
             exit_node_id: None,
             probe_source: "getifaddrs + netlink(RTM_GETROUTE)".to_string(),
         }]);
         assert!(json.contains(r#""ok":true"#));
         assert!(json.contains(r#""interface":"ncmesh0""#));
         assert!(json.contains(r#""ifindex":5"#));
+        assert!(json.contains(r#""exit_server":true"#));
+        assert!(json.contains(r#""ephemeral":true"#));
     }
 }

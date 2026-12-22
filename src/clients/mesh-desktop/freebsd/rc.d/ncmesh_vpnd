@@ -14,6 +14,9 @@
 #   ncmesh_vpnd_socket_group=""     # optional POSIX group for 0660 IPC access
 #   ncmesh_vpnd_node_name=""        # optional hostname label (without .mesh)
 #   ncmesh_vpnd_listen="[::]:0"     # optional UDP bind address
+#   ncmesh_vpnd_exit_server="NO"    # set "YES" to enable server-side Exit Node NAT (pf anchor)
+#   ncmesh_vpnd_ephemeral="NO"      # set "YES" for RAM-only ephemeral identity (/var/run/ncmesh-ephemeral)
+#   ncmesh_vpnd_exit_wan_iface=""   # optional explicit WAN interface for exit-server NAT
 #   ncmesh_vpnd_logfile="/var/log/ncmesh-vpnd.log"
 #   ncmesh_vpnd_flags=""            # optional extra flags (e.g. --tunnel ...)
 
@@ -32,6 +35,9 @@ load_rc_config "${name}"
 : "${ncmesh_vpnd_socket_group:=}"
 : "${ncmesh_vpnd_node_name:=}"
 : "${ncmesh_vpnd_listen:=}"
+: "${ncmesh_vpnd_exit_server:=NO}"
+: "${ncmesh_vpnd_ephemeral:=NO}"
+: "${ncmesh_vpnd_exit_wan_iface:=}"
 : "${ncmesh_vpnd_logfile:=/var/log/ncmesh-vpnd.log}"
 : "${ncmesh_vpnd_flags:=}"
 
@@ -44,7 +50,18 @@ required_files="${ncmesh_vpnd_bin}"
 
 ncmesh_vpnd_build_args()
 {
-    _args="--interface ${ncmesh_vpnd_interface} --state-dir ${ncmesh_vpnd_state_dir} --socket ${ncmesh_vpnd_socket}"
+    _args="--interface ${ncmesh_vpnd_interface} --socket ${ncmesh_vpnd_socket}"
+    if checkyesno ncmesh_vpnd_ephemeral; then
+        _args="${_args} --ephemeral"
+    else
+        _args="${_args} --state-dir ${ncmesh_vpnd_state_dir}"
+    fi
+    if checkyesno ncmesh_vpnd_exit_server; then
+        _args="${_args} --exit-server"
+    fi
+    if [ -n "${ncmesh_vpnd_exit_wan_iface}" ]; then
+        _args="${_args} --exit-wan-iface ${ncmesh_vpnd_exit_wan_iface}"
+    fi
     if [ -n "${ncmesh_vpnd_socket_group}" ]; then
         _args="${_args} --socket-group ${ncmesh_vpnd_socket_group}"
     fi
@@ -64,11 +81,13 @@ ncmesh_vpnd_prestart()
 {
     local _sock_dir _state_parent
     _sock_dir="$(dirname "${ncmesh_vpnd_socket}")"
-    _state_parent="$(dirname "${ncmesh_vpnd_state_dir}")"
 
     install -d -m 0750 -o root -g wheel "${_sock_dir}"
-    install -d -m 0750 -o root -g wheel "${_state_parent}"
-    install -d -m 0700 -o root -g wheel "${ncmesh_vpnd_state_dir}"
+    if ! checkyesno ncmesh_vpnd_ephemeral; then
+        _state_parent="$(dirname "${ncmesh_vpnd_state_dir}")"
+        install -d -m 0750 -o root -g wheel "${_state_parent}"
+        install -d -m 0700 -o root -g wheel "${ncmesh_vpnd_state_dir}"
+    fi
 
     if [ ! -c /dev/tun ]; then
         kldload -n if_tuntap >/dev/null 2>&1 || true

@@ -28,7 +28,13 @@
 
 ## Known Gaps (Do Not Assume)
 
-- Client-side Exit Node only (no macOS NAT exit-server mode).
+- macOS is client-side Exit Node only (no macOS NAT exit-server mode). Server-side Exit Node
+  (`--exit-server`) and RAM-only ephemeral identity (`--ephemeral`) are implemented in
+  `ncmesh-vpn-core` (`VpnConfig::exit_server`, strict canonical `src_ip` + destination
+  anti-spoof + per-peer `can_exit` forwarding) and `ncmesh-vpn-linux` (`ncmesh-vpnd` for
+  Linux `nftables` `table inet ncmesh_exit` + `/run/ncmesh-ephemeral` `tmpfs`/`ramfs` and
+  FreeBSD `pf` anchor `ncmesh_exit` + `/var/run/ncmesh-ephemeral` `tmpfs`/`mfs`, with
+  secure `.crypto_seed` wipe + rule/sysctl teardown on shutdown).
 - `bundle-app.sh` builds unsigned `.liveLocal`-only `ncmesh.app`; signed SYSX requires
   `build-signed-app.sh` (auto-stamps `CURRENT_PROJECT_VERSION`; Apple Development uses
   `packet-tunnel-provider`; Developer ID distribution requires

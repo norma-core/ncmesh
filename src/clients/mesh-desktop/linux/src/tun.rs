@@ -219,6 +219,22 @@ mod platform {
         if idx == 0 { None } else { Some(idx) }
     }
 
+    /// Resolves a kernel interface index to its Linux interface name (`None` if absent).
+    pub fn lookup_ifname(ifindex: u32) -> Option<String> {
+        let mut buf = [0 as c_char; IFNAMSIZ + 1];
+        // SAFETY: `buf` has IFNAMSIZ + 1 bytes as required by POSIX `if_indextoname`.
+        let ptr = unsafe { libc::if_indextoname(ifindex, buf.as_mut_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `if_indextoname` NUL-terminates `buf` on success.
+        Some(
+            unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
     #[allow(dead_code)]
     fn _assert_c_int(_: c_int) {}
 }
@@ -488,6 +504,21 @@ mod platform {
         let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
         if idx == 0 { None } else { Some(idx) }
     }
+
+    pub fn lookup_ifname(ifindex: u32) -> Option<String> {
+        let mut buf = [0 as c_char; 17];
+        // SAFETY: `buf` has IF_NAMESIZE + 1 bytes as required by POSIX `if_indextoname`.
+        let ptr = unsafe { libc::if_indextoname(ifindex, buf.as_mut_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `if_indextoname` NUL-terminates `buf` on success.
+        Some(
+            unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
@@ -540,9 +571,13 @@ mod platform {
     pub fn lookup_ifindex(_name: &str) -> Option<u32> {
         None
     }
+
+    pub fn lookup_ifname(_ifindex: u32) -> Option<String> {
+        None
+    }
 }
 
-pub use platform::{TunDevice, TunReader, TunWriter, lookup_ifindex};
+pub use platform::{TunDevice, TunReader, TunWriter, lookup_ifindex, lookup_ifname};
 
 /// Helper returning an `Unsupported` I/O error on non-Linux hosts.
 #[allow(dead_code)]

@@ -9,7 +9,8 @@ use ncmesh_vpn_core::{
     AddressSpacePlan, AntiSpoofVerdict, IpVersion, Ipv4Cidr, Ipv6Cidr, LocalIdentity,
     OutboundRoute, PacketError, Router, SplitDnsOutcome, UriPreview, VpnConfig, VpnEngine,
     VpnSettings, build_ipv4_udp_packet, build_ipv6_udp_packet, deterministic_cgnat_ipv4,
-    maybe_answer_mesh_dns, parse_ip_packet, redact_uri, validate_inbound_source,
+    is_valid_exit_ip, maybe_answer_mesh_dns, parse_ip_packet, redact_uri,
+    validate_inbound_destination, validate_inbound_source,
 };
 use tempfile::tempdir;
 
@@ -1699,18 +1700,27 @@ async fn non_ip_application_payload_drops_safely_without_counting_as_spoof() {
     let mut app_cfg = MeshServiceConfig::new(dir_app.path(), "127.0.0.1:0".parse().unwrap());
     app_cfg.node_name = Some("browser-chat".to_string());
     app_cfg.peer_addresses = vec![vpn_mesh_addr];
-    let (app_handle, app_events, app_task) = MeshService::start(app_cfg).await.unwrap();
+    let (app_handle, mut app_events, app_task) = MeshService::start(app_cfg).await.unwrap();
     let app_id = app_handle.local_node_id();
 
-    // Wait for mutual connection
+    // Wait for mutual connection on both VPN and raw peer sides.
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut app_connected = false;
     loop {
-        if vpn.snapshot_json().contains("\"peers_online\":1") {
+        while let Ok(ev) = app_events.try_recv() {
+            if matches!(
+                ev,
+                ncmesh::service::MeshEvent::PeerConnected { peer_id, .. } if peer_id == vpn_id.node_id
+            ) {
+                app_connected = true;
+            }
+        }
+        if app_connected && vpn.snapshot_json().contains("\"peers_online\":1") {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "raw peer failed to connect to VpnEngine"
+            "raw peer failed to connect to VpnEngine (app_connected={app_connected})"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1840,14 +1850,26 @@ async fn live_loopback_tracks_per_peer_counters_records_tx_drops_and_diagnostics
     let app_id = app_handle.local_node_id();
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut app_connected = false;
     loop {
+        while let Ok(ev) = app_events.try_recv() {
+            if matches!(
+                ev,
+                ncmesh::service::MeshEvent::PeerConnected { peer_id, .. } if peer_id == vpn_id.node_id
+            ) {
+                app_connected = true;
+            }
+        }
         let snap = vpn.snapshot_json();
-        if snap.contains("\"peers_online\":1") && snap.contains("\"reconnects_total\":1") {
+        if app_connected
+            && snap.contains("\"peers_online\":1")
+            && snap.contains("\"reconnects_total\":1")
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "peer failed to connect in loopback:\n{snap}"
+            "peer failed to connect in loopback (app_connected={app_connected}):\n{snap}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -3089,4 +3111,568 @@ fn ffi_probe_host_occupied_cidrs_and_create_with_host_routes() {
         rejected.is_null(),
         "oversized extra_occupied_cidrs must be rejected"
     );
+}
+
+#[test]
+fn exit_server_destination_validation_and_router_policy_enforce_anti_spoof() {
+    let settings = VpnSettings::default();
+    assert!(!settings.exit_server().default_enabled());
+
+    let shifted_plan = AddressSpacePlan::from_prefixes(
+        Ipv6Cidr::parse_cidr("fd6e::/16").unwrap(),
+        Some(Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap()),
+        Some("test shift v6".to_string()),
+        Some("test shift v4".to_string()),
+    );
+
+    let local_id = NodeId([0x11; 48]);
+    let peer_auth_id = NodeId([0x22; 48]);
+    let peer_unauth_id = NodeId([0x33; 48]);
+
+    let local = LocalIdentity::from_node_id_with_plan(
+        local_id,
+        Some("exit-srv"),
+        "127.0.0.1:0".parse().unwrap(),
+        &shifted_plan,
+        &settings,
+    );
+    let mut router =
+        Router::with_address_space(local.clone(), shifted_plan.clone(), settings.clone());
+    assert!(!router.exit_server());
+    router.set_exit_server(true);
+    assert!(router.exit_server());
+
+    let auth_v6 = router
+        .upsert_peer(peer_auth_id, Some("alice"), None)
+        .unwrap()
+        .overlay_ipv6;
+    let auth_v4 = router.peer(&peer_auth_id).unwrap().cgnat_ipv4;
+    let unauth_v6 = router
+        .upsert_peer(peer_unauth_id, Some("bob"), None)
+        .unwrap()
+        .overlay_ipv6;
+    let unauth_v4 = router.peer(&peer_unauth_id).unwrap().cgnat_ipv4;
+    router.set_peer_exit_allowed(peer_auth_id, true);
+
+    assert!(router.is_authorized_exit_client(&peer_auth_id));
+    assert!(!router.is_authorized_exit_client(&peer_unauth_id));
+
+    // 1. validate_inbound_destination: external dst allowed ONLY when exit_server && peer authorized.
+    let ext4 = build_ipv4_udp_packet(
+        router.peer(&peer_auth_id).unwrap().canonical_ipv4,
+        Ipv4Addr::new(1, 1, 1, 1),
+        50000,
+        443,
+        b"hi",
+    );
+    let p_ext4 = parse_ip_packet(&ext4, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_destination(
+            &p_ext4,
+            local.canonical_ipv6,
+            Some(local.canonical_ipv4),
+            false,
+            false,
+            false,
+            &shifted_plan,
+            &settings,
+        ),
+        AntiSpoofVerdict::DropSpoofed,
+        "client mode must reject inbound packets destined for external IPs"
+    );
+    assert_eq!(
+        validate_inbound_destination(
+            &p_ext4,
+            local.canonical_ipv6,
+            Some(local.canonical_ipv4),
+            false,
+            true,
+            false,
+            &shifted_plan,
+            &settings,
+        ),
+        AntiSpoofVerdict::DropSpoofed,
+        "exit server must reject external dst from unauthorized peer"
+    );
+    assert_eq!(
+        validate_inbound_destination(
+            &p_ext4,
+            local.canonical_ipv6,
+            Some(local.canonical_ipv4),
+            false,
+            true,
+            true,
+            &shifted_plan,
+            &settings,
+        ),
+        AntiSpoofVerdict::Allow,
+        "exit server must allow external IPv4 dst from authorized peer"
+    );
+
+    let ext6 = build_ipv6_udp_packet(
+        router.peer(&peer_auth_id).unwrap().canonical_ipv6,
+        "2606:4700:4700::1111".parse().unwrap(),
+        50000,
+        443,
+        b"hi6",
+    );
+    let p_ext6 = parse_ip_packet(&ext6, &settings).unwrap();
+    assert_eq!(
+        validate_inbound_destination(
+            &p_ext6,
+            local.canonical_ipv6,
+            Some(local.canonical_ipv4),
+            false,
+            true,
+            true,
+            &shifted_plan,
+            &settings,
+        ),
+        AntiSpoofVerdict::Allow,
+        "exit server must allow external IPv6 dst from authorized peer"
+    );
+
+    // Forbidden destinations must ALWAYS be rejected even for authorized exit clients.
+    for forbidden_v4 in [
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::BROADCAST,
+        Ipv4Addr::new(169, 254, 169, 254),
+        Ipv4Addr::new(224, 0, 0, 1),
+        Ipv4Addr::new(100, 64, 0, 53),
+        Ipv4Addr::new(198, 18, 0, 53),
+        router.peer(&peer_unauth_id).unwrap().canonical_ipv4,
+        unauth_v4,
+    ] {
+        let pkt = build_ipv4_udp_packet(
+            router.peer(&peer_auth_id).unwrap().canonical_ipv4,
+            forbidden_v4,
+            40000,
+            53,
+            b"bad",
+        );
+        let parsed = parse_ip_packet(&pkt, &settings).unwrap();
+        assert_eq!(
+            validate_inbound_destination(
+                &parsed,
+                local.canonical_ipv6,
+                Some(local.canonical_ipv4),
+                false,
+                true,
+                true,
+                &shifted_plan,
+                &settings,
+            ),
+            AntiSpoofVerdict::DropSpoofed,
+            "exit server MUST reject forbidden IPv4 dst {forbidden_v4}"
+        );
+    }
+    for forbidden_v6 in [
+        Ipv6Addr::LOCALHOST,
+        Ipv6Addr::UNSPECIFIED,
+        "fe80::1".parse::<Ipv6Addr>().unwrap(),
+        "ff02::1".parse::<Ipv6Addr>().unwrap(),
+        "fd00::53".parse::<Ipv6Addr>().unwrap(),
+        "fd6e::53".parse::<Ipv6Addr>().unwrap(),
+        "::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap(),
+        "::ffff:1.1.1.1".parse::<Ipv6Addr>().unwrap(),
+        router.peer(&peer_unauth_id).unwrap().canonical_ipv6,
+        unauth_v6,
+    ] {
+        assert!(!is_valid_exit_ip(
+            IpAddr::V6(forbidden_v6),
+            &shifted_plan,
+            &settings
+        ));
+        let pkt = build_ipv6_udp_packet(
+            router.peer(&peer_auth_id).unwrap().canonical_ipv6,
+            forbidden_v6,
+            40000,
+            53,
+            b"bad6",
+        );
+        let parsed = parse_ip_packet(&pkt, &settings).unwrap();
+        assert_eq!(
+            validate_inbound_destination(
+                &parsed,
+                local.canonical_ipv6,
+                Some(local.canonical_ipv4),
+                false,
+                true,
+                true,
+                &shifted_plan,
+                &settings,
+            ),
+            AntiSpoofVerdict::DropSpoofed,
+            "exit server MUST reject forbidden IPv6 dst {forbidden_v6}"
+        );
+    }
+
+    // 2. Router::resolve_outbound_with_src on exit server:
+    // Local host -> any known peer (authorized or not) is allowed.
+    assert_eq!(
+        router.resolve_outbound_with_src(IpAddr::V4(local.cgnat_ipv4), IpAddr::V4(unauth_v4), true),
+        OutboundRoute::Peer(peer_unauth_id)
+    );
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V6(local.overlay_ipv6),
+            IpAddr::V6(unauth_v6),
+            true
+        ),
+        OutboundRoute::Peer(peer_unauth_id)
+    );
+
+    // External public return packet -> authorized peer is allowed; unauthorized or unknown peer dropped.
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(auth_v4),
+            true
+        ),
+        OutboundRoute::Peer(peer_auth_id)
+    );
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+            IpAddr::V6(auth_v6),
+            true
+        ),
+        OutboundRoute::Peer(peer_auth_id)
+    );
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(unauth_v4),
+            true
+        ),
+        OutboundRoute::Drop
+    );
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+            IpAddr::V6(unauth_v6),
+            true
+        ),
+        OutboundRoute::Drop
+    );
+    assert_eq!(
+        router.resolve_outbound_with_src(
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 99, 99)),
+            true
+        ),
+        OutboundRoute::Drop
+    );
+
+    // Lateral peer-to-peer or loopback/link-local/DNS return src_ip -> ALWAYS dropped.
+    for bad_src in [
+        IpAddr::V4(unauth_v4),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 53)),
+        IpAddr::V6(unauth_v6),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        IpAddr::V6("fe80::1".parse().unwrap()),
+        IpAddr::V6("fd6e::53".parse().unwrap()),
+    ] {
+        let dst = match bad_src {
+            IpAddr::V4(_) => IpAddr::V4(auth_v4),
+            IpAddr::V6(_) => IpAddr::V6(auth_v6),
+        };
+        assert_eq!(
+            router.resolve_outbound_with_src(bad_src, dst, true),
+            OutboundRoute::Drop,
+            "exit server must drop non-external return src {bad_src}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_exit_server_dataplane_with_shifted_prefixes_and_anti_spoof() {
+    let dir_client = tempdir().unwrap();
+    let dir_server = tempdir().unwrap();
+
+    // Client runs on canonical prefixes; Exit Server runs on shifted prefixes to verify
+    // bidirectional RFC 1624 edge translation for exit egress + external return traffic!
+    let mut cfg_client = VpnConfig::new(dir_client.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_client.node_name = Some("client-laptop".to_string());
+    cfg_client.address_space_override = Some(AddressSpacePlan::canonical());
+
+    let shifted_plan = AddressSpacePlan::from_prefixes(
+        Ipv6Cidr::parse_cidr("fd6e::/16").unwrap(),
+        Some(Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap()),
+        Some("simulated exit-server v6 conflict".to_string()),
+        Some("simulated exit-server v4 conflict".to_string()),
+    );
+    let mut cfg_server = VpnConfig::new(dir_server.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_server.node_name = Some("exit-gw".to_string());
+    cfg_server.exit_server = true;
+    cfg_server.address_space_override = Some(shifted_plan.clone());
+
+    let client = VpnEngine::new(cfg_client).unwrap();
+    let server = VpnEngine::new(cfg_server).unwrap();
+    assert!(!client.is_exit_server());
+    assert!(server.is_exit_server());
+
+    let (tx_client_in, mut rx_client_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    let (tx_server_in, mut rx_server_in) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    client.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_client_in.send((pkt.to_vec(), af));
+    })));
+    server.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = tx_server_in.send((pkt.to_vec(), af));
+    })));
+
+    client.start_async().await.unwrap();
+    server.start_async().await.unwrap();
+
+    let id_client = client.local_identity().unwrap();
+    let id_server = server.local_identity().unwrap();
+    let server_uri = server.share_uri_async(true, false, true).await.unwrap();
+    client.pair_uri_async(&server_uri).await.unwrap();
+
+    // Wait for live encrypted mesh session to connect.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.snapshot_json().contains("\"peers_online\":1")
+            && server.snapshot_json().contains("\"peers_online\":1")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client <-> exit-server handshake timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Client authorizes server as its Exit Node.
+    client
+        .set_peer_exit_allowed(&id_server.node_id.to_string(), true)
+        .unwrap();
+    client
+        .set_exit_node(Some(&id_server.node_id.to_string()))
+        .unwrap();
+
+    let settings = VpnSettings::default();
+    let client_host_v4_on_server = shifted_plan
+        .ipv4_prefix
+        .unwrap()
+        .derive_host_ip(&id_client.node_id, &settings);
+    let client_host_v6_on_server = shifted_plan
+        .ipv6_prefix
+        .map_canonical_ipv6(id_client.canonical_ipv6);
+
+    // 1. BEFORE server authorizes client (`can_exit == false`):
+    //    External egress from client MUST be dropped by server!
+    let unauth_egress = build_ipv4_udp_packet(
+        id_client.cgnat_ipv4,
+        Ipv4Addr::new(1, 1, 1, 1),
+        51000,
+        53,
+        b"unauth-exit",
+    );
+    client.inject_outbound_packet(&unauth_egress).unwrap();
+    let mesh_sentinel = build_ipv6_udp_packet(
+        id_client.overlay_ipv6,
+        id_server.canonical_ipv6,
+        51001,
+        51002,
+        b"sentinel-before-auth",
+    );
+    client.inject_outbound_packet(&mesh_sentinel).unwrap();
+    let (got_sentinel, af_s) = tokio::time::timeout(Duration::from_secs(3), rx_server_in.recv())
+        .await
+        .expect("server did not receive sentinel")
+        .unwrap();
+    assert_eq!(af_s, 6);
+    assert_eq!(&got_sentinel[48..], b"sentinel-before-auth");
+    assert!(
+        server.diagnostics_text().contains("spoof_drops=1"),
+        "unauthorized exit egress must increment spoof_drops:\n{}",
+        server.diagnostics_text()
+    );
+
+    //    Return packet on server addressed to unauthorized client MUST NOT be forwarded!
+    let unauth_return = build_ipv4_udp_packet(
+        Ipv4Addr::new(1, 1, 1, 1),
+        client_host_v4_on_server,
+        53,
+        51000,
+        b"unauth-return",
+    );
+    server.inject_outbound_packet(&unauth_return).unwrap();
+    let server_to_client_sentinel = build_ipv6_udp_packet(
+        id_server.overlay_ipv6,
+        client_host_v6_on_server,
+        51003,
+        51004,
+        b"server-sentinel",
+    );
+    server
+        .inject_outbound_packet(&server_to_client_sentinel)
+        .unwrap();
+    let (got_cs, _) = tokio::time::timeout(Duration::from_secs(3), rx_client_in.recv())
+        .await
+        .expect("client did not receive server sentinel")
+        .unwrap();
+    assert_eq!(&got_cs[48..], b"server-sentinel");
+
+    // 2. Grant exit authorization for client on Exit Server.
+    server
+        .set_peer_exit_allowed(&id_client.node_id.to_string(), true)
+        .unwrap();
+
+    // 3. IPv4 egress: Client -> Exit Server TUN (src translated to server's shifted 198.18/15, dst 1.1.1.1 intact).
+    let egress_v4 = build_ipv4_udp_packet(
+        id_client.cgnat_ipv4,
+        Ipv4Addr::new(1, 1, 1, 1),
+        52000,
+        443,
+        b"egress-v4-payload",
+    );
+    client.inject_outbound_packet(&egress_v4).unwrap();
+    let (got_egress_v4, af_e4) = tokio::time::timeout(Duration::from_secs(3), rx_server_in.recv())
+        .await
+        .expect("server did not receive authorized IPv4 exit packet")
+        .unwrap();
+    assert_eq!(af_e4, 4);
+    verify_ipv4_udp_checksums(&got_egress_v4);
+    let parsed_e4 = parse_ip_packet(&got_egress_v4, &settings).unwrap();
+    assert_eq!(parsed_e4.src_ip, IpAddr::V4(client_host_v4_on_server));
+    assert_eq!(parsed_e4.dst_ip, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+    assert_eq!(
+        &got_egress_v4[parsed_e4.payload_offset + 8..],
+        b"egress-v4-payload"
+    );
+
+    // 4. IPv6 egress: Client -> Exit Server TUN (src translated to fd6e::/16, dst 2606:4700:4700::1111 intact).
+    let wan_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+    let egress_v6 = build_ipv6_udp_packet(
+        id_client.overlay_ipv6,
+        wan_v6,
+        52001,
+        443,
+        b"egress-v6-payload",
+    );
+    client.inject_outbound_packet(&egress_v6).unwrap();
+    let (got_egress_v6, af_e6) = tokio::time::timeout(Duration::from_secs(3), rx_server_in.recv())
+        .await
+        .expect("server did not receive authorized IPv6 exit packet")
+        .unwrap();
+    assert_eq!(af_e6, 6);
+    verify_ipv6_udp_checksum(&got_egress_v6);
+    let parsed_e6 = parse_ip_packet(&got_egress_v6, &settings).unwrap();
+    assert_eq!(parsed_e6.src_ip, IpAddr::V6(client_host_v6_on_server));
+    assert_eq!(parsed_e6.dst_ip, IpAddr::V6(wan_v6));
+    assert_eq!(
+        &got_egress_v6[parsed_e6.payload_offset + 8..],
+        b"egress-v6-payload"
+    );
+
+    // 5. External IPv4 return: Exit Server TUN -> Client (dst translated back to canonical 100.64/10, src 1.1.1.1 intact).
+    let return_v4 = build_ipv4_udp_packet(
+        Ipv4Addr::new(1, 1, 1, 1),
+        client_host_v4_on_server,
+        443,
+        52000,
+        b"return-v4-payload",
+    );
+    server.inject_outbound_packet(&return_v4).unwrap();
+    let (got_ret_v4, af_r4) = tokio::time::timeout(Duration::from_secs(3), rx_client_in.recv())
+        .await
+        .expect("client did not receive IPv4 exit return packet")
+        .unwrap();
+    assert_eq!(af_r4, 4);
+    verify_ipv4_udp_checksums(&got_ret_v4);
+    let parsed_r4 = parse_ip_packet(&got_ret_v4, &settings).unwrap();
+    assert_eq!(parsed_r4.src_ip, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+    assert_eq!(parsed_r4.dst_ip, IpAddr::V4(id_client.cgnat_ipv4));
+    assert_eq!(
+        &got_ret_v4[parsed_r4.payload_offset + 8..],
+        b"return-v4-payload"
+    );
+
+    // 6. External IPv6 return: Exit Server TUN -> Client (dst translated back to canonical fd00::/16).
+    let return_v6 = build_ipv6_udp_packet(
+        wan_v6,
+        client_host_v6_on_server,
+        443,
+        52001,
+        b"return-v6-payload",
+    );
+    server.inject_outbound_packet(&return_v6).unwrap();
+    let (got_ret_v6, af_r6) = tokio::time::timeout(Duration::from_secs(3), rx_client_in.recv())
+        .await
+        .expect("client did not receive IPv6 exit return packet")
+        .unwrap();
+    assert_eq!(af_r6, 6);
+    verify_ipv6_udp_checksum(&got_ret_v6);
+    let parsed_r6 = parse_ip_packet(&got_ret_v6, &settings).unwrap();
+    assert_eq!(parsed_r6.src_ip, IpAddr::V6(wan_v6));
+    assert_eq!(parsed_r6.dst_ip, IpAddr::V6(id_client.overlay_ipv6));
+    assert_eq!(
+        &got_ret_v6[parsed_r6.payload_offset + 8..],
+        b"return-v6-payload"
+    );
+
+    // 7. Anti-spoof on Exit Server STILL blocks spoofed src_ip over the wire even for an
+    //    authorized exit client, AND blocks loopback/link-local return packets injected on server!
+    let spoof_src = build_ipv4_udp_packet(
+        Ipv4Addr::new(100, 64, 88, 88),
+        Ipv4Addr::new(1, 1, 1, 1),
+        52010,
+        443,
+        b"spoof-src",
+    );
+    let final_sentinel = build_ipv4_udp_packet(
+        id_client.cgnat_ipv4,
+        Ipv4Addr::new(8, 8, 8, 8),
+        52014,
+        53,
+        b"final-sentinel",
+    );
+    client.inject_outbound_packet(&spoof_src).unwrap();
+    client.inject_outbound_packet(&final_sentinel).unwrap();
+
+    let (got_final, _) = tokio::time::timeout(Duration::from_secs(3), rx_server_in.recv())
+        .await
+        .expect("server did not receive final sentinel")
+        .unwrap();
+    assert_eq!(&got_final[28..], b"final-sentinel");
+
+    // Loopback return src_ip on server must NOT be forwarded to client.
+    let bad_return = build_ipv4_udp_packet(
+        Ipv4Addr::LOCALHOST,
+        client_host_v4_on_server,
+        80,
+        52015,
+        b"loopback-return",
+    );
+    server.inject_outbound_packet(&bad_return).unwrap();
+    let ok_return_sentinel = build_ipv4_udp_packet(
+        Ipv4Addr::new(8, 8, 8, 8),
+        client_host_v4_on_server,
+        53,
+        52014,
+        b"return-sentinel",
+    );
+    server.inject_outbound_packet(&ok_return_sentinel).unwrap();
+    let (got_ret_sentinel, _) = tokio::time::timeout(Duration::from_secs(3), rx_client_in.recv())
+        .await
+        .expect("client did not receive return sentinel")
+        .unwrap();
+    assert_eq!(&got_ret_sentinel[28..], b"return-sentinel");
+
+    // 1 initial unauthorized egress + 1 spoofed src_ip = 2 spoof drops total!
+    let srv_snap = server.snapshot_json();
+    let srv_diag = server.diagnostics_text();
+    assert!(srv_snap.contains("\"exit_server\":true"), "{srv_snap}");
+    assert!(srv_snap.contains("\"spoof_drops\":2"), "{srv_snap}");
+    assert!(srv_diag.contains("exit_server=true"), "{srv_diag}");
+    assert!(srv_diag.contains("spoof_drops=2"), "{srv_diag}");
+
+    client.stop_async().await.unwrap();
+    server.stop_async().await.unwrap();
 }

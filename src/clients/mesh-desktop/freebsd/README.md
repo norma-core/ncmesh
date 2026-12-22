@@ -62,6 +62,44 @@ Multiple concurrent interfaces can be configured in `/etc/rc.conf`:
 ncmesh_vpnd_flags="--tunnel ncmesh0:/var/db/ncmesh/ncmesh0:mesh --tunnel ncmesh1:/var/db/ncmesh/ncmesh1:corp.mesh"
 ```
 
+## RAM-Only Ephemeral Exit Server (`--exit-server --ephemeral`)
+
+FreeBSD supports server-side Exit Node NAT via a scoped `pf` anchor (`ncmesh_exit`) and
+RAM-only ephemeral identities under `/var/run/ncmesh-ephemeral`:
+
+1. Mount a `tmpfs` at `/var/run/ncmesh-ephemeral` (required by `--ephemeral` so `.crypto_seed`
+   never touches persistent UFS/ZFS storage):
+   ```sh
+   mkdir -p /var/run/ncmesh-ephemeral
+   mount -t tmpfs -o mode=0700 tmpfs /var/run/ncmesh-ephemeral
+   ```
+2. Reference the `ncmesh_exit` anchor in `/etc/pf.conf` and reload `pf`:
+   ```pf
+   nat-anchor "ncmesh_exit"
+   anchor "ncmesh_exit"
+   ```
+   ```sh
+   service pf reload
+   ```
+3. Enable via `rc.conf` (or launch `ncmesh-vpnd --exit-server --ephemeral` directly):
+   ```sh
+   sysrc ncmesh_vpnd_enable="YES"
+   sysrc ncmesh_vpnd_exit_server="YES"
+   sysrc ncmesh_vpnd_ephemeral="YES"
+   # Optional: sysrc ncmesh_vpnd_exit_wan_iface="vtnet0"
+   service ncmesh_vpnd start
+   ```
+4. Authorize client peers to egress through this server:
+   ```sh
+   ncmesh-vpnctl info
+   ncmesh-vpnctl share
+   ncmesh-vpnctl allow-exit <peer> true
+   ```
+
+On shutdown, `ncmesh-vpnd` flushes the `ncmesh_exit` `pf` anchor (`pfctl -a ncmesh_exit -F all`),
+restores `net.inet.ip.forwarding` / `net.inet6.ip6.forwarding` if changed, and securely wipes
+and removes `.crypto_seed` and the ephemeral runtime directory.
+
 ## Optional: `*.mesh` Resolution via `local_unbound`
 
 Add a forward zone in `/var/unbound/conf.d/ncmesh.conf` (adjust the resolver IP if `ncmesh-vpnctl info`

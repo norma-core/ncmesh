@@ -199,8 +199,47 @@ pub fn validate_inbound_source(
     match parsed.src_ip {
         IpAddr::V6(src_v6) if src_v6 == peer_overlay_ipv6 => AntiSpoofVerdict::Allow,
         IpAddr::V4(src_v4) if peer_cgnat_ipv4 == Some(src_v4) => AntiSpoofVerdict::Allow,
+        other if peer_is_active_authorized_exit && is_valid_exit_ip(other, plan, settings) => {
+            AntiSpoofVerdict::Allow
+        }
+        _ => AntiSpoofVerdict::DropSpoofed,
+    }
+}
+
+/// Validates whether an inbound packet's destination IP from an authenticated peer is
+/// permitted to enter the local TUN device.
+///
+/// Enforces:
+/// - Packets addressed to this node's own canonical overlay IPv6 or CGNAT IPv4 are always allowed.
+/// - Packets from this client's active authorized Exit Node (e.g. RFC 5737 fallback IPv4 replies
+///   when IPv4 overlay is disabled) are allowed for non-local, non-overlay, non-DNS destinations.
+/// - When `exit_server_enabled && peer_exit_authorized`, external routable IPv4/IPv6 destinations
+///   (excluding loopback, unspecified, link-local, multicast, broadcast, overlay prefixes, local
+///   split-DNS servers, and IPv4-mapped IPv6) are allowed for OS NAT/egress.
+/// - All other destinations (including peer-to-peer lateral targets, loopback, link-local,
+///   split-DNS servers, or external traffic from unauthorized peers) are dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_inbound_destination(
+    parsed: &ParsedPacket,
+    local_canonical_ipv6: Ipv6Addr,
+    local_canonical_ipv4: Option<Ipv4Addr>,
+    peer_is_active_authorized_exit: bool,
+    exit_server_enabled: bool,
+    peer_exit_authorized: bool,
+    plan: &AddressSpacePlan,
+    settings: &VpnSettings,
+) -> AntiSpoofVerdict {
+    match parsed.dst_ip {
+        IpAddr::V6(dst_v6) if dst_v6 == local_canonical_ipv6 => AntiSpoofVerdict::Allow,
+        IpAddr::V4(dst_v4) if local_canonical_ipv4 == Some(dst_v4) => AntiSpoofVerdict::Allow,
+        other if peer_is_active_authorized_exit && is_valid_exit_ip(other, plan, settings) => {
+            AntiSpoofVerdict::Allow
+        }
         other
-            if peer_is_active_authorized_exit && is_valid_exit_source_ip(other, plan, settings) =>
+            if exit_server_enabled
+                && peer_exit_authorized
+                && (parsed.version == IpVersion::V6 || local_canonical_ipv4.is_some())
+                && is_valid_exit_ip(other, plan, settings) =>
         {
             AntiSpoofVerdict::Allow
         }
@@ -208,7 +247,10 @@ pub fn validate_inbound_source(
     }
 }
 
-fn is_valid_exit_source_ip(ip: IpAddr, plan: &AddressSpacePlan, settings: &VpnSettings) -> bool {
+/// Returns whether `ip` is a valid non-local, non-overlay, non-DNS external exit address
+/// (suitable as an Exit Node inbound `src_ip`, exit-server inbound `dst_ip`, or exit-server
+/// return `src_ip`).
+pub fn is_valid_exit_ip(ip: IpAddr, plan: &AddressSpacePlan, settings: &VpnSettings) -> bool {
     let tun = settings.tunnel();
     if settings.dns().is_local_dns_server(ip) || plan.is_local_dns_server(ip) {
         return false;
@@ -223,6 +265,9 @@ fn is_valid_exit_source_ip(ip: IpAddr, plan: &AddressSpacePlan, settings: &VpnSe
                 && !tun.is_overlay_ipv4_in_plan(v4, plan)
         }
         IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
             let seg0 = v6.segments()[0];
             !v6.is_unspecified()
                 && !v6.is_loopback()

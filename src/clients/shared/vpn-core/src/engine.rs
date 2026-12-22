@@ -66,6 +66,7 @@ pub struct RouteSnapshot {
     pub dns_server_ipv4: Option<Ipv4Addr>,
     pub split_dns_enabled: bool,
     pub cgnat_ipv4_enabled: bool,
+    pub exit_server: bool,
     pub exit_node_id: Option<String>,
     pub underlay_excluded_ips: Vec<String>,
     pub probe_source_summary: String,
@@ -81,6 +82,8 @@ pub struct VpnConfig {
     pub listen_addr: SocketAddr,
     pub use_default_relays: bool,
     pub relay_only: bool,
+    /// Enable server-side Exit Node packet forwarding for explicitly authorized peers.
+    pub exit_server: bool,
     pub settings: VpnSettings,
     /// Optional deterministic override for the overlay address-space plan (useful in tests).
     pub address_space_override: Option<AddressSpacePlan>,
@@ -90,6 +93,8 @@ pub struct VpnConfig {
 
 impl VpnConfig {
     pub fn new(state_dir: impl Into<PathBuf>, listen_addr: SocketAddr) -> Self {
+        let settings = VpnSettings::default();
+        let exit_server = settings.exit_server().default_enabled();
         Self {
             state_dir: state_dir.into(),
             seed_dir: None,
@@ -97,7 +102,8 @@ impl VpnConfig {
             listen_addr,
             use_default_relays: false,
             relay_only: false,
-            settings: VpnSettings::default(),
+            exit_server,
+            settings,
             address_space_override: None,
             extra_occupied_cidrs: None,
         }
@@ -301,6 +307,7 @@ impl EngineState {
         };
 
         let mut router = Router::with_address_space(local, address_space, config.settings.clone());
+        router.set_exit_server(config.exit_server);
         if let Some(ref p) = persisted {
             router.restore_persisted_peers(&p.peers, relay_only);
         }
@@ -637,8 +644,13 @@ impl VpnEngine {
                 } else {
                     "QUIC/UDP + TLS 1.3/TCP cover · encrypted ENDPOINT_HINTS"
                 };
+                let exit_note = if st.router.exit_server() {
+                    " · exit-server forwarding active"
+                } else {
+                    ""
+                };
                 let detail = format!(
-                    "ncmesh {} · Bound {local_addr} · {cover_note} · {} · MTU {} · strict src_ip filter.",
+                    "ncmesh {} · Bound {local_addr} · {cover_note} · {} · MTU {} · strict src_ip filter{exit_note}.",
                     env!("CARGO_PKG_VERSION"),
                     plan.ipv6_prefix,
                     self.config.settings.tunnel().mtu()
@@ -893,7 +905,16 @@ impl VpnEngine {
                 .read()
                 .map_err(|_| VpnError::Internal("state lock poisoned"))?;
             let plan = st.router.address_space();
-            if st.split_dns_enabled
+            let local = st.router.local();
+            let is_local_src = match parsed.src_ip {
+                IpAddr::V6(v6) => v6 == local.overlay_ipv6,
+                IpAddr::V4(v4) => st.cgnat_ipv4_enabled && v4 == local.cgnat_ipv4,
+            };
+            // Skip local *.mesh DNS interception for external return packets forwarded on an
+            // exit server so remote replies destined for a client peer are never hijacked.
+            let allow_split_dns =
+                st.split_dns_enabled && (!st.router.exit_server() || is_local_src);
+            if allow_split_dns
                 && let SplitDnsOutcome::Reply {
                     packet: dns_reply,
                     af,
@@ -917,10 +938,11 @@ impl VpnEngine {
                     VpnError::Busy
                 });
             }
-            let resolved = st
-                .router
-                .resolve_outbound(parsed.dst_ip, st.cgnat_ipv4_enabled);
-            let local = st.router.local();
+            let resolved = st.router.resolve_outbound_with_src(
+                parsed.src_ip,
+                parsed.dst_ip,
+                st.cgnat_ipv4_enabled,
+            );
             let translation = match resolved {
                 OutboundRoute::Peer(peer_id) => match parsed.version {
                     IpVersion::V6 if !plan.is_canonical_ipv6() => {
@@ -1144,6 +1166,7 @@ impl VpnEngine {
                 .peer(&peer_id)
                 .map(|p| p.fqdn(&self.config.settings))
                 .unwrap_or_default();
+            let exit_server = st.router.exit_server();
             st.push_event(
                 "security",
                 "primary",
@@ -1151,7 +1174,9 @@ impl VpnEngine {
                     "Exit-node permission {} ({fqdn})",
                     if allowed { "granted" } else { "revoked" }
                 ),
-                if allowed {
+                if allowed && exit_server {
+                    "Exit-server forwarding enabled for peer (strict src_ip anti-spoof still enforced)."
+                } else if allowed {
                     "L3 filter permits non-overlay src_ip when selected as active Exit Node."
                 } else {
                     "L3 filter enforces strict src_ip == peer overlay_ipv6()."
@@ -1906,6 +1931,14 @@ impl VpnEngine {
         Ok(())
     }
 
+    /// Returns whether this engine is configured for server-side Exit Node packet forwarding.
+    pub fn is_exit_server(&self) -> bool {
+        self.state
+            .read()
+            .ok()
+            .is_some_and(|s| s.router.exit_server())
+    }
+
     /// Returns the local overlay identity snapshot.
     pub fn local_identity(&self) -> Option<LocalIdentity> {
         self.state.read().ok().map(|s| s.router.local().clone())
@@ -1944,6 +1977,7 @@ impl VpnEngine {
             dns_server_ipv4: plan.ipv4_dns_server,
             split_dns_enabled: st.split_dns_enabled,
             cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
+            exit_server: st.router.exit_server(),
             exit_node_id: st.router.active_exit_node().map(|n| n.to_string()),
             underlay_excluded_ips: collect_underlay_excluded_ips(&st),
             probe_source_summary,
@@ -2269,5 +2303,161 @@ mod tests {
             "ping after permits released must not be dropped"
         );
         eng.stop_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exit_server_mesh_event_task_blocks_spoofed_src_and_forbidden_dst_over_wire() {
+        use crate::packet::build_ipv4_udp_packet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shifted_plan = AddressSpacePlan::from_prefixes(
+            Ipv6Cidr::parse_cidr("fd6e::/16").unwrap(),
+            Some(Ipv4Cidr::parse_cidr("198.18.0.0/15").unwrap()),
+            Some("test v6 shift".to_string()),
+            Some("test v4 shift".to_string()),
+        );
+        let mut cfg = VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.exit_server = true;
+        cfg.address_space_override = Some(shifted_plan.clone());
+        let eng = VpnEngine::new(cfg).unwrap();
+
+        let peer_id = NodeId([0x9c; 48]);
+        let other_peer_id = NodeId([0x9d; 48]);
+        let (peer_canon_v6, peer_canon_v4, peer_host_v4, other_canon_v4) = {
+            let mut st = eng.state.write().unwrap();
+            let p = st.router.upsert_peer(peer_id, Some("alice"), None).unwrap();
+            let p_c6 = p.canonical_ipv6;
+            let p_c4 = p.canonical_ipv4;
+            let p_h4 = p.cgnat_ipv4;
+            let o = st
+                .router
+                .upsert_peer(other_peer_id, Some("bob"), None)
+                .unwrap();
+            let o_c4 = o.canonical_ipv4;
+            st.router.set_peer_exit_allowed(peer_id, true);
+            (p_c6, p_c4, p_h4, o_c4)
+        };
+
+        let (ev_tx, ev_rx) = mpsc::channel::<MeshEvent>(16);
+        let (rx_tx, mut rx_rx) = mpsc::channel::<(Vec<u8>, u8)>(16);
+        let task = spawn_mesh_event_task(
+            Arc::clone(&eng.state),
+            Arc::clone(&eng.counters),
+            eng.config.settings.clone(),
+            None,
+            ev_rx,
+            rx_tx,
+        );
+
+        // 1. Spoofed src_ip -> external dst: MUST drop.
+        // 2. Authentic src_ip -> loopback (127.0.0.1): MUST drop.
+        // 3. Authentic src_ip -> link-local IMDS (169.254.169.254): MUST drop.
+        // 4. Authentic src_ip -> canonical split-DNS (100.64.0.53 / fd00::53): MUST drop.
+        // 5. Authentic src_ip -> another peer's overlay IP (lateral): MUST drop.
+        // 6. Unauthorized peer (bob) -> 1.1.1.1: MUST drop.
+        // 7. Authentic authorized peer (alice) -> 1.1.1.1: MUST allow & translate src to shifted 198.18/15!
+        let bad_packets: Vec<(NodeId, Vec<u8>)> = vec![
+            (
+                peer_id,
+                build_ipv4_udp_packet(
+                    Ipv4Addr::new(100, 64, 99, 99),
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    40000,
+                    443,
+                    b"spoof-src",
+                ),
+            ),
+            (
+                peer_id,
+                build_ipv4_udp_packet(peer_canon_v4, Ipv4Addr::LOCALHOST, 40001, 80, b"loopback"),
+            ),
+            (
+                peer_id,
+                build_ipv4_udp_packet(
+                    peer_canon_v4,
+                    Ipv4Addr::new(169, 254, 169, 254),
+                    40002,
+                    80,
+                    b"imds",
+                ),
+            ),
+            (
+                peer_id,
+                build_ipv4_udp_packet(
+                    peer_canon_v4,
+                    Ipv4Addr::new(100, 64, 0, 53),
+                    40003,
+                    53,
+                    b"dns4",
+                ),
+            ),
+            (
+                peer_id,
+                build_ipv6_udp_packet(
+                    peer_canon_v6,
+                    "fd00::53".parse().unwrap(),
+                    40004,
+                    53,
+                    b"dns6",
+                ),
+            ),
+            (
+                peer_id,
+                build_ipv4_udp_packet(peer_canon_v4, other_canon_v4, 40005, 80, b"lateral"),
+            ),
+            (
+                other_peer_id,
+                build_ipv4_udp_packet(
+                    other_canon_v4,
+                    Ipv4Addr::new(1, 1, 1, 1),
+                    40006,
+                    443,
+                    b"unauth",
+                ),
+            ),
+        ];
+
+        for (i, (pid, pkt)) in bad_packets.into_iter().enumerate() {
+            ev_tx
+                .send(MeshEvent::MessageReceived {
+                    peer_id: pid,
+                    payload: pkt,
+                    record_order: Some((1, i as u64)),
+                })
+                .await
+                .unwrap();
+        }
+
+        let valid_egress = build_ipv4_udp_packet(
+            peer_canon_v4,
+            Ipv4Addr::new(1, 1, 1, 1),
+            40007,
+            443,
+            b"allowed-egress",
+        );
+        ev_tx
+            .send(MeshEvent::MessageReceived {
+                peer_id,
+                payload: valid_egress,
+                record_order: Some((1, 99)),
+            })
+            .await
+            .unwrap();
+
+        drop(ev_tx);
+        task.await.unwrap();
+
+        let (got, af) = rx_rx.try_recv().expect("expected allowed egress packet");
+        assert_eq!(af, 4);
+        assert!(rx_rx.try_recv().is_err(), "no bad packets may reach TUN");
+        let parsed = parse_ip_packet(&got, &eng.config.settings).unwrap();
+        assert_eq!(parsed.src_ip, IpAddr::V4(peer_host_v4));
+        assert_eq!(parsed.dst_ip, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(&got[parsed.payload_offset + 8..], b"allowed-egress");
+        assert_eq!(
+            eng.counters.spoof_drops_total.load(Ordering::Relaxed),
+            7,
+            "all 7 malicious/unauthorized packets must increment spoof_drops_total"
+        );
     }
 }

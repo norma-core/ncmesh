@@ -591,6 +591,17 @@ impl<'a> DiagPingSettings<'a> {
     }
 }
 
+/// Scoped view over server-side Exit Node forwarding defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct ExitServerSettings<'a>(&'a VpnSettings);
+
+impl<'a> ExitServerSettings<'a> {
+    /// Default exit-server forwarding mode (disabled for normal clients).
+    pub const fn default_enabled(&self) -> bool {
+        self.0.exit_server_default
+    }
+}
+
 /// Root settings aggregate for `ncmesh-vpn-core`.
 #[derive(Debug, Clone)]
 pub struct VpnSettings {
@@ -624,6 +635,7 @@ pub struct VpnSettings {
     diag_ping_max_frame_len: usize,
     max_handoff_cidrs_bytes: usize,
     max_handoff_cidrs_lines: usize,
+    exit_server_default: bool,
 }
 
 impl Default for VpnSettings {
@@ -661,6 +673,7 @@ impl Default for VpnSettings {
             diag_ping_max_frame_len: 64,
             max_handoff_cidrs_bytes: 65_536,
             max_handoff_cidrs_lines: 2048,
+            exit_server_default: false,
         }
     }
 }
@@ -700,6 +713,10 @@ impl VpnSettings {
 
     pub fn addr_space(&self) -> AddrSpaceSettings<'_> {
         AddrSpaceSettings(self)
+    }
+
+    pub fn exit_server(&self) -> ExitServerSettings<'_> {
+        ExitServerSettings(self)
     }
 
     /// Builder override for bounded diagnostic ping timeout (useful in deterministic tests).

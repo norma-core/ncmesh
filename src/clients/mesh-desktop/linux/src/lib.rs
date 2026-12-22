@@ -4,6 +4,8 @@
 //! `systemd-resolved` `~mesh` split DNS, and Unix-socket JSON IPC.
 
 pub mod dns;
+pub mod ephemeral;
+pub mod exit_nat;
 pub mod ipc;
 pub mod manager;
 pub mod netlink;
@@ -12,6 +14,8 @@ pub mod route_plan;
 pub mod settings;
 pub mod tun;
 
+pub use ephemeral::{EphemeralStateDir, RamFsStatus, check_ramfs};
+pub use exit_nat::{ExitNatHandle, ExitNatSpec};
 pub use manager::{DaemonManager, TunnelSpec};
 pub use route_plan::{
     LinuxDnsSpec, LinuxRoutePlan, RouteDelta, build_route_plan, partition_canonical_underlay_ips,
