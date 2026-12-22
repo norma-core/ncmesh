@@ -206,10 +206,51 @@ public struct NcmeshSettings: Sendable, Equatable {
         }
     }
 
+    public struct IdentitySecurityConfig: Sendable, Equatable {
+        public let keychainServiceName: String
+        public let keychainAccountName: String
+        public let seedFilename: String
+        public let seedByteLength: Int
+        public let seedFilePosixPermissions: Int
+        public let minBackupPassphraseLength: Int
+        public let maxBackupPassphraseLength: Int
+        public let backupFileExtension: String
+        public let defaultBackupFilename: String
+        public let exportAuthReason: String
+        public let importAuthReason: String
+
+        public init(
+            keychainServiceName: String = "net.normacore.ncmesh.desktop.seed",
+            keychainAccountName: String = "root-crypto-seed",
+            seedFilename: String = ".crypto_seed",
+            seedByteLength: Int = 32,
+            seedFilePosixPermissions: Int = 0o600,
+            minBackupPassphraseLength: Int = 8,
+            maxBackupPassphraseLength: Int = 512,
+            backupFileExtension: String = "ncmesh-id",
+            defaultBackupFilename: String = "ncmesh-identity.ncmesh-id",
+            exportAuthReason: String = "Authenticate to export your encrypted ncmesh identity backup.",
+            importAuthReason: String = "Authenticate to restore an ncmesh identity backup on this Mac."
+        ) {
+            self.keychainServiceName = keychainServiceName
+            self.keychainAccountName = keychainAccountName
+            self.seedFilename = seedFilename
+            self.seedByteLength = seedByteLength
+            self.seedFilePosixPermissions = seedFilePosixPermissions
+            self.minBackupPassphraseLength = minBackupPassphraseLength
+            self.maxBackupPassphraseLength = maxBackupPassphraseLength
+            self.backupFileExtension = backupFileExtension
+            self.defaultBackupFilename = defaultBackupFilename
+            self.exportAuthReason = exportAuthReason
+            self.importAuthReason = importAuthReason
+        }
+    }
+
     public let tunnel: TunnelConfig
     public let bundle: BundleConfig
     public let telemetry: TelemetryConfig
     public let capacity: CapacityConfig
+    public let identitySecurity: IdentitySecurityConfig
 
     public static let standard = NcmeshSettings()
 
@@ -217,12 +258,14 @@ public struct NcmeshSettings: Sendable, Equatable {
         tunnel: TunnelConfig = TunnelConfig(),
         bundle: BundleConfig = BundleConfig(),
         telemetry: TelemetryConfig = TelemetryConfig(),
-        capacity: CapacityConfig = CapacityConfig()
+        capacity: CapacityConfig = CapacityConfig(),
+        identitySecurity: IdentitySecurityConfig = IdentitySecurityConfig()
     ) {
         self.tunnel = tunnel
         self.bundle = bundle
         self.telemetry = telemetry
         self.capacity = capacity
+        self.identitySecurity = identitySecurity
     }
 
     // MARK: - Context-Scoped Accessors

@@ -361,6 +361,61 @@ public struct ExtensionIPCClient: Sendable {
         _ = try await sendAck(action: "notify_wake", payload: ["action": "notify_wake"])
     }
 
+    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
+        let data = try await sendRaw(
+            action: "export_identity_backup",
+            payload: ["action": "export_identity_backup", "passphrase": passphrase]
+        )
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw ExtensionIPCError.invalidResponse(action: "export_identity_backup", detail: "Response was not valid UTF-8.")
+        }
+        let parsed: IdentityBackupExportPayload
+        do {
+            parsed = try VpnSnapshotDecoder.decodeIdentityExport(json)
+        } catch {
+            throw ExtensionIPCError.invalidResponse(action: "export_identity_backup", detail: error.localizedDescription)
+        }
+        guard parsed.ok else {
+            let msg = parsed.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ExtensionIPCError.remoteError(
+                action: "export_identity_backup",
+                message: (msg?.isEmpty == false) ? msg! : "System Extension rejected identity export."
+            )
+        }
+        return parsed
+    }
+
+    public func importIdentityBackup(
+        armoredBackup: String,
+        passphrase: String
+    ) async throws -> IdentityBackupImportPayload {
+        let data = try await sendRaw(
+            action: "import_identity_backup",
+            payload: [
+                "action": "import_identity_backup",
+                "armored_backup": armoredBackup,
+                "passphrase": passphrase
+            ]
+        )
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw ExtensionIPCError.invalidResponse(action: "import_identity_backup", detail: "Response was not valid UTF-8.")
+        }
+        let parsed: IdentityBackupImportPayload
+        do {
+            parsed = try VpnSnapshotDecoder.decodeIdentityImport(json)
+        } catch {
+            throw ExtensionIPCError.invalidResponse(action: "import_identity_backup", detail: error.localizedDescription)
+        }
+        guard parsed.ok else {
+            let msg = parsed.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ExtensionIPCError.remoteError(
+                action: "import_identity_backup",
+                message: (msg?.isEmpty == false) ? msg! : "System Extension rejected identity import."
+            )
+        }
+        return parsed
+    }
+
     // MARK: - Private Helpers
 
     private func sendRaw(action: String, payload: [String: Any]) async throws -> Data {

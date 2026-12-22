@@ -16,6 +16,36 @@ public struct StaleExtensionNotice: Equatable, Sendable {
     }
 }
 
+/// Errors surfaced by Touch ID–gated encrypted identity backup export & import flows.
+public enum IdentityBackupError: Error, LocalizedError, Equatable, Sendable {
+    case unsupportedInPreview
+    case extensionNotConnected
+    case invalidPassphrase(String)
+    case emptyBackupPayload
+    case authenticationCancelled
+    case authenticationFailed(String)
+    case operationFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedInPreview:
+            return "Switch to Local Mesh or System Extension mode to export or import a real identity."
+        case .extensionNotConnected:
+            return "Connect the System Extension tunnel first to export or restore its container identity."
+        case let .invalidPassphrase(message):
+            return message
+        case .emptyBackupPayload:
+            return "Selected backup file is empty."
+        case .authenticationCancelled:
+            return "Authentication was cancelled."
+        case let .authenticationFailed(message):
+            return "Authentication failed: \(message)"
+        case let .operationFailed(message):
+            return message
+        }
+    }
+}
+
 /// Central `@MainActor @Observable` application coordinator driving the Menu Bar Popover
 /// and Desktop Dashboard SwiftUI surfaces, backed by:
 /// - `.liveLocal`: real in-process Rust `ncmesh-vpn-core` engine off `@MainActor` via `LiveEngineActor` (default)
@@ -43,7 +73,10 @@ public final class VpnStore {
     private var lastLiveShareOptions: ShareUriOptions?
     private var detectedTunnelInterfaceName: String?
     private var shouldAutoDetectSystemExtension: Bool = false
+    private var shouldSyncKeychainSeed: Bool = false
     private var isShutDown: Bool = false
+    private let keychainSeedStore: KeychainSeedStore
+    private let biometricAuthorizer: any BiometricAuthorizing
     private let hostAppVersionsProvider: @Sendable () -> (shortVersion: String?, bundleVersion: String?)
     private var detectedTunnelInfo: TunnelRuntimeInfo? = nil
 
@@ -61,6 +94,10 @@ public final class VpnStore {
     public var extensionConnectionStatus: NEVPNStatus = .invalid
     public var backgroundExtensionStatus: NEVPNStatus = .invalid
     public var staleExtensionNotice: StaleExtensionNotice? = nil
+    public var isKeychainSeedProtected: Bool = false
+    public var isIdentityBackupInFlight: Bool = false
+    public var lastIdentityBackupStatus: String? = nil
+    public var lastIdentityBackupError: String? = nil
 
     public var selectedTab: MainTab = .peers
     public var eventFilter: EventFilter = .all
@@ -139,9 +176,15 @@ public final class VpnStore {
         backendFactory: (@Sendable (NcmeshSettings) throws -> any VpnEngineBackend)? = nil,
         tunnelController: TunnelController? = nil,
         autoDetectSystemExtension: Bool? = nil,
-        hostAppVersionsProvider: (@Sendable () -> (shortVersion: String?, bundleVersion: String?))? = nil
+        hostAppVersionsProvider: (@Sendable () -> (shortVersion: String?, bundleVersion: String?))? = nil,
+        keychainSeedStore: KeychainSeedStore? = nil,
+        biometricAuthorizer: (any BiometricAuthorizing)? = nil
     ) {
         self.settings = settings
+        self.keychainSeedStore = keychainSeedStore ?? KeychainSeedStore(settings: settings)
+        self.biometricAuthorizer = biometricAuthorizer ?? LocalAuthenticationAuthorizer()
+        self.shouldSyncKeychainSeed = (keychainSeedStore != nil)
+            || (backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
         self.hostAppVersionsProvider = hostAppVersionsProvider ?? {
             (
                 shortVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -726,7 +769,9 @@ public final class VpnStore {
                     }
                 }
                 do {
+                    self.syncLocalKeychainSeed(saveAfterStart: false)
                     try await self.liveEngine.start()
+                    self.syncLocalKeychainSeed(saveAfterStart: true)
                     self.isLiveEngineAvailable = true
                     await self.pollLiveBackendSnapshotAsync(forceShareUri: true)
                 } catch {
@@ -1555,6 +1600,257 @@ public final class VpnStore {
 
     // MARK: - Onboarding, Wake & Logging
 
+    /// Synchronizes `<stateDir>/.crypto_seed` with the local macOS Keychain (`ThisDeviceOnly`)
+    /// when running against a real local state directory and updates `posture.identitySeedPosture`
+    /// honestly based on whether Keychain storage succeeded.
+    @discardableResult
+    public func syncLocalKeychainSeed(saveAfterStart: Bool = false) -> KeychainSeedPosture {
+        let stateDir = settings.defaultStateDirectoryURL()
+        KeychainSeedStore.excludeDirectoryFromBackup(stateDir)
+        guard shouldSyncKeychainSeed else {
+            isKeychainSeedProtected = false
+            return .diskOnlyFallback(reason: "Keychain sync skipped for isolated backend")
+        }
+        let result = saveAfterStart
+            ? keychainSeedStore.saveDiskSeedToKeychain(stateDir: stateDir)
+            : keychainSeedStore.syncSeed(stateDir: stateDir)
+        isKeychainSeedProtected = result.isKeychainProtected
+        if engineMode == .liveLocal {
+            posture.identitySeedPosture = result.displayLabel(fallbackLabel: "0600 State Dir")
+        }
+        return result
+    }
+
+    /// Authenticates via Touch ID / macOS login password and exports an encrypted cross-OS
+    /// `.ncmesh-id` backup bundling `.crypto_seed`, paired peer keys, anti-replay counters,
+    /// and desktop routing state.
+    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
+        guard engineMode != .preview else {
+            throw IdentityBackupError.unsupportedInPreview
+        }
+        let sec = settings.identitySecurity
+        let passCount = passphrase.utf8.count
+        if passCount < sec.minBackupPassphraseLength {
+            throw IdentityBackupError.invalidPassphrase(
+                "Passphrase must be at least \(sec.minBackupPassphraseLength) characters."
+            )
+        }
+        if passCount > sec.maxBackupPassphraseLength {
+            throw IdentityBackupError.invalidPassphrase(
+                "Passphrase must be at most \(sec.maxBackupPassphraseLength) bytes."
+            )
+        }
+        if engineMode == .systemExtension && !(vpnEnabled && extensionConnectionStatus == .connected) {
+            throw IdentityBackupError.extensionNotConnected
+        }
+
+        isIdentityBackupInFlight = true
+        lastIdentityBackupError = nil
+        defer { isIdentityBackupInFlight = false }
+
+        switch await biometricAuthorizer.authenticate(reason: sec.exportAuthReason) {
+        case .authenticated:
+            break
+        case .cancelled:
+            throw IdentityBackupError.authenticationCancelled
+        case let .failed(reason):
+            let err = IdentityBackupError.authenticationFailed(reason)
+            lastIdentityBackupError = err.localizedDescription
+            throw err
+        }
+
+        do {
+            let payload: IdentityBackupExportPayload
+            switch engineMode {
+            case .liveLocal:
+                let stateDir = settings.defaultStateDirectoryURL()
+                payload = try await Task.detached(priority: .userInitiated) {
+                    try VpnFFIBridge.exportIdentityBackup(stateDir: stateDir, seedDir: nil, passphrase: passphrase)
+                }.value
+            case .systemExtension:
+                payload = try await tunnelController.exportIdentityBackup(passphrase: passphrase)
+            case .preview:
+                throw IdentityBackupError.unsupportedInPreview
+            }
+
+            guard payload.ok, payload.armored != nil else {
+                let message = payload.error ?? "Identity backup export failed."
+                lastIdentityBackupError = message
+                throw IdentityBackupError.operationFailed(message)
+            }
+
+            let shortId = payload.shortId ?? localIdentity.shortId
+            let summary = "Exported encrypted identity \(shortId) (\(payload.peerFiles) peer state files)."
+            lastIdentityBackupStatus = summary
+            logEvent(
+                kind: .security,
+                title: "Exported encrypted identity backup",
+                detail: "Identity \(shortId) sealed with PBKDF2-HMAC-SHA-384 + ChaCha20 + HMAC-SHA-384 (\(payload.peerFiles) peer files).",
+                tone: .ok
+            )
+            return payload
+        } catch let backupError as IdentityBackupError {
+            lastIdentityBackupError = backupError.localizedDescription
+            throw backupError
+        } catch {
+            let err = IdentityBackupError.operationFailed(error.localizedDescription)
+            lastIdentityBackupError = err.localizedDescription
+            throw err
+        }
+    }
+
+    /// Authenticates via Touch ID / macOS login password, verifies and restores an encrypted
+    /// cross-OS `.ncmesh-id` backup, syncs the restored seed into macOS Keychain (in Local Mesh
+    /// mode), and reloads the active mesh engine cleanly.
+    public func importIdentityBackup(
+        armoredBackup: String,
+        passphrase: String
+    ) async throws -> IdentityBackupImportPayload {
+        guard engineMode != .preview else {
+            throw IdentityBackupError.unsupportedInPreview
+        }
+        let trimmedBackup = armoredBackup.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBackup.isEmpty else {
+            throw IdentityBackupError.emptyBackupPayload
+        }
+        let sec = settings.identitySecurity
+        let passCount = passphrase.utf8.count
+        if passCount < sec.minBackupPassphraseLength {
+            throw IdentityBackupError.invalidPassphrase(
+                "Passphrase must be at least \(sec.minBackupPassphraseLength) characters."
+            )
+        }
+        if passCount > sec.maxBackupPassphraseLength {
+            throw IdentityBackupError.invalidPassphrase(
+                "Passphrase must be at most \(sec.maxBackupPassphraseLength) bytes."
+            )
+        }
+        if engineMode == .systemExtension && !(vpnEnabled && extensionConnectionStatus == .connected) {
+            throw IdentityBackupError.extensionNotConnected
+        }
+
+        isIdentityBackupInFlight = true
+        lastIdentityBackupError = nil
+        defer { isIdentityBackupInFlight = false }
+
+        switch await biometricAuthorizer.authenticate(reason: sec.importAuthReason) {
+        case .authenticated:
+            break
+        case .cancelled:
+            throw IdentityBackupError.authenticationCancelled
+        case let .failed(reason):
+            let err = IdentityBackupError.authenticationFailed(reason)
+            lastIdentityBackupError = err.localizedDescription
+            throw err
+        }
+
+        do {
+            let payload: IdentityBackupImportPayload
+            switch engineMode {
+            case .liveLocal:
+                let wasRunning = vpnEnabled
+                let stateDir = settings.defaultStateDirectoryURL()
+                // Wait for queued operations and release DurableStore .store.lock cleanly.
+                await waitForPendingOperations()
+                await liveEngine.shutdown()
+
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try VpnFFIBridge.importIdentityBackup(
+                        stateDir: stateDir,
+                        seedDir: nil,
+                        armoredBackup: trimmedBackup,
+                        passphrase: passphrase
+                    )
+                }.value
+
+                if result.ok {
+                    _ = syncLocalKeychainSeed(saveAfterStart: true)
+                    if wasRunning {
+                        try await liveEngine.start()
+                        isLiveEngineAvailable = true
+                        await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                    }
+                    payload = result
+                } else {
+                    if wasRunning {
+                        try? await liveEngine.start()
+                        await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                    }
+                    let message = result.error ?? "Identity backup import failed."
+                    lastIdentityBackupError = message
+                    throw IdentityBackupError.operationFailed(message)
+                }
+
+            case .systemExtension:
+                payload = try await tunnelController.importIdentityBackup(
+                    armoredBackup: trimmedBackup,
+                    passphrase: passphrase
+                )
+                guard payload.ok else {
+                    let message = payload.error ?? "System Extension rejected identity backup import."
+                    lastIdentityBackupError = message
+                    throw IdentityBackupError.operationFailed(message)
+                }
+                await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
+
+            case .preview:
+                throw IdentityBackupError.unsupportedInPreview
+            }
+
+            let shortId = payload.shortId ?? localIdentity.shortId
+            let summary = "Restored identity \(shortId) (\(payload.peerFiles) peer state files)."
+            lastIdentityBackupStatus = summary
+            lastEngineError = nil
+            logEvent(
+                kind: .security,
+                title: "Restored encrypted identity backup",
+                detail: "Loaded identity \(shortId) (\(payload.peerFiles) peer files, \(payload.sameIdentity ? "same identity — monotonic counters preserved" : "switched identity")).",
+                tone: .ok
+            )
+            return payload
+        } catch let backupError as IdentityBackupError {
+            lastIdentityBackupError = backupError.localizedDescription
+            throw backupError
+        } catch {
+            let err = IdentityBackupError.operationFailed(error.localizedDescription)
+            lastIdentityBackupError = err.localizedDescription
+            throw err
+        }
+    }
+
+    /// Writes an ASCII-armored `.ncmesh-id` backup file atomically with owner-only `0600` permissions.
+    public nonisolated static func writePrivateBackupFile(
+        _ armored: String,
+        to destinationURL: URL,
+        settings: NcmeshSettings = .standard
+    ) throws {
+        guard let data = armored.data(using: .utf8) else {
+            throw IdentityBackupError.operationFailed("Failed to encode backup as UTF-8.")
+        }
+        let fm = FileManager.default
+        let parent = destinationURL.deletingLastPathComponent()
+        let tmpURL = parent.appendingPathComponent(".ncmesh-id.\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: tmpURL, options: [])
+            try fm.setAttributes(
+                [.posixPermissions: settings.identitySecurity.seedFilePosixPermissions],
+                ofItemAtPath: tmpURL.path
+            )
+            if fm.fileExists(atPath: destinationURL.path) {
+                _ = try fm.replaceItemAt(destinationURL, withItemAt: tmpURL)
+            } else {
+                try fm.moveItem(at: tmpURL, to: destinationURL)
+            }
+            try? fm.setAttributes(
+                [.posixPermissions: settings.identitySecurity.seedFilePosixPermissions],
+                ofItemAtPath: destinationURL.path
+            )
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            throw error
+        }
+    }
+
     public func presentOnboarding(_ show: Bool) {
         onboarding.isSheetPresented = show
     }
@@ -2065,7 +2361,9 @@ public final class VpnStore {
                 posture.interfaceModeLabel = "In-Process (ncmesh-vpn-core)"
                 posture.loopGuardPosture = "In-Process UDP Socket"
             }
-            posture.identitySeedPosture = "0600 State Dir"
+            posture.identitySeedPosture = isKeychainSeedProtected
+                ? "Keychain (ThisDeviceOnly)"
+                : "0600 State Dir"
         } else if engineMode == .systemExtension {
             let resolvedInterface = detectedTunnelInterfaceName ?? settings.tunnel.defaultInterfaceName
             posture.interfaceName = resolvedInterface

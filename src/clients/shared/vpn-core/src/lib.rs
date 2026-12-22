@@ -5,6 +5,7 @@ pub mod addr_space;
 pub mod diag_ping;
 pub mod engine;
 pub mod ffi;
+pub mod identity_backup;
 mod json;
 pub mod packet;
 pub(crate) mod persistence;
@@ -23,6 +24,10 @@ pub use diag_ping::{
     DIAG_FRAME_LEN, DiagFrame, PING_PREFIX, PONG_PREFIX, decode_frame, encode_ping, encode_pong,
 };
 pub use engine::{InboundCallback, RouteSnapshot, VpnConfig, VpnEngine, VpnError};
+pub use identity_backup::{
+    BackupError, ExportIdentityResult, ImportIdentityResult, RawSeedExportResult,
+    export_identity_backup, export_raw_seed, import_identity_backup,
+};
 pub use packet::{
     AntiSpoofVerdict, DnsLookup, IpVersion, PacketError, ParsedPacket, SplitDnsOutcome,
     build_ipv4_udp_packet, build_ipv6_udp_packet, is_valid_exit_ip, maybe_answer_mesh_dns,

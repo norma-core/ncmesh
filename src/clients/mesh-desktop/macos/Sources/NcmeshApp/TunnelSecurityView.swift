@@ -1,14 +1,39 @@
+import AppKit
 import NcmeshCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TunnelSecurityView: View {
     @Bindable var store: VpnStore
+
+    @State private var activeBackupSheet: BackupSheetMode? = nil
+    @State private var pendingImportArmored: String = ""
+    @State private var pendingImportFilename: String = ""
+    @State private var passphraseInput: String = ""
+    @State private var confirmPassphraseInput: String = ""
+    @State private var sheetErrorMessage: String? = nil
+
+    private enum BackupSheetMode: Identifiable {
+        case exportBackup
+        case importBackup
+
+        var id: String {
+            switch self {
+            case .exportBackup: return "export"
+            case .importBackup: return "import"
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.space32) {
             headerSection
             specColumnsSection
+            identityBackupSection
             diagnosticsSection
+        }
+        .sheet(item: $activeBackupSheet) { mode in
+            backupPassphraseSheet(mode: mode)
         }
     }
 
@@ -296,6 +321,250 @@ struct TunnelSecurityView: View {
                 .foregroundStyle(DS.Colors.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    // MARK: - Identity Backup & Portability
+
+    private var identityBackupSection: some View {
+        VStack(alignment: .leading, spacing: DS.space12) {
+            HairlineDivider(subtle: true)
+                .padding(.bottom, DS.space4)
+
+            HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    EyebrowLabel("Identity Backup & Portability")
+                    Text("Encrypted .ncmesh-id files bundle your 32-byte root seed, paired peers, and anti-replay counters for macOS, Linux, FreeBSD, and Windows.")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: DS.space12)
+
+                SemanticPill(
+                    text: store.posture.identitySeedPosture,
+                    tone: store.isKeychainSeedProtected ? .ok : .neutral,
+                    showDot: true,
+                    horizontalPadding: 9,
+                    verticalPadding: 3
+                )
+            }
+
+            HStack(spacing: DS.space12) {
+                Button("Export Encrypted Backup…") {
+                    beginExportFlow()
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(store.engineMode == .preview || store.isIdentityBackupInFlight)
+
+                Button("Import Backup…") {
+                    beginImportFilePicker()
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(store.engineMode == .preview || store.isIdentityBackupInFlight)
+
+                if store.isIdentityBackupInFlight {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Spacer()
+
+                Text("ID \(store.localIdentity.shortId)")
+                    .font(DS.Typography.metaMono)
+                    .foregroundStyle(DS.Colors.secondaryText)
+            }
+
+            if let status = store.lastIdentityBackupStatus, !status.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .ok, size: 7)
+                    Text(status)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.ok)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if let err = store.lastIdentityBackupError, !err.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .error, size: 7)
+                    Text(err)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func backupPassphraseSheet(mode: BackupSheetMode) -> some View {
+        let isExport = (mode == .exportBackup)
+        let minLen = store.settings.identitySecurity.minBackupPassphraseLength
+        let canSubmit: Bool = {
+            guard !store.isIdentityBackupInFlight else { return false }
+            guard passphraseInput.utf8.count >= minLen else { return false }
+            if isExport {
+                return passphraseInput == confirmPassphraseInput
+            }
+            return true
+        }()
+
+        return VStack(alignment: .leading, spacing: DS.space16) {
+            VStack(alignment: .leading, spacing: 6) {
+                EyebrowLabel(isExport ? "Cross-OS Encrypted Backup" : "Restore Identity Backup")
+                Text(isExport ? "Export Encrypted Identity" : "Import Encrypted Identity")
+                    .font(DS.Typography.sectionTitle)
+                    .foregroundStyle(DS.Colors.primaryText)
+
+                if isExport {
+                    Text("Choose a strong passphrase (at least \(minLen) characters). Touch ID or your macOS password will be requested before sealing.")
+                        .font(DS.Typography.uiBody)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Enter the passphrase for \(pendingImportFilename.isEmpty ? "the selected backup" : pendingImportFilename). This replaces the current identity and reloads the mesh engine.")
+                        .font(DS.Typography.uiBody)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: DS.space12) {
+                SecureField("Backup passphrase (min \(minLen) characters)", text: $passphraseInput)
+                    .textFieldStyle(.roundedBorder)
+
+                if isExport {
+                    SecureField("Confirm backup passphrase", text: $confirmPassphraseInput)
+                        .textFieldStyle(.roundedBorder)
+
+                    if !confirmPassphraseInput.isEmpty && passphraseInput != confirmPassphraseInput {
+                        Text("Passphrases do not match.")
+                            .font(DS.Typography.meta)
+                            .foregroundStyle(DS.Colors.warn)
+                    }
+                }
+            }
+
+            HStack(alignment: .top, spacing: DS.space8) {
+                StatusDotView(tone: .warn, size: 7)
+                    .padding(.top, 5)
+                Text("Never run the same identity simultaneously on two online devices — parallel sessions trigger anti-replay floor conflicts.")
+                    .font(DS.Typography.meta)
+                    .foregroundStyle(DS.Colors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let sheetError = sheetErrorMessage, !sheetError.isEmpty {
+                Text(sheetError)
+                    .font(DS.Typography.meta)
+                    .foregroundStyle(DS.Colors.error)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("Cancel") {
+                    dismissBackupSheet()
+                }
+                .buttonStyle(SecondaryActionButtonStyle())
+                .disabled(store.isIdentityBackupInFlight)
+
+                Spacer()
+
+                Button(isExport ? "Authenticate & Export…" : "Authenticate & Restore") {
+                    submitBackupSheet(mode: mode)
+                }
+                .buttonStyle(PrimaryActionButtonStyle())
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(DS.space24)
+        .frame(width: 460)
+    }
+
+    private func beginExportFlow() {
+        passphraseInput = ""
+        confirmPassphraseInput = ""
+        sheetErrorMessage = nil
+        activeBackupSheet = .exportBackup
+    }
+
+    private func beginImportFilePicker() {
+        let panel = NSOpenPanel()
+        panel.title = "Select Encrypted ncmesh Identity Backup"
+        panel.prompt = "Choose Backup"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.plainText, .data]
+        if let customType = UTType(filenameExtension: store.settings.identitySecurity.backupFileExtension) {
+            types.insert(customType, at: 0)
+        }
+        panel.allowedContentTypes = types
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return
+        }
+        do {
+            let contents = try String(contentsOf: url, encoding: .utf8)
+            pendingImportArmored = contents
+            pendingImportFilename = url.lastPathComponent
+            passphraseInput = ""
+            confirmPassphraseInput = ""
+            sheetErrorMessage = nil
+            activeBackupSheet = .importBackup
+        } catch {
+            store.lastIdentityBackupError = "Could not read backup file: \(error.localizedDescription)"
+        }
+    }
+
+    private func submitBackupSheet(mode: BackupSheetMode) {
+        let passphrase = passphraseInput
+        sheetErrorMessage = nil
+
+        Task { @MainActor in
+            do {
+                switch mode {
+                case .exportBackup:
+                    let payload = try await store.exportIdentityBackup(passphrase: passphrase)
+                    guard let armored = payload.armored else {
+                        sheetErrorMessage = "Backup export returned empty payload."
+                        return
+                    }
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Save Encrypted ncmesh Identity Backup"
+                    savePanel.nameFieldStringValue = store.settings.identitySecurity.defaultBackupFilename
+                    savePanel.canCreateDirectories = true
+                    if let customType = UTType(filenameExtension: store.settings.identitySecurity.backupFileExtension) {
+                        savePanel.allowedContentTypes = [customType]
+                    }
+                    guard savePanel.runModal() == .OK, let destination = savePanel.url else {
+                        dismissBackupSheet()
+                        return
+                    }
+                    try VpnStore.writePrivateBackupFile(armored, to: destination, settings: store.settings)
+                    store.lastIdentityBackupStatus = "Saved encrypted backup (0600) to \(destination.lastPathComponent)."
+                    dismissBackupSheet()
+
+                case .importBackup:
+                    let armored = pendingImportArmored
+                    _ = try await store.importIdentityBackup(armoredBackup: armored, passphrase: passphrase)
+                    dismissBackupSheet()
+                }
+            } catch IdentityBackupError.authenticationCancelled {
+                sheetErrorMessage = "Authentication cancelled."
+            } catch {
+                sheetErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func dismissBackupSheet() {
+        passphraseInput = ""
+        confirmPassphraseInput = ""
+        pendingImportArmored = ""
+        pendingImportFilename = ""
+        sheetErrorMessage = nil
+        activeBackupSheet = nil
     }
 
     // MARK: - Redacted Diagnostics Bundle

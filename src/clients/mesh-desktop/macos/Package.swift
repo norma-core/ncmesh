@@ -53,6 +53,7 @@ let package = Package(
                 .linkedLibrary("c++"),
                 .linkedLibrary("resolv"),
                 .linkedFramework("Security"),
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("NetworkExtension"),
                 .linkedFramework("SystemExtensions"),

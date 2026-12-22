@@ -2,10 +2,16 @@
 //!
 //! Mirrors macOS `ExtensionIPCClient` actions plus multi-interface `list` and `--interface`.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use ncmesh_vpn_core::VpnSettings;
+use ncmesh_vpn_core::identity_backup::{
+    export_identity_backup, export_raw_seed, import_identity_backup,
+};
 use ncmesh_vpn_linux::LinuxVpnSettings;
 use ncmesh_vpn_linux::ipc::{JsonValue, encode_object};
 use serde_json::Value;
@@ -110,6 +116,47 @@ enum Cmd {
     Ping { peer: String },
     /// Trigger OS wake / underlay re-probe across the tunnel.
     Wake,
+    /// Export this node's identity into a cross-OS encrypted .ncmesh-id backup (or raw .crypto_seed).
+    ExportIdentity {
+        /// Durable state directory (defaults to daemon default state dir).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external .crypto_seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+        /// Output file path (0600). Required for --raw-seed; prints ASCII armor to stdout if omitted.
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Environment variable containing the backup passphrase (default: NCMESH_BACKUP_PASSPHRASE).
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read backup passphrase from a file (first line, trimmed of trailing newline).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Export raw unencrypted 32-byte .crypto_seed (0600) for mesh-node/NormFS/Station interop.
+        #[arg(long)]
+        raw_seed: bool,
+        /// Overwrite output file if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify, decrypt, and atomically restore a cross-OS encrypted .ncmesh-id backup.
+    ImportIdentity {
+        /// Path to encrypted .ncmesh-id backup file (or "-" to read from stdin).
+        input: PathBuf,
+        /// Target durable state directory (defaults to daemon default state dir).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional external .crypto_seed directory (defaults to --state-dir).
+        #[arg(long)]
+        seed_dir: Option<PathBuf>,
+        /// Environment variable containing the backup passphrase (default: NCMESH_BACKUP_PASSPHRASE).
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read backup passphrase from a file (first line, trimmed of trailing newline).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
 }
 
 fn build_request_json(cli: &Cli) -> Result<String, String> {
@@ -203,6 +250,9 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
             fields.push(("peer_id", JsonValue::String(peer.clone())));
         }
         Cmd::Wake => fields.push(("action", JsonValue::String("notify_wake".into()))),
+        Cmd::ExportIdentity { .. } | Cmd::ImportIdentity { .. } => {
+            return Err("identity backup commands run locally without daemon IPC".to_string());
+        }
     }
 
     Ok(encode_object(&fields))
@@ -456,10 +506,410 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
 }
 
 #[cfg(unix)]
+fn read_tty_passphrase(prompt: &str) -> Result<String, String> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| {
+            "no interactive TTY available; provide --passphrase-env, --passphrase-file, or NCMESH_BACKUP_PASSPHRASE"
+                .to_string()
+        })?;
+    let fd = tty.as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        return Err("failed to read terminal attributes for passphrase prompt".to_string());
+    }
+    let mut no_echo = orig;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        return Err("failed to disable terminal echo for passphrase prompt".to_string());
+    }
+
+    let _ = write!(tty, "{prompt}");
+    let _ = tty.flush();
+
+    let mut reader = io::BufReader::new(&tty);
+    let mut line = String::new();
+    let read_res = reader.read_line(&mut line);
+
+    let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+    let _ = writeln!(tty);
+
+    read_res.map_err(|e| format!("failed reading passphrase from TTY: {e}"))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+#[cfg(not(unix))]
+fn read_tty_passphrase(_prompt: &str) -> Result<String, String> {
+    Err("provide --passphrase-env, --passphrase-file, or NCMESH_BACKUP_PASSPHRASE".to_string())
+}
+
+fn resolve_passphrase(
+    passphrase_env: Option<&str>,
+    passphrase_file: Option<&Path>,
+    confirm: bool,
+    linux_settings: &LinuxVpnSettings,
+    vpn_settings: &VpnSettings,
+) -> Result<String, String> {
+    if let Some(path) = passphrase_file {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot read passphrase file {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("passphrase file must be a regular non-symlink file".to_string());
+        }
+        let max_len = vpn_settings
+            .identity_backup()
+            .max_passphrase_bytes()
+            .saturating_add(4);
+        let mut raw = Vec::new();
+        File::open(path)
+            .map_err(|e| format!("cannot open passphrase file {}: {e}", path.display()))?
+            .take((max_len as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("failed reading passphrase file: {e}"))?;
+        if raw.len() > max_len {
+            return Err("passphrase file exceeds maximum allowed length".to_string());
+        }
+        let text =
+            String::from_utf8(raw).map_err(|_| "passphrase file is not valid UTF-8".to_string())?;
+        return Ok(text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r')
+            .to_string());
+    }
+
+    if let Some(var) = passphrase_env {
+        return std::env::var(var).map_err(|_| format!("environment variable {var} is not set"));
+    }
+
+    let default_var = linux_settings.ipc().default_backup_passphrase_env();
+    if let Ok(val) = std::env::var(default_var) {
+        return Ok(val);
+    }
+
+    let first = read_tty_passphrase("Backup passphrase: ")?;
+    if confirm {
+        let second = read_tty_passphrase("Confirm passphrase: ")?;
+        if first != second {
+            return Err("passphrases do not match".to_string());
+        }
+    }
+    Ok(first)
+}
+
+fn write_private_output_file(
+    path: &Path,
+    data: &[u8],
+    force: bool,
+    mode: u32,
+) -> Result<(), String> {
+    if !force && fs::symlink_metadata(path).is_ok() {
+        return Err(format!(
+            "destination already exists: {} (pass --force to overwrite)",
+            path.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(format!(
+            "refusing to overwrite symlink or non-regular file {}",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".ncmesh-export-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res.map_err(|e| format!("failed writing {}: {e}", path.display()))
+}
+
+struct ExportIdentityOpts<'a> {
+    state_dir: Option<&'a Path>,
+    seed_dir: Option<&'a Path>,
+    out: Option<&'a Path>,
+    passphrase_env: Option<&'a str>,
+    passphrase_file: Option<&'a Path>,
+    raw_seed: bool,
+    force: bool,
+    json_mode: bool,
+}
+
+struct ImportIdentityOpts<'a> {
+    input: &'a Path,
+    state_dir: Option<&'a Path>,
+    seed_dir: Option<&'a Path>,
+    passphrase_env: Option<&'a str>,
+    passphrase_file: Option<&'a Path>,
+    json_mode: bool,
+}
+
+fn run_export_identity(
+    opts: &ExportIdentityOpts<'_>,
+    linux_settings: &LinuxVpnSettings,
+    vpn_settings: &VpnSettings,
+) -> Result<String, String> {
+    let default_state = PathBuf::from(linux_settings.ipc().default_state_dir());
+    let effective_state = opts.state_dir.unwrap_or(&default_state);
+    let effective_seed = opts.seed_dir.unwrap_or(effective_state);
+
+    if opts.raw_seed {
+        let out_path = opts.out.ok_or_else(|| {
+            "--raw-seed requires --out <path> so raw seed bytes are never printed to a terminal"
+                .to_string()
+        })?;
+        let res = export_raw_seed(effective_seed, out_path, opts.force, vpn_settings)
+            .map_err(|e| e.to_string())?;
+        if opts.json_mode {
+            return Ok(encode_object(&[
+                ("ok", JsonValue::Bool(true)),
+                ("mode", JsonValue::String("raw_seed".into())),
+                ("node_id", JsonValue::String(res.node_id.to_string())),
+                ("short_id", JsonValue::String(res.short_id)),
+                ("out", JsonValue::String(res.out_path.display().to_string())),
+            ]));
+        }
+        return Ok(format!(
+            "Exported raw 32-byte .crypto_seed (0600) to {}\nNode ID:  {}\nShort ID: {}\nWarning:  Keep this file offline and never run the same identity simultaneously on two online nodes.",
+            res.out_path.display(),
+            res.node_id,
+            res.short_id,
+        ));
+    }
+
+    let passphrase = resolve_passphrase(
+        opts.passphrase_env,
+        opts.passphrase_file,
+        true,
+        linux_settings,
+        vpn_settings,
+    )?;
+    let res = export_identity_backup(effective_state, opts.seed_dir, &passphrase, vpn_settings)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(out_path) = opts.out {
+        write_private_output_file(
+            out_path,
+            res.armored.as_bytes(),
+            opts.force,
+            linux_settings.ipc().backup_file_mode(),
+        )?;
+        if opts.json_mode {
+            return Ok(encode_object(&[
+                ("ok", JsonValue::Bool(true)),
+                ("mode", JsonValue::String("encrypted".into())),
+                ("node_id", JsonValue::String(res.node_id.to_string())),
+                ("short_id", JsonValue::String(res.short_id)),
+                ("peer_files", JsonValue::Int(res.peer_files as i64)),
+                ("has_desktop_state", JsonValue::Bool(res.has_desktop_state)),
+                ("out", JsonValue::String(out_path.display().to_string())),
+            ]));
+        }
+        return Ok(format!(
+            "Exported encrypted cross-OS identity backup (0600) to {}\nNode ID:       {}\nShort ID:      {}\nPeer files:    {}\nDesktop state: {}\nWarning:       Never run the same identity simultaneously on two online devices.",
+            out_path.display(),
+            res.node_id,
+            res.short_id,
+            res.peer_files,
+            if res.has_desktop_state {
+                "included"
+            } else {
+                "none"
+            },
+        ));
+    }
+
+    if opts.json_mode {
+        Ok(res.to_ok_json())
+    } else {
+        Ok(res.armored)
+    }
+}
+
+fn run_import_identity(
+    opts: &ImportIdentityOpts<'_>,
+    linux_settings: &LinuxVpnSettings,
+    vpn_settings: &VpnSettings,
+) -> Result<String, String> {
+    let default_state = PathBuf::from(linux_settings.ipc().default_state_dir());
+    let effective_state = opts.state_dir.unwrap_or(&default_state);
+    let max_armored = vpn_settings.identity_backup().max_armored_bytes();
+
+    let mut raw = Vec::new();
+    if opts.input == Path::new("-") {
+        io::stdin()
+            .take((max_armored as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("failed reading backup from stdin: {e}"))?;
+    } else {
+        let meta = fs::symlink_metadata(opts.input)
+            .map_err(|e| format!("cannot read backup file {}: {e}", opts.input.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("backup file must be a regular non-symlink file".to_string());
+        }
+        File::open(opts.input)
+            .map_err(|e| format!("cannot open backup file {}: {e}", opts.input.display()))?
+            .take((max_armored as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("failed reading backup file: {e}"))?;
+    }
+    if raw.len() > max_armored {
+        return Err("backup file exceeds maximum allowed size".to_string());
+    }
+    let armored = String::from_utf8(raw)
+        .map_err(|_| "backup file is not valid UTF-8 ASCII armor".to_string())?;
+
+    let passphrase = resolve_passphrase(
+        opts.passphrase_env,
+        opts.passphrase_file,
+        false,
+        linux_settings,
+        vpn_settings,
+    )?;
+    let res = import_identity_backup(
+        effective_state,
+        opts.seed_dir,
+        &armored,
+        &passphrase,
+        vpn_settings,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if opts.json_mode {
+        return Ok(res.to_ok_json());
+    }
+    Ok(format!(
+        "Restored identity into {}\nNode ID:       {}\nShort ID:      {}\nPeer files:    {}\nDesktop state: {}\nSame identity: {}\nNext step:     Restart ncmesh-vpnd to load the restored identity.",
+        effective_state.display(),
+        res.node_id,
+        res.short_id,
+        res.peer_files,
+        if res.restored_desktop_state {
+            "restored"
+        } else {
+            "none"
+        },
+        if res.same_identity {
+            "yes (monotonic counters preserved)"
+        } else {
+            "no (replaced previous identity)"
+        },
+    ))
+}
+
+#[cfg(unix)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let settings = LinuxVpnSettings::default();
+    let vpn_settings = VpnSettings::default();
+
+    match &cli.command {
+        Cmd::ExportIdentity {
+            state_dir,
+            seed_dir,
+            out,
+            passphrase_env,
+            passphrase_file,
+            raw_seed,
+            force,
+        } => {
+            return match run_export_identity(
+                &ExportIdentityOpts {
+                    state_dir: state_dir.as_deref(),
+                    seed_dir: seed_dir.as_deref(),
+                    out: out.as_deref(),
+                    passphrase_env: passphrase_env.as_deref(),
+                    passphrase_file: passphrase_file.as_deref(),
+                    raw_seed: *raw_seed,
+                    force: *force,
+                    json_mode: cli.json,
+                },
+                &settings,
+                &vpn_settings,
+            ) {
+                Ok(out_text) => {
+                    print!("{out_text}");
+                    if !out_text.ends_with('\n') {
+                        println!();
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Cmd::ImportIdentity {
+            input,
+            state_dir,
+            seed_dir,
+            passphrase_env,
+            passphrase_file,
+        } => {
+            return match run_import_identity(
+                &ImportIdentityOpts {
+                    input,
+                    state_dir: state_dir.as_deref(),
+                    seed_dir: seed_dir.as_deref(),
+                    passphrase_env: passphrase_env.as_deref(),
+                    passphrase_file: passphrase_file.as_deref(),
+                    json_mode: cli.json,
+                },
+                &settings,
+                &vpn_settings,
+            ) {
+                Ok(out_text) => {
+                    println!("{out_text}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => {}
+    }
+
     let req = match build_request_json(&cli) {
         Ok(r) => r,
         Err(err) => {
@@ -549,5 +999,108 @@ mod tests {
         assert!(!list_err);
         assert!(list_out.contains("MODE"), "{list_out}");
         assert!(list_out.contains("exit-server,ephemeral"), "{list_out}");
+    }
+
+    #[test]
+    fn cli_export_and_import_identity_roundtrip_and_raw_seed() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        // Create a real 32-byte .crypto_seed in src_dir.
+        let seed_bytes = [0x42u8; 32];
+        fs::write(src_dir.path().join(".crypto_seed"), seed_bytes).unwrap();
+        fs::write(
+            src_dir.path().join("vpn_desktop_state.tsv"),
+            "version\t1\nsetting\trelay_only\t1\n",
+        )
+        .unwrap();
+
+        let pass_file = out_dir.path().join("pass.txt");
+        fs::write(&pass_file, "cli-strong-backup-pass\n").unwrap();
+        let backup_file = out_dir.path().join("identity.ncmesh-id");
+
+        let linux_settings = LinuxVpnSettings::default();
+        let vpn_settings = VpnSettings::default().with_backup_kdf_iterations(128, 64);
+
+        let export_out = run_export_identity(
+            &ExportIdentityOpts {
+                state_dir: Some(src_dir.path()),
+                seed_dir: None,
+                out: Some(&backup_file),
+                passphrase_env: None,
+                passphrase_file: Some(&pass_file),
+                raw_seed: false,
+                force: false,
+                json_mode: true,
+            },
+            &linux_settings,
+            &vpn_settings,
+        )
+        .unwrap();
+        let export_val: Value = serde_json::from_str(&export_out).unwrap();
+        assert_eq!(export_val["ok"], true);
+        assert_eq!(export_val["has_desktop_state"], true);
+
+        let import_out = run_import_identity(
+            &ImportIdentityOpts {
+                input: &backup_file,
+                state_dir: Some(dst_dir.path()),
+                seed_dir: None,
+                passphrase_env: None,
+                passphrase_file: Some(&pass_file),
+                json_mode: true,
+            },
+            &linux_settings,
+            &vpn_settings,
+        )
+        .unwrap();
+        let import_val: Value = serde_json::from_str(&import_out).unwrap();
+        assert_eq!(import_val["ok"], true);
+        assert_eq!(import_val["node_id"], export_val["node_id"]);
+        assert_eq!(import_val["restored_desktop_state"], true);
+        assert_eq!(
+            fs::read(dst_dir.path().join(".crypto_seed")).unwrap(),
+            seed_bytes
+        );
+
+        // --raw-seed requires --out and copies exact 32 bytes.
+        let raw_err = run_export_identity(
+            &ExportIdentityOpts {
+                state_dir: Some(src_dir.path()),
+                seed_dir: None,
+                out: None,
+                passphrase_env: None,
+                passphrase_file: None,
+                raw_seed: true,
+                force: false,
+                json_mode: false,
+            },
+            &linux_settings,
+            &vpn_settings,
+        )
+        .unwrap_err();
+        assert!(raw_err.contains("--out"), "{raw_err}");
+
+        let raw_out_file = out_dir.path().join("raw.crypto_seed");
+        let raw_out = run_export_identity(
+            &ExportIdentityOpts {
+                state_dir: Some(src_dir.path()),
+                seed_dir: None,
+                out: Some(&raw_out_file),
+                passphrase_env: None,
+                passphrase_file: None,
+                raw_seed: true,
+                force: false,
+                json_mode: true,
+            },
+            &linux_settings,
+            &vpn_settings,
+        )
+        .unwrap();
+        let raw_val: Value = serde_json::from_str(&raw_out).unwrap();
+        assert_eq!(raw_val["ok"], true);
+        assert_eq!(raw_val["node_id"], export_val["node_id"]);
+        assert_eq!(fs::read(&raw_out_file).unwrap(), seed_bytes);
     }
 }

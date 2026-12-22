@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 use crate::addr_space::{format_occupied_cidrs, probe_host_occupied_ranges};
 use crate::engine::{InboundCallback, VpnConfig, VpnEngine, VpnError};
+use crate::identity_backup::{
+    ExportIdentityResult, ImportIdentityResult, export_identity_backup, import_identity_backup,
+};
 use crate::router::UriPreview;
 use crate::settings::VpnSettings;
 
@@ -852,6 +855,127 @@ pub unsafe extern "C" fn ncmesh_vpn_notify_wake(handle: *mut NcmeshVpnHandle) ->
         }
     }))
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Exports `<seed_dir>/.crypto_seed`, `<state_dir>/peers/*`, and optional desktop state
+/// into an ASCII-armored, passphrase-encrypted `.ncmesh-id` JSON result.
+///
+/// # Safety
+/// Every non-null C string argument must point to a valid NUL-terminated UTF-8 string
+/// for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_export_identity_backup_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    passphrase: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let bcfg = settings.identity_backup();
+
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => {
+                return into_c_string(ExportIdentityResult::error_json(
+                    "invalid or empty state_dir",
+                ));
+            }
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => {
+                return into_c_string(ExportIdentityResult::error_json("invalid seed_dir"));
+            }
+        };
+        let passphrase_str =
+            match unsafe { read_required_str(passphrase, bcfg.max_passphrase_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ExportIdentityResult::error_json(
+                        "passphrase is missing, empty, or exceeds maximum length",
+                    ));
+                }
+            };
+
+        match export_identity_backup(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            passphrase_str,
+            &settings,
+        ) {
+            Ok(res) => into_c_string(res.to_ok_json()),
+            Err(err) => into_c_string(ExportIdentityResult::error_json(&err.to_string())),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Verifies, decrypts, and atomically restores an ASCII-armored `.ncmesh-id` backup
+/// into `state_dir` / `seed_dir`, returning a structured JSON result.
+///
+/// # Safety
+/// Every non-null C string argument must point to a valid NUL-terminated UTF-8 string
+/// for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_import_identity_backup_json(
+    state_dir: *const c_char,
+    seed_dir: *const c_char,
+    armored_backup: *const c_char,
+    passphrase: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let settings = VpnSettings::default();
+        let limits = settings.limits();
+        let bcfg = settings.identity_backup();
+
+        let state_dir_str = match unsafe { read_required_str(state_dir, limits.max_ffi_path_len()) }
+        {
+            Ok(s) => s,
+            Err(_) => {
+                return into_c_string(ImportIdentityResult::error_json(
+                    "invalid or empty state_dir",
+                ));
+            }
+        };
+        let seed_dir_opt = match unsafe { read_optional_str(seed_dir, limits.max_ffi_path_len()) } {
+            Ok(opt) => opt.map(PathBuf::from),
+            Err(_) => {
+                return into_c_string(ImportIdentityResult::error_json("invalid seed_dir"));
+            }
+        };
+        let armored_str =
+            match unsafe { read_required_str(armored_backup, bcfg.max_armored_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ImportIdentityResult::error_json(
+                        "backup payload is missing, empty, or exceeds maximum allowed size",
+                    ));
+                }
+            };
+        let passphrase_str =
+            match unsafe { read_required_str(passphrase, bcfg.max_passphrase_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ImportIdentityResult::error_json(
+                        "passphrase is missing, empty, or exceeds maximum length",
+                    ));
+                }
+            };
+
+        match import_identity_backup(
+            PathBuf::from(state_dir_str).as_path(),
+            seed_dir_opt.as_deref(),
+            armored_str,
+            passphrase_str,
+            &settings,
+        ) {
+            Ok(res) => into_c_string(res.to_ok_json()),
+            Err(err) => into_c_string(ImportIdentityResult::error_json(&err.to_string())),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Wipes and frees a string returned by `ncmesh_vpn_*`.

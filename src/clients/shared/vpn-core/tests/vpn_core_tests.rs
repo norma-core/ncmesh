@@ -3676,3 +3676,135 @@ async fn live_exit_server_dataplane_with_shifted_prefixes_and_anti_spoof() {
     client.stop_async().await.unwrap();
     server.stop_async().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_identity_backup_export_restore_and_reconnect_via_ffi() {
+    use ncmesh_vpn_core::ffi;
+    use std::ffi::{CStr, CString};
+
+    let dir_a = tempdir().unwrap();
+    let dir_a_restored = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("alpha".into());
+    cfg_a.use_default_relays = false;
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("beta".into());
+    cfg_b.use_default_relays = false;
+
+    let eng_a = VpnEngine::new(cfg_a).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    let orig_a_id = eng_a.local_identity().unwrap().node_id;
+    let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+    eng_a.pair_uri_async(&uri_b).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if eng_a.snapshot_json().contains("\"peers_online\":1")
+            && eng_b.snapshot_json().contains("\"peers_online\":1")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial pairing timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Stop node A cleanly before exporting its durable identity & peer counters.
+    eng_a.stop_async().await.unwrap();
+
+    // Export via C FFI (uses production 210,000 PBKDF2 iterations) and verify JSON envelope.
+    let src_c = CString::new(dir_a.path().to_str().unwrap()).unwrap();
+    let dst_c = CString::new(dir_a_restored.path().to_str().unwrap()).unwrap();
+    let pass_c = CString::new("cross-os-backup-passphrase").unwrap();
+    let bad_pass_c = CString::new("wrong-backup-passphrase").unwrap();
+
+    let export_ptr = unsafe {
+        ffi::ncmesh_vpn_export_identity_backup_json(
+            src_c.as_ptr(),
+            std::ptr::null(),
+            pass_c.as_ptr(),
+        )
+    };
+    assert!(!export_ptr.is_null());
+    let export_json = unsafe { CStr::from_ptr(export_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ffi::ncmesh_vpn_free_string(export_ptr) };
+    assert!(export_json.contains("\"ok\":true"), "{export_json}");
+    assert!(
+        export_json.contains(&format!("\"node_id\":\"{orig_a_id}\"")),
+        "{export_json}"
+    );
+
+    // Extract the escaped "armored" string value from the JSON response.
+    let marker = "\"armored\":\"";
+    let start = export_json.find(marker).unwrap() + marker.len();
+    let end = export_json[start..].find("\",\"error\"").unwrap() + start;
+    let armored = export_json[start..end].replace("\\n", "\n");
+    let armored_c = CString::new(armored).unwrap();
+
+    // Wrong passphrase must fail via FFI cleanly.
+    let bad_ptr = unsafe {
+        ffi::ncmesh_vpn_import_identity_backup_json(
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            armored_c.as_ptr(),
+            bad_pass_c.as_ptr(),
+        )
+    };
+    assert!(!bad_ptr.is_null());
+    let bad_json = unsafe { CStr::from_ptr(bad_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ffi::ncmesh_vpn_free_string(bad_ptr) };
+    assert!(bad_json.contains("\"ok\":false"), "{bad_json}");
+
+    // Correct passphrase restores full identity + peers + seq/floor into a brand-new dir.
+    let import_ptr = unsafe {
+        ffi::ncmesh_vpn_import_identity_backup_json(
+            dst_c.as_ptr(),
+            std::ptr::null(),
+            armored_c.as_ptr(),
+            pass_c.as_ptr(),
+        )
+    };
+    assert!(!import_ptr.is_null());
+    let import_json = unsafe { CStr::from_ptr(import_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ffi::ncmesh_vpn_free_string(import_ptr) };
+    assert!(import_json.contains("\"ok\":true"), "{import_json}");
+    assert!(
+        import_json.contains(&format!("\"node_id\":\"{orig_a_id}\"")),
+        "{import_json}"
+    );
+
+    // Start a fresh engine on the restored directory and verify it derives the exact same
+    // NodeId and reconnects directly to beta with zero re-pairing!
+    let mut cfg_a_restored = VpnConfig::new(dir_a_restored.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a_restored.node_name = Some("alpha-restored".into());
+    cfg_a_restored.use_default_relays = false;
+    let eng_a2 = VpnEngine::new(cfg_a_restored).unwrap();
+    eng_a2.start_async().await.unwrap();
+    assert_eq!(eng_a2.local_identity().unwrap().node_id, orig_a_id);
+
+    let reconnect_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if eng_a2.snapshot_json().contains("\"peers_online\":1") {
+            break;
+        }
+        assert!(
+            Instant::now() < reconnect_deadline,
+            "restored identity failed to reconnect to beta without re-pairing: {}",
+            eng_a2.snapshot_json()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    eng_a2.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+}

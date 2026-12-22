@@ -222,6 +222,41 @@ int32_t ncmesh_vpn_ping_peer(NcmeshVpnHandle *handle, const char *peer_id_or_nam
 /* Notifies the engine of OS wake or underlay interface change to trigger liveness recovery. */
 int32_t ncmesh_vpn_notify_wake(NcmeshVpnHandle *handle);
 
+/*
+ * Exports <seed_dir>/.crypto_seed, <state_dir>/peers/ files, and optional desktop state
+ * into a cross-OS passphrase-encrypted, ASCII-armored .ncmesh-id JSON result:
+ *   {"ok":true,"node_id":"...","short_id":"...","peer_files":N,"has_desktop_state":bool,
+ *    "armored":"-----BEGIN NCMESH ENCRYPTED IDENTITY-----...","error":null}
+ *
+ * - state_dir:  required UTF-8 path to durable state directory.
+ * - seed_dir:   optional UTF-8 path to external .crypto_seed dir (NULL => state_dir).
+ * - passphrase: required UTF-8 passphrase (>= 8 bytes).
+ *
+ * Caller must release with ncmesh_vpn_free_string (which wipes memory before freeing).
+ * Returns NULL only on unexpected panic.
+ */
+char *ncmesh_vpn_export_identity_backup_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *passphrase
+);
+
+/*
+ * Verifies, decrypts, and atomically restores an ASCII-armored .ncmesh-id backup into
+ * state_dir / seed_dir, returning a structured JSON result:
+ *   {"ok":true,"node_id":"...","short_id":"...","peer_files":N,
+ *    "restored_desktop_state":bool,"same_identity":bool,"error":null}
+ *
+ * Refuses to overwrite while another ncmesh process holds <state_dir>/.store.lock.
+ * Caller must release with ncmesh_vpn_free_string. Returns NULL only on unexpected panic.
+ */
+char *ncmesh_vpn_import_identity_backup_json(
+    const char *state_dir,
+    const char *seed_dir,
+    const char *armored_backup,
+    const char *passphrase
+);
+
 /* Frees a heap-allocated UTF-8 string returned by ncmesh_vpn_*. Safe to pass NULL. */
 void ncmesh_vpn_free_string(char *ptr);
 

@@ -602,6 +602,157 @@ impl<'a> ExitServerSettings<'a> {
     }
 }
 
+/// Scoped view over cross-OS encrypted identity backup parameters and bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityBackupSettings<'a>(&'a VpnSettings);
+
+impl<'a> IdentityBackupSettings<'a> {
+    /// Outer binary envelope magic (`NCMESHID`).
+    pub const fn magic(&self) -> &'static [u8; 8] {
+        b"NCMESHID"
+    }
+
+    /// Outer binary envelope version.
+    pub const fn format_version(&self) -> u8 {
+        1
+    }
+
+    /// KDF identifier for PBKDF2-HMAC-SHA-384.
+    pub const fn kdf_pbkdf2_hmac_sha384_id(&self) -> u8 {
+        1
+    }
+
+    /// Cipher/MAC suite identifier for RFC 8439 ChaCha20 + Encrypt-then-MAC HMAC-SHA-384.
+    pub const fn cipher_chacha20_hmac_sha384_id(&self) -> u8 {
+        1
+    }
+
+    /// Inner plaintext payload TLV magic (`NCMPLV01`).
+    pub const fn inner_magic(&self) -> &'static [u8; 8] {
+        b"NCMPLV01"
+    }
+
+    /// Fixed authenticated binary envelope header length in bytes.
+    pub const fn header_len(&self) -> usize {
+        64
+    }
+
+    /// Random PBKDF2 salt length in bytes.
+    pub const fn salt_len(&self) -> usize {
+        32
+    }
+
+    /// Random RFC 8439 ChaCha20 nonce length in bytes.
+    pub const fn nonce_len(&self) -> usize {
+        12
+    }
+
+    /// HMAC-SHA-384 tag length in bytes.
+    pub const fn mac_len(&self) -> usize {
+        ncmesh::sys::MESH_HASH_SIZE
+    }
+
+    /// ChaCha20 encryption key length in bytes.
+    pub const fn enc_key_len(&self) -> usize {
+        32
+    }
+
+    /// Initial RFC 8439 ChaCha20 block counter (counter 0 reserved).
+    pub const fn chacha20_initial_counter(&self) -> u32 {
+        1
+    }
+
+    /// Domain separator for deriving the 32-byte ChaCha20 encryption key from PBKDF2 output.
+    pub const fn enc_key_domain(&self) -> &'static [u8] {
+        b"ncmesh-identity-backup/v1/chacha20-enc"
+    }
+
+    /// Domain separator for deriving the 48-byte HMAC-SHA-384 MAC key from PBKDF2 output.
+    pub const fn mac_key_domain(&self) -> &'static [u8] {
+        b"ncmesh-identity-backup/v1/hmac-sha384"
+    }
+
+    /// PBKDF2-HMAC-SHA-384 iteration count used when sealing new backups (default: 210,000).
+    pub const fn default_kdf_iterations(&self) -> u32 {
+        self.0.backup_kdf_iterations
+    }
+
+    /// Minimum PBKDF2-HMAC-SHA-384 iteration count accepted when opening a backup.
+    pub const fn min_kdf_iterations(&self) -> u32 {
+        self.0.backup_min_kdf_iterations
+    }
+
+    /// Maximum PBKDF2-HMAC-SHA-384 iteration count accepted when opening a backup (CPU DoS bound).
+    pub const fn max_kdf_iterations(&self) -> u32 {
+        5_000_000
+    }
+
+    /// Minimum passphrase length in UTF-8 bytes.
+    pub const fn min_passphrase_bytes(&self) -> usize {
+        8
+    }
+
+    /// Maximum passphrase length in UTF-8 bytes.
+    pub const fn max_passphrase_bytes(&self) -> usize {
+        512
+    }
+
+    /// Hard upper bound on serialized plaintext backup payload size in bytes (2 MiB).
+    pub const fn max_plaintext_bytes(&self) -> usize {
+        2 * 1024 * 1024
+    }
+
+    /// Hard upper bound on ASCII-armored backup size in bytes (3 MiB).
+    pub const fn max_armored_bytes(&self) -> usize {
+        3 * 1024 * 1024
+    }
+
+    /// Maximum peer state files bundled in a single backup (128 peers × 4 files).
+    pub const fn max_peer_files(&self) -> usize {
+        512
+    }
+
+    /// Maximum byte size accepted for a single `peers/<id>.meta` file (64 KiB).
+    pub const fn max_meta_file_bytes(&self) -> usize {
+        64 * 1024
+    }
+
+    /// Exact byte length of `.seq` and `.floor` anti-replay counter files.
+    pub const fn seq_floor_file_len(&self) -> usize {
+        8
+    }
+
+    /// Opening ASCII armor header line.
+    pub const fn armor_begin(&self) -> &'static str {
+        "-----BEGIN NCMESH ENCRYPTED IDENTITY-----"
+    }
+
+    /// Closing ASCII armor footer line.
+    pub const fn armor_end(&self) -> &'static str {
+        "-----END NCMESH ENCRYPTED IDENTITY-----"
+    }
+
+    /// Base64 wrap column width inside ASCII armor.
+    pub const fn armor_line_width(&self) -> usize {
+        64
+    }
+
+    /// Derived ML-DSA-65 public key filename under `<state_dir>` (deleted on seed import).
+    pub const fn identity_pub_filename(&self) -> &'static str {
+        "identity.pub"
+    }
+
+    /// Exclusive `DurableStore` writer lock filename under `<state_dir>`.
+    pub const fn store_lock_filename(&self) -> &'static str {
+        ".store.lock"
+    }
+
+    /// Subdirectory under `<state_dir>` holding per-peer `.contact/.meta/.seq/.floor` files.
+    pub const fn peers_subdir(&self) -> &'static str {
+        "peers"
+    }
+}
+
 /// Root settings aggregate for `ncmesh-vpn-core`.
 #[derive(Debug, Clone)]
 pub struct VpnSettings {
@@ -636,6 +787,8 @@ pub struct VpnSettings {
     max_handoff_cidrs_bytes: usize,
     max_handoff_cidrs_lines: usize,
     exit_server_default: bool,
+    backup_kdf_iterations: u32,
+    backup_min_kdf_iterations: u32,
 }
 
 impl Default for VpnSettings {
@@ -674,6 +827,8 @@ impl Default for VpnSettings {
             max_handoff_cidrs_bytes: 65_536,
             max_handoff_cidrs_lines: 2048,
             exit_server_default: false,
+            backup_kdf_iterations: 210_000,
+            backup_min_kdf_iterations: 100_000,
         }
     }
 }
@@ -717,6 +872,19 @@ impl VpnSettings {
 
     pub fn exit_server(&self) -> ExitServerSettings<'_> {
         ExitServerSettings(self)
+    }
+
+    pub fn identity_backup(&self) -> IdentityBackupSettings<'_> {
+        IdentityBackupSettings(self)
+    }
+
+    /// Builder override for PBKDF2-HMAC-SHA-384 iteration counts (useful in fast unit tests).
+    pub fn with_backup_kdf_iterations(mut self, default_iters: u32, min_iters: u32) -> Self {
+        let clamped_min = min_iters.clamp(1, 5_000_000);
+        let clamped_default = default_iters.clamp(clamped_min, 5_000_000);
+        self.backup_min_kdf_iterations = clamped_min;
+        self.backup_kdf_iterations = clamped_default;
+        self
     }
 
     /// Builder override for bounded diagnostic ping timeout (useful in deterministic tests).

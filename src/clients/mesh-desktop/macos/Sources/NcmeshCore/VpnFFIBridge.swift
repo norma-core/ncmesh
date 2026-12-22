@@ -344,6 +344,62 @@ public struct VpnUriPreviewPayload: Decodable, Sendable {
     public let error: String?
 }
 
+public struct IdentityBackupExportPayload: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let nodeId: String?
+    public let shortId: String?
+    public let peerFiles: UInt64
+    public let hasDesktopState: Bool
+    public let armored: String?
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        nodeId: String?,
+        shortId: String?,
+        peerFiles: UInt64,
+        hasDesktopState: Bool,
+        armored: String?,
+        error: String?
+    ) {
+        self.ok = ok
+        self.nodeId = nodeId
+        self.shortId = shortId
+        self.peerFiles = peerFiles
+        self.hasDesktopState = hasDesktopState
+        self.armored = armored
+        self.error = error
+    }
+}
+
+public struct IdentityBackupImportPayload: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let nodeId: String?
+    public let shortId: String?
+    public let peerFiles: UInt64
+    public let restoredDesktopState: Bool
+    public let sameIdentity: Bool
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        nodeId: String?,
+        shortId: String?,
+        peerFiles: UInt64,
+        restoredDesktopState: Bool,
+        sameIdentity: Bool,
+        error: String?
+    ) {
+        self.ok = ok
+        self.nodeId = nodeId
+        self.shortId = shortId
+        self.peerFiles = peerFiles
+        self.restoredDesktopState = restoredDesktopState
+        self.sameIdentity = sameIdentity
+        self.error = error
+    }
+}
+
 public enum VpnSnapshotDecoder {
     public static func decode(_ json: String) throws -> VpnCoreSnapshot {
         guard let data = json.data(using: .utf8) else {
@@ -366,6 +422,32 @@ public enum VpnSnapshotDecoder {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         do {
             return try decoder.decode(VpnUriPreviewPayload.self, from: data)
+        } catch {
+            throw VpnBridgeError.invalidSnapshotJson(error.localizedDescription)
+        }
+    }
+
+    public static func decodeIdentityExport(_ json: String) throws -> IdentityBackupExportPayload {
+        guard let data = json.data(using: .utf8) else {
+            throw VpnBridgeError.invalidUtf8
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do {
+            return try decoder.decode(IdentityBackupExportPayload.self, from: data)
+        } catch {
+            throw VpnBridgeError.invalidSnapshotJson(error.localizedDescription)
+        }
+    }
+
+    public static func decodeIdentityImport(_ json: String) throws -> IdentityBackupImportPayload {
+        guard let data = json.data(using: .utf8) else {
+            throw VpnBridgeError.invalidUtf8
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do {
+            return try decoder.decode(IdentityBackupImportPayload.self, from: data)
         } catch {
             throw VpnBridgeError.invalidSnapshotJson(error.localizedDescription)
         }
@@ -477,12 +559,14 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
     ) throws {
         let resolvedStateDir = stateDir ?? settings.defaultStateDirectoryURL()
         try FileManager.default.createDirectory(at: resolvedStateDir, withIntermediateDirectories: true)
+        KeychainSeedStore.excludeDirectoryFromBackup(resolvedStateDir)
         if let seedDir {
             try FileManager.default.createDirectory(at: seedDir, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes(
                 [.posixPermissions: settings.bundle.seedDirectoryPosixPermissions],
                 ofItemAtPath: seedDir.path
             )
+            KeychainSeedStore.excludeDirectoryFromBackup(seedDir)
         }
         self.stateDirectoryURL = resolvedStateDir
 
@@ -783,6 +867,68 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
         }
         let json = try takeOwnedCString(raw, operation: "ncmesh_vpn_parse_uri_preview_json")
         return try VpnSnapshotDecoder.decodeUriPreview(json)
+    }
+
+    // MARK: - Cross-OS Encrypted Identity Backup & Restore via Rust FFI
+
+    /// Exports `<seedDir>/.crypto_seed`, `<stateDir>/peers/*`, and desktop state into a
+    /// passphrase-encrypted ASCII-armored `.ncmesh-id` JSON payload.
+    public static func exportIdentityBackupJson(
+        stateDir: URL,
+        seedDir: URL? = nil,
+        passphrase: String
+    ) throws -> String {
+        let raw: UnsafeMutablePointer<CChar>? = stateDir.path.withCString { statePtr in
+            Self.withOptionalCString(seedDir?.path) { seedPtr in
+                passphrase.withCString { passPtr in
+                    ncmesh_vpn_export_identity_backup_json(statePtr, seedPtr, passPtr)
+                }
+            }
+        }
+        return try takeOwnedCString(raw, operation: "ncmesh_vpn_export_identity_backup_json")
+    }
+
+    public static func exportIdentityBackup(
+        stateDir: URL,
+        seedDir: URL? = nil,
+        passphrase: String
+    ) throws -> IdentityBackupExportPayload {
+        let json = try exportIdentityBackupJson(stateDir: stateDir, seedDir: seedDir, passphrase: passphrase)
+        return try VpnSnapshotDecoder.decodeIdentityExport(json)
+    }
+
+    /// Verifies, decrypts, and atomically restores an ASCII-armored `.ncmesh-id` backup.
+    public static func importIdentityBackupJson(
+        stateDir: URL,
+        seedDir: URL? = nil,
+        armoredBackup: String,
+        passphrase: String
+    ) throws -> String {
+        let raw: UnsafeMutablePointer<CChar>? = stateDir.path.withCString { statePtr in
+            Self.withOptionalCString(seedDir?.path) { seedPtr in
+                armoredBackup.withCString { armoredPtr in
+                    passphrase.withCString { passPtr in
+                        ncmesh_vpn_import_identity_backup_json(statePtr, seedPtr, armoredPtr, passPtr)
+                    }
+                }
+            }
+        }
+        return try takeOwnedCString(raw, operation: "ncmesh_vpn_import_identity_backup_json")
+    }
+
+    public static func importIdentityBackup(
+        stateDir: URL,
+        seedDir: URL? = nil,
+        armoredBackup: String,
+        passphrase: String
+    ) throws -> IdentityBackupImportPayload {
+        let json = try importIdentityBackupJson(
+            stateDir: stateDir,
+            seedDir: seedDir,
+            armoredBackup: armoredBackup,
+            passphrase: passphrase
+        )
+        return try VpnSnapshotDecoder.decodeIdentityImport(json)
     }
 
     // MARK: - Private FFI Helpers

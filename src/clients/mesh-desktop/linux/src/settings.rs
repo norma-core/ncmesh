@@ -126,6 +126,16 @@ impl<'a> IpcSettings<'a> {
     pub const fn state_dir_mode(&self) -> u32 {
         self.0.state_dir_mode
     }
+
+    /// Default environment variable name supplying the identity backup passphrase in CLI tools.
+    pub const fn default_backup_passphrase_env(&self) -> &'static str {
+        "NCMESH_BACKUP_PASSPHRASE"
+    }
+
+    /// Owner-only POSIX file mode (`0600`) for exported `.ncmesh-id` backup files.
+    pub const fn backup_file_mode(&self) -> u32 {
+        0o600
+    }
 }
 
 /// Scoped view over Linux netlink, DNS, and lifecycle timers.

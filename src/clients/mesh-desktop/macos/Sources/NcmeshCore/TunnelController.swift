@@ -448,6 +448,17 @@ public final class TunnelController {
     public func notifyWake() async throws {
         try await ipcClient.notifyWake()
     }
+
+    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
+        try await ipcClient.exportIdentityBackup(passphrase: passphrase)
+    }
+
+    public func importIdentityBackup(
+        armoredBackup: String,
+        passphrase: String
+    ) async throws -> IdentityBackupImportPayload {
+        try await ipcClient.importIdentityBackup(armoredBackup: armoredBackup, passphrase: passphrase)
+    }
 }
 
 internal final class SystemExtensionActivationDelegate: NSObject, OSSystemExtensionRequestDelegate, @unchecked Sendable {

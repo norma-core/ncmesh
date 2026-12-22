@@ -188,6 +188,8 @@ public enum AppGroupStorage {
             [.posixPermissions: settings.bundle.seedDirectoryPosixPermissions],
             ofItemAtPath: resolved.seedDir.path
         )
+        KeychainSeedStore.excludeDirectoryFromBackup(resolved.stateDir)
+        KeychainSeedStore.excludeDirectoryFromBackup(resolved.seedDir)
         return resolved
     }
 

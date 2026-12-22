@@ -2693,4 +2693,245 @@ struct SysxHardeningTests {
 
         await store.shutdownAsync()
     }
+
+    @Test("KeychainSeedStore seals disk seed, hydrates missing disk seed, excludes Time Machine, and reports fallback honestly")
+    func keychainSeedStoreSyncAndFallbackHonesty() throws {
+        final class InMemoryKeychain: KeychainSeedBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var stored: Data? = nil
+            var failStatus: OSStatus? = nil
+
+            func readSeed(service: String, account: String) -> KeychainReadOutcome {
+                lock.lock()
+                defer { lock.unlock() }
+                if let failStatus { return .unavailable(failStatus) }
+                if let stored { return .found(stored) }
+                return .notFound
+            }
+
+            func writeSeed(_ seed: Data, service: String, account: String) -> KeychainWriteOutcome {
+                lock.lock()
+                defer { lock.unlock() }
+                if let failStatus { return .unavailable(failStatus) }
+                stored = seed
+                return .saved
+            }
+
+            @discardableResult
+            func deleteSeed(service: String, account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                stored = nil
+                return true
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-keychain-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        let seedBytes = Data((0..<32).map { UInt8($0 ^ 0x5a) })
+        let seedFile = tempRoot.appendingPathComponent(".crypto_seed")
+        try seedBytes.write(to: seedFile)
+
+        // 1. Disk seed present, Keychain empty -> seals into Keychain & marks directory excluded from Time Machine.
+        let memKeychain = InMemoryKeychain()
+        let store = KeychainSeedStore(settings: .standard, backend: memKeychain)
+        let posture1 = store.syncSeed(stateDir: tempRoot)
+        #expect(posture1 == .protectedInKeychain)
+        #expect(posture1.displayLabel(fallbackLabel: "0600 State Dir") == "Keychain (ThisDeviceOnly)")
+        #expect(memKeychain.stored == seedBytes)
+
+        let resourceValues = try tempRoot.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(resourceValues.isExcludedFromBackup == true)
+
+        // 2. Remove disk .crypto_seed -> Keychain hydrates exact 32 bytes back to disk with 0600 mode.
+        try FileManager.default.removeItem(at: seedFile)
+        #expect(!FileManager.default.fileExists(atPath: seedFile.path))
+
+        let posture2 = store.syncSeed(stateDir: tempRoot)
+        #expect(posture2 == .protectedInKeychain)
+        #expect(try Data(contentsOf: seedFile) == seedBytes)
+        let attrs = try FileManager.default.attributesOfItem(atPath: seedFile.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        // 3. Unavailable Keychain (e.g. errSecMissingEntitlement -34018) -> honest fallback, NEVER claims Keychain.
+        memKeychain.failStatus = errSecMissingEntitlement
+        let posture3 = store.syncSeed(stateDir: tempRoot)
+        #expect(!posture3.isKeychainProtected)
+        #expect(posture3.displayLabel(fallbackLabel: "0600 State Dir") == "0600 State Dir")
+    }
+
+    @Test("VpnStore Touch ID-gated cross-OS encrypted identity export and import roundtrip via live Rust FFI")
+    @MainActor
+    func vpnStoreTouchIdIdentityBackupRoundtrip() async throws {
+        struct StubAuthorizer: BiometricAuthorizing {
+            let outcome: BiometricAuthResult
+            func authenticate(reason: String) async -> BiometricAuthResult { outcome }
+        }
+
+        final class InMemoryKeychain: KeychainSeedBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var stored: Data? = nil
+
+            func readSeed(service: String, account: String) -> KeychainReadOutcome {
+                lock.lock()
+                defer { lock.unlock() }
+                if let stored { return .found(stored) }
+                return .notFound
+            }
+
+            func writeSeed(_ seed: Data, service: String, account: String) -> KeychainWriteOutcome {
+                lock.lock()
+                defer { lock.unlock() }
+                stored = seed
+                return .saved
+            }
+
+            @discardableResult
+            func deleteSeed(service: String, account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                stored = nil
+                return true
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-backup-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dirA = tempRoot.appendingPathComponent("mac-a", isDirectory: true)
+        let dirB = tempRoot.appendingPathComponent("mac-b", isDirectory: true)
+
+        let settingsA = NcmeshSettings(bundle: .init(stateDirectoryOverridePath: dirA.path))
+        let settingsB = NcmeshSettings(bundle: .init(stateDirectoryOverridePath: dirB.path))
+        let kcA = InMemoryKeychain()
+        let kcB = InMemoryKeychain()
+
+        let storeCancelled = VpnStore(
+            settings: settingsA,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            keychainSeedStore: KeychainSeedStore(settings: settingsA, backend: kcA),
+            biometricAuthorizer: StubAuthorizer(outcome: .cancelled)
+        )
+        await storeCancelled.waitForPendingOperations()
+        #expect(storeCancelled.isKeychainSeedProtected)
+        #expect(storeCancelled.posture.identitySeedPosture == "Keychain (ThisDeviceOnly)")
+
+        let origNodeId = storeCancelled.localIdentity.nodeIdHex
+        #expect(origNodeId.count == 96)
+
+        // Cancelled Touch ID must reject cleanly.
+        do {
+            _ = try await storeCancelled.exportIdentityBackup(passphrase: "strong-backup-pass")
+            Issue.record("Expected authenticationCancelled error")
+        } catch let err as IdentityBackupError {
+            #expect(err == .authenticationCancelled)
+        }
+        await storeCancelled.shutdownAsync()
+
+        // Authenticated export from dirA via live Rust FFI.
+        let storeA = VpnStore(
+            settings: settingsA,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            keychainSeedStore: KeychainSeedStore(settings: settingsA, backend: kcA),
+            biometricAuthorizer: StubAuthorizer(outcome: .authenticated)
+        )
+        await storeA.waitForPendingOperations()
+        let exported = try await storeA.exportIdentityBackup(passphrase: "strong-backup-pass")
+        #expect(exported.ok)
+        #expect(exported.nodeId == origNodeId)
+        let armored = try #require(exported.armored)
+        #expect(armored.contains("-----BEGIN NCMESH ENCRYPTED IDENTITY-----"))
+
+        // Save 0600 backup file and verify permissions.
+        let backupURL = tempRoot.appendingPathComponent("export.ncmesh-id")
+        try VpnStore.writePrivateBackupFile(armored, to: backupURL, settings: settingsA)
+        let savedPerms = (try FileManager.default.attributesOfItem(atPath: backupURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(savedPerms == 0o600)
+
+        await storeA.shutdownAsync()
+
+        // Start second VpnStore on fresh dirB (different auto-generated identity), then import backup.
+        let storeB = VpnStore(
+            settings: settingsB,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            keychainSeedStore: KeychainSeedStore(settings: settingsB, backend: kcB),
+            biometricAuthorizer: StubAuthorizer(outcome: .authenticated)
+        )
+        await storeB.waitForPendingOperations()
+        #expect(storeB.localIdentity.nodeIdHex != origNodeId)
+
+        // Wrong passphrase must fail and leave storeB running with its previous identity.
+        do {
+            _ = try await storeB.importIdentityBackup(armoredBackup: armored, passphrase: "wrong-backup-pass")
+            Issue.record("Expected wrong passphrase error")
+        } catch let err as IdentityBackupError {
+            if case .operationFailed = err {
+                // expected
+            } else {
+                Issue.record("Unexpected IdentityBackupError: \(err)")
+            }
+        }
+        #expect(storeB.vpnEnabled)
+        #expect(storeB.localIdentity.nodeIdHex != origNodeId)
+
+        // Correct passphrase restores exact origNodeId into dirB, updates Keychain B, and restarts engine.
+        let imported = try await storeB.importIdentityBackup(armoredBackup: armored, passphrase: "strong-backup-pass")
+        #expect(imported.ok)
+        #expect(imported.nodeId == origNodeId)
+        #expect(storeB.localIdentity.nodeIdHex == origNodeId)
+        #expect(storeB.isKeychainSeedProtected)
+        #expect(kcB.stored == kcA.stored)
+
+        await storeB.shutdownAsync()
+    }
+
+    @Test("ExtensionIPCClient encodes and decodes export_identity_backup and import_identity_backup")
+    func extensionIpcIdentityBackupActions() async throws {
+        let transport = MockIPCTransport { obj in
+            switch obj["action"] as? String ?? "" {
+            case "export_identity_backup":
+                #expect(obj["passphrase"] as? String == "ext-passphrase")
+                return Data(#"{"ok":true,"node_id":"abcd","short_id":"abcd1234","peer_files":4,"has_desktop_state":true,"armored":"-----BEGIN NCMESH ENCRYPTED IDENTITY-----\nAA==\n-----END NCMESH ENCRYPTED IDENTITY-----\n","error":null}"#.utf8)
+            case "import_identity_backup":
+                #expect(obj["passphrase"] as? String == "ext-passphrase")
+                #expect((obj["armored_backup"] as? String)?.contains("BEGIN NCMESH") == true)
+                return Data(#"{"ok":true,"node_id":"abcd","short_id":"abcd1234","peer_files":4,"restored_desktop_state":true,"same_identity":false,"error":null}"#.utf8)
+            default:
+                return Data(#"{"ok":false,"error":"unexpected"}"#.utf8)
+            }
+        }
+        let ipc = ExtensionIPCClient(transport: transport)
+        let exported = try await ipc.exportIdentityBackup(passphrase: "ext-passphrase")
+        #expect(exported.ok)
+        #expect(exported.peerFiles == 4)
+        #expect(exported.shortId == "abcd1234")
+
+        let imported = try await ipc.importIdentityBackup(
+            armoredBackup: exported.armored ?? "",
+            passphrase: "ext-passphrase"
+        )
+        #expect(imported.ok)
+        #expect(imported.restoredDesktopState)
+        #expect(!imported.sameIdentity)
+    }
 }

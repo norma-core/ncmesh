@@ -66,6 +66,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private var isStopping = false
     private var activeInterfaceName: String?
     private var activeStateDirPath: String?
+    private var activeSeedDirPath: String?
+    private var activeNodeName: String?
+    private var activeRelayOnly: Bool = false
+    private var activeHostOccupiedCidrs: String?
     private var usedAppGroup: Bool = false
 
     private var appliedRouteState = AppliedRouteState(settings: .standard)
@@ -113,6 +117,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             do {
                 let storage = try AppGroupStorage.prepareDirectories(settings: self.settings)
                 self.activeStateDirPath = storage.stateDir.path
+                self.activeSeedDirPath = storage.seedDir.path
+                self.activeNodeName = requestedNodeName
+                self.activeRelayOnly = relayOnly
+                self.activeHostOccupiedCidrs = hostOccupiedCidrs
                 self.usedAppGroup = storage.usedAppGroup
                 let ffi = try VpnFFIBridge(
                     settings: self.settings,
@@ -320,6 +328,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 case "set_relay_only":
                     let enabled = (obj["enabled"] as? Bool) ?? false
                     try ffi.setRelayOnly(enabled)
+                    self.activeRelayOnly = enabled
                     self.syncUnderlayRoutesIfNeeded()
                     reply?(Self.encodeJson(["ok": true]))
 
@@ -437,6 +446,66 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         self.syncUnderlayRoutesIfNeeded()
                     }
                     reply?(Self.encodeJson(["ok": true]))
+
+                case "export_identity_backup":
+                    guard let stateDirPath = self.activeStateDirPath else {
+                        reply?(Self.encodeJson(["ok": false, "error": "Tunnel state directory is unavailable"]))
+                        return
+                    }
+                    let passphrase = (obj["passphrase"] as? String) ?? ""
+                    let seedURL = self.activeSeedDirPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                    let json = try VpnFFIBridge.exportIdentityBackupJson(
+                        stateDir: URL(fileURLWithPath: stateDirPath, isDirectory: true),
+                        seedDir: seedURL,
+                        passphrase: passphrase
+                    )
+                    reply?(json.data(using: .utf8))
+
+                case "import_identity_backup":
+                    guard let stateDirPath = self.activeStateDirPath else {
+                        reply?(Self.encodeJson(["ok": false, "error": "Tunnel state directory is unavailable"]))
+                        return
+                    }
+                    let armoredBackup = (obj["armored_backup"] as? String) ?? ""
+                    let passphrase = (obj["passphrase"] as? String) ?? ""
+                    let stateURL = URL(fileURLWithPath: stateDirPath, isDirectory: true)
+                    let seedURL = self.activeSeedDirPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+                    // Release DurableStore .store.lock before mutating durable identity state.
+                    self.dataPlaneLock.withLock { $0.bridge = nil }
+                    self.bridge = nil
+                    ffi.shutdown()
+
+                    let importJson: String
+                    do {
+                        importJson = try VpnFFIBridge.importIdentityBackupJson(
+                            stateDir: stateURL,
+                            seedDir: seedURL,
+                            armoredBackup: armoredBackup,
+                            passphrase: passphrase
+                        )
+                    } catch {
+                        // Best-effort restart with existing identity if FFI call itself failed.
+                        _ = try? self.restartBridgeAfterIdentitySwap(stateDir: stateURL, seedDir: seedURL)
+                        throw error
+                    }
+
+                    let parsedImport = try? VpnSnapshotDecoder.decodeIdentityImport(importJson)
+                    let restartedCandidate = try self.restartBridgeAfterIdentitySwap(
+                        stateDir: stateURL,
+                        seedDir: seedURL
+                    )
+                    if parsedImport?.ok == true, let candidate = restartedCandidate {
+                        self.enqueueNetworkSettingsApply(candidate: candidate) { error in
+                            if let error {
+                                replyBox.value?(Self.encodeJson(["ok": false, "error": error.localizedDescription]))
+                            } else {
+                                replyBox.value?(importJson.data(using: .utf8))
+                            }
+                        }
+                    } else {
+                        reply?(importJson.data(using: .utf8))
+                    }
 
                 case "ping_peer":
                     let peerId = (obj["peer_id"] as? String) ?? ""
@@ -609,6 +678,43 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             return
         }
         syncRouteStateFromSnapshot(snap)
+    }
+
+    private func restartBridgeAfterIdentitySwap(
+        stateDir: URL,
+        seedDir: URL?
+    ) throws -> AppliedRouteState? {
+        let currentRoute = latestEffectiveRouteState()
+        let reopened = try VpnFFIBridge(
+            settings: settings,
+            stateDir: stateDir,
+            seedDir: seedDir,
+            nodeName: activeNodeName,
+            useDefaultRelays: true,
+            relayOnly: activeRelayOnly,
+            extraOccupiedCidrs: activeHostOccupiedCidrs
+        )
+        try reopened.setSplitDns(currentRoute.splitDnsEnabled)
+        try reopened.setCgnatIpv4(currentRoute.cgnatIpv4Enabled)
+        try reopened.setInboundCallback { [weak self] packetData, af in
+            guard let self else { return }
+            let active = self.dataPlaneLock.withLock { !$0.isStopping && $0.bridge != nil }
+            guard active else { return }
+            let protocolNumber = NSNumber(value: af == 4 ? AF_INET : AF_INET6)
+            self.packetFlow.writePackets([packetData], withProtocols: [protocolNumber])
+        }
+        try reopened.start()
+        self.bridge = reopened
+        self.dataPlaneLock.withLock { state in
+            if !state.isStopping {
+                state.bridge = reopened
+            }
+        }
+        if let json = try? reopened.snapshotJson(),
+           let snap = try? VpnSnapshotDecoder.decode(json) {
+            return routeState(from: snap)
+        }
+        return nil
     }
 
     private func routeState(from snap: VpnCoreSnapshot) -> AppliedRouteState {
