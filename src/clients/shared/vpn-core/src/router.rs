@@ -2,7 +2,7 @@
 //! exit-node authorization policy, peer metadata, and 0.1.5 `ncmesh://` URI
 //! parsing/building with automatic secret redaction.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
 
@@ -12,8 +12,81 @@ use ncmesh::{MeshAddress, MeshError, NodeId, RelayTrace, RelayTransport};
 use crate::addr_space::AddressSpacePlan;
 use crate::json::JsonWriter;
 use crate::packet::{DnsLookup, is_valid_exit_ip};
-use crate::persistence::PersistedPeer;
+use crate::persistence::{PersistedDnsAlias, PersistedPeer};
 use crate::settings::VpnSettings;
+
+/// Explicit custom `*.mesh` DNS name binding mapped to a paired peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsBinding {
+    pub label: String,
+    pub fqdn: String,
+    pub node_id: NodeId,
+    pub overlay_ipv6: Ipv6Addr,
+    pub cgnat_ipv4: Ipv4Addr,
+}
+
+/// Strictly validates and normalizes a custom `*.mesh` DNS binding label per RFC 1035.
+///
+/// - Strips optional trailing `.mesh` (or `.mesh.`) suffix (case-insensitive).
+/// - Normalizes to lowercase ASCII.
+/// - Requires 1..=`max_binding_sublabels()` `.`-separated labels, each 1..=63 bytes of
+///   `[a-z0-9-]` not starting or ending with `-`, total length <= `max_binding_name_len()`.
+pub fn validate_dns_binding_label(
+    raw: &str,
+    settings: &VpnSettings,
+) -> Result<String, crate::engine::VpnError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return Err(crate::engine::VpnError::InvalidArgument(
+            "DNS label must be non-empty ASCII",
+        ));
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let dcfg = settings.dns();
+    let suffix_dot = format!(".{}", dcfg.suffix());
+    let suffix_dot_root = format!("{suffix_dot}.");
+    let base = lowered
+        .strip_suffix(&suffix_dot_root)
+        .or_else(|| lowered.strip_suffix(&suffix_dot))
+        .unwrap_or(&lowered);
+
+    if base.is_empty() || base.len() > dcfg.max_binding_name_len() {
+        return Err(crate::engine::VpnError::InvalidArgument(
+            "DNS label is empty or exceeds maximum length",
+        ));
+    }
+
+    let mut sublabel_count = 0usize;
+    for part in base.split('.') {
+        sublabel_count += 1;
+        if sublabel_count > dcfg.max_binding_sublabels() {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS label exceeds maximum sub-label count",
+            ));
+        }
+        let bytes = part.as_bytes();
+        if bytes.is_empty() || bytes.len() > dcfg.max_label_len() {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS sub-label must be 1..=63 characters",
+            ));
+        }
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS sub-label cannot start or end with '-'",
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS label may contain only lowercase [a-z0-9-] and '.' separators",
+            ));
+        }
+    }
+
+    Ok(base.to_string())
+}
 
 /// Sanitize a human-friendly peer/node label (lowercase DNS-safe label without `.mesh`).
 pub fn sanitize_label(raw: &str, settings: &VpnSettings) -> String {
@@ -828,6 +901,7 @@ pub struct Router {
     ipv6_to_node: HashMap<Ipv6Addr, NodeId>,
     ipv4_to_node: HashMap<Ipv4Addr, NodeId>,
     name_to_node: HashMap<String, NodeId>,
+    dns_aliases: BTreeMap<String, NodeId>,
     active_exit_node: Option<NodeId>,
     exit_server: bool,
 }
@@ -859,6 +933,7 @@ impl Router {
             ipv6_to_node: HashMap::new(),
             ipv4_to_node: HashMap::new(),
             name_to_node: HashMap::new(),
+            dns_aliases: BTreeMap::new(),
             active_exit_node: None,
             exit_server,
         }
@@ -902,6 +977,9 @@ impl Router {
                 self.name_to_node.insert(target, colliding_id);
             }
         }
+        let local_short = self.local.short_id.clone();
+        self.dns_aliases.remove(&local_name);
+        self.dns_aliases.remove(&local_short);
     }
 
     /// Exports non-secret peer metadata (`node_id`, friendly name, `can_exit`, active exit)
@@ -933,6 +1011,167 @@ impl Router {
                 }
             }
         }
+    }
+
+    /// Exports explicit custom `*.mesh` DNS aliases for crash-atomic desktop persistence.
+    pub fn export_persisted_dns_aliases(&self) -> Vec<PersistedDnsAlias> {
+        self.dns_aliases
+            .iter()
+            .filter(|(_, nid)| self.peers.contains_key(*nid))
+            .take(self.settings.dns().max_dns_bindings())
+            .map(|(label, &node_id)| PersistedDnsAlias {
+                label: label.clone(),
+                node_id,
+            })
+            .collect()
+    }
+
+    /// Restores persisted custom `*.mesh` DNS aliases for known peers, enforcing
+    /// RFC 1035 label validation, collision protection, and `max_dns_bindings()`.
+    pub fn restore_persisted_dns_aliases(&mut self, aliases: &[PersistedDnsAlias]) {
+        for alias in aliases {
+            let ident = alias.node_id.to_string();
+            let _ = self.bind_dns_name(&alias.label, &ident);
+        }
+    }
+
+    /// Binds a custom `*.mesh` DNS label (e.g. `api`, `db.staging`) to a paired peer.
+    ///
+    /// Replaces an existing binding with the same label; rejects collisions with the local
+    /// hostname or another peer's primary hostname / short_id.
+    pub fn bind_dns_name(
+        &mut self,
+        label: &str,
+        peer_ident: &str,
+    ) -> Result<DnsBinding, crate::engine::VpnError> {
+        let clean = validate_dns_binding_label(label, &self.settings)?;
+        let peer_id = self
+            .find_peer_id(peer_ident)
+            .ok_or(crate::engine::VpnError::NotFound)?;
+
+        if clean == self.local.name || clean == self.local.short_id {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS name collides with local hostname",
+            ));
+        }
+        if self
+            .name_to_node
+            .get(&clean)
+            .is_some_and(|&owner| owner != peer_id)
+            || self
+                .peers
+                .values()
+                .any(|p| p.node_id != peer_id && p.short_id == clean)
+        {
+            return Err(crate::engine::VpnError::InvalidArgument(
+                "DNS name collides with another peer's primary hostname",
+            ));
+        }
+
+        if !self.dns_aliases.contains_key(&clean)
+            && self.dns_aliases.len() >= self.settings.dns().max_dns_bindings()
+        {
+            return Err(crate::engine::VpnError::Busy);
+        }
+
+        self.dns_aliases.insert(clean.clone(), peer_id);
+        let peer = self
+            .peers
+            .get(&peer_id)
+            .ok_or(crate::engine::VpnError::NotFound)?;
+        Ok(DnsBinding {
+            fqdn: format!("{clean}.{}", self.settings.dns().suffix()),
+            label: clean,
+            node_id: peer.node_id,
+            overlay_ipv6: peer.overlay_ipv6,
+            cgnat_ipv4: peer.cgnat_ipv4,
+        })
+    }
+
+    /// Removes an explicit custom `*.mesh` DNS binding by label (with or without `.mesh`).
+    /// Returns the normalized label on success, or `VpnError::NotFound` if unbound.
+    pub fn unbind_dns_name(&mut self, label: &str) -> Result<String, crate::engine::VpnError> {
+        let clean = validate_dns_binding_label(label, &self.settings)?;
+        if self.dns_aliases.remove(&clean).is_none() {
+            return Err(crate::engine::VpnError::NotFound);
+        }
+        Ok(clean)
+    }
+
+    /// Lists all active custom `*.mesh` DNS bindings in deterministic label order,
+    /// resolved dynamically to each target peer's active overlay IPv6 & CGNAT IPv4.
+    pub fn list_dns_bindings(&self) -> Vec<DnsBinding> {
+        let suffix = self.settings.dns().suffix();
+        self.dns_aliases
+            .iter()
+            .filter_map(|(label, nid)| {
+                let peer = self.peers.get(nid)?;
+                Some(DnsBinding {
+                    label: label.clone(),
+                    fqdn: format!("{label}.{suffix}"),
+                    node_id: peer.node_id,
+                    overlay_ipv6: peer.overlay_ipv6,
+                    cgnat_ipv4: peer.cgnat_ipv4,
+                })
+            })
+            .collect()
+    }
+
+    /// Resolves a `*.mesh` hostname (explicit DNS binding, local node, peer primary hostname,
+    /// or peer short_id) to `(overlay_ipv6, cgnat_ipv4)`.
+    pub fn resolve_dns(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {
+        let trimmed = host_label.trim();
+        if trimmed.is_empty() || !trimmed.is_ascii() {
+            return None;
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        let suffix_dot = format!(".{}", self.settings.dns().suffix());
+        let suffix_dot_root = format!("{suffix_dot}.");
+        let without_suffix = lowered
+            .strip_suffix(&suffix_dot_root)
+            .or_else(|| lowered.strip_suffix(&suffix_dot))
+            .unwrap_or(&lowered);
+
+        if without_suffix.is_empty() || without_suffix.split('.').any(str::is_empty) {
+            return None;
+        }
+
+        // 1. Exact explicit custom DNS binding (supports single-label `api` and multi-label `db.staging`).
+        if let Some(&nid) = self.dns_aliases.get(without_suffix)
+            && let Some(peer) = self.peers.get(&nid)
+        {
+            return Some((peer.overlay_ipv6, peer.cgnat_ipv4));
+        }
+
+        // 2. Rightmost label lookup (never collapses `sub.host` into `subhost`).
+        let rightmost = match without_suffix.rsplit_once('.') {
+            Some((_, label)) => label,
+            None => without_suffix,
+        };
+        if rightmost.is_empty() {
+            return None;
+        }
+        if let Some(&nid) = self.dns_aliases.get(rightmost)
+            && let Some(peer) = self.peers.get(&nid)
+        {
+            return Some((peer.overlay_ipv6, peer.cgnat_ipv4));
+        }
+        let clean = sanitize_label(rightmost, &self.settings);
+        if clean.is_empty() {
+            return None;
+        }
+        if clean == self.local.name || clean == self.local.short_id {
+            return Some((self.local.overlay_ipv6, self.local.cgnat_ipv4));
+        }
+        if let Some(&nid) = self.name_to_node.get(&clean)
+            && let Some(peer) = self.peers.get(&nid)
+        {
+            return Some((peer.overlay_ipv6, peer.cgnat_ipv4));
+        }
+        self.peers
+            .values()
+            .find(|p| p.short_id == clean)
+            .map(|p| (p.overlay_ipv6, p.cgnat_ipv4))
     }
 
     pub fn active_exit_node(&self) -> Option<NodeId> {
@@ -995,7 +1234,11 @@ impl Router {
             .name_to_node
             .get(clean)
             .is_some_and(|&existing| existing != owner_id);
-        if collides_local || collides_other {
+        let collides_alias = self
+            .dns_aliases
+            .get(clean)
+            .is_some_and(|&existing| existing != owner_id);
+        if collides_local || collides_other || collides_alias {
             format!("{clean}-{short_id}")
         } else {
             clean.to_string()
@@ -1138,6 +1381,7 @@ impl Router {
         if self.name_to_node.get(&entry.name) == Some(&node_id) {
             self.name_to_node.remove(&entry.name);
         }
+        self.dns_aliases.retain(|_, nid| *nid != node_id);
         if self.active_exit_node == Some(node_id) {
             self.active_exit_node = None;
         }
@@ -1323,35 +1567,6 @@ fn is_routable_exit_dst(ip: IpAddr, plan: &AddressSpacePlan, settings: &VpnSetti
 
 impl DnsLookup for Router {
     fn lookup_mesh_host(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {
-        let trimmed = host_label.trim();
-        let suffix = format!(".{}", self.settings.dns().suffix());
-        let without_suffix = trimmed
-            .strip_suffix(&suffix)
-            .or_else(|| trimmed.strip_suffix(&suffix.to_ascii_uppercase()))
-            .unwrap_or(trimmed);
-        // Never collapse dotted subdomains (`sub.host`) into `subhost` via `sanitize_label`.
-        let rightmost = match without_suffix.rsplit_once('.') {
-            Some((_, label)) => label,
-            None => without_suffix,
-        };
-        if rightmost.is_empty() {
-            return None;
-        }
-        let clean = sanitize_label(rightmost, &self.settings);
-        if clean.is_empty() {
-            return None;
-        }
-        if clean == self.local.name || clean == self.local.short_id {
-            return Some((self.local.overlay_ipv6, self.local.cgnat_ipv4));
-        }
-        if let Some(&nid) = self.name_to_node.get(&clean)
-            && let Some(peer) = self.peers.get(&nid)
-        {
-            return Some((peer.overlay_ipv6, peer.cgnat_ipv4));
-        }
-        self.peers
-            .values()
-            .find(|p| p.short_id == clean)
-            .map(|p| (p.overlay_ipv6, p.cgnat_ipv4))
+        self.resolve_dns(host_label)
     }
 }

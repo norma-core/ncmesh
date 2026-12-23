@@ -172,26 +172,26 @@ pub(crate) fn wipe_slice(bytes: &mut [u8]) {
     }
 }
 
-struct ZeroizingArr<const N: usize>([u8; N]);
+pub(crate) struct ZeroizingArr<const N: usize>(pub(crate) [u8; N]);
 
 impl<const N: usize> ZeroizingArr<N> {
-    fn new(arr: [u8; N]) -> Self {
+    pub(crate) fn new(arr: [u8; N]) -> Self {
         Self(arr)
     }
 
-    fn zeroed() -> Self {
+    pub(crate) fn zeroed() -> Self {
         Self([0u8; N])
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
-    fn as_array(&self) -> &[u8; N] {
+    pub(crate) fn as_array(&self) -> &[u8; N] {
         &self.0
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.0
     }
 }
@@ -202,14 +202,14 @@ impl<const N: usize> Drop for ZeroizingArr<N> {
     }
 }
 
-struct ZeroizingVec(Vec<u8>);
+pub(crate) struct ZeroizingVec(pub(crate) Vec<u8>);
 
 impl ZeroizingVec {
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self(Vec::with_capacity(cap))
     }
 
-    fn from_vec(v: Vec<u8>) -> Self {
+    pub(crate) fn from_vec(v: Vec<u8>) -> Self {
         Self(v)
     }
 }
@@ -321,7 +321,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> ZeroizingAr
 }
 
 /// Applies RFC 8439 ChaCha20 keystream XOR in place starting at `initial_counter`.
-fn chacha20_xor_in_place(
+pub(crate) fn chacha20_xor_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],
     initial_counter: u32,
@@ -675,7 +675,7 @@ fn armor_decode(armored: &str, settings: &VpnSettings) -> Result<Vec<u8>, Backup
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PeerFileKind {
+pub(crate) enum PeerFileKind {
     Contact,
     Meta,
     Seq,
@@ -756,11 +756,24 @@ fn validate_peer_file_contents(
     Ok(())
 }
 
-struct DecodedPayload {
-    root_seed: ZeroizingArr<{ ncmesh::sys::MESH_SEED_SIZE }>,
-    node_id: NodeId,
-    desktop_state_tsv: Option<Vec<u8>>,
-    peer_files: BTreeMap<String, (NodeId, PeerFileKind, Vec<u8>)>,
+pub(crate) struct DecodedPayload {
+    pub(crate) root_seed: ZeroizingArr<{ ncmesh::sys::MESH_SEED_SIZE }>,
+    pub(crate) node_id: NodeId,
+    pub(crate) desktop_state_tsv: Option<Vec<u8>>,
+    pub(crate) peer_files: BTreeMap<String, (NodeId, PeerFileKind, Vec<u8>)>,
+}
+
+/// Verifies, decrypts, and decodes an ASCII-armored `.ncmesh-id` backup purely in memory
+/// without touching disk.
+pub(crate) fn decode_armored_backup(
+    armored_backup: &str,
+    passphrase: &str,
+    settings: &VpnSettings,
+) -> Result<DecodedPayload, BackupError> {
+    validate_passphrase(passphrase, settings)?;
+    let envelope = armor_decode(armored_backup, settings)?;
+    let plaintext = open_envelope(&envelope, passphrase.as_bytes(), settings)?;
+    decode_plaintext_payload(&plaintext.0, settings)
 }
 
 fn encode_plaintext_payload(
@@ -984,7 +997,7 @@ fn validate_passphrase(passphrase: &str, settings: &VpnSettings) -> Result<(), B
     Ok(())
 }
 
-fn ensure_private_dir(dir: &Path, settings: &VpnSettings) -> Result<(), BackupError> {
+pub(crate) fn ensure_private_dir(dir: &Path, settings: &VpnSettings) -> Result<(), BackupError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1010,7 +1023,10 @@ fn ensure_private_dir(dir: &Path, settings: &VpnSettings) -> Result<(), BackupEr
     }
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackupError> {
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BackupError> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             BackupError::NotFound(format!("file not found: {}", path.display()))
@@ -1078,7 +1094,7 @@ fn read_root_seed(
     Ok(seed)
 }
 
-fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let dir_file = File::open(dir)?;
@@ -1091,7 +1107,7 @@ fn sync_parent_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn atomic_write_private_file(
+pub(crate) fn atomic_write_private_file(
     path: &Path,
     data: &[u8],
     settings: &VpnSettings,
@@ -1149,7 +1165,10 @@ fn atomic_write_private_file(
     write_res.map_err(BackupError::Io)
 }
 
-fn acquire_store_lock(state_dir: &Path, settings: &VpnSettings) -> Result<File, BackupError> {
+pub(crate) fn acquire_store_lock(
+    state_dir: &Path,
+    settings: &VpnSettings,
+) -> Result<File, BackupError> {
     let lock_path = state_dir.join(settings.identity_backup().store_lock_filename());
     if let Ok(meta) = fs::symlink_metadata(&lock_path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())

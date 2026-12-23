@@ -180,6 +180,30 @@ pub fn encode_tunnel_list(tunnels: &[TunnelSummary]) -> String {
     out
 }
 
+/// Encodes `{"ok":true,"dns_bindings":[...]}` JSON response.
+pub fn encode_dns_bindings_list(bindings: &[ncmesh_vpn_core::DnsBinding]) -> String {
+    let mut out = String::with_capacity(192 * bindings.len().max(1));
+    out.push_str(r#"{"ok":true,"dns_bindings":["#);
+    for (i, b) in bindings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let fields = [
+            ("label", JsonValue::String(b.label.clone())),
+            ("fqdn", JsonValue::String(b.fqdn.clone())),
+            ("node_id", JsonValue::String(b.node_id.to_string())),
+            (
+                "overlay_ipv6",
+                JsonValue::String(b.overlay_ipv6.to_string()),
+            ),
+            ("cgnat_ipv4", JsonValue::String(b.cgnat_ipv4.to_string())),
+        ];
+        out.push_str(&encode_object(&fields));
+    }
+    out.push_str("]}");
+    out
+}
+
 pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -655,5 +679,54 @@ mod tests {
         assert!(json.contains(r#""ifindex":5"#));
         assert!(json.contains(r#""exit_server":true"#));
         assert!(json.contains(r#""ephemeral":true"#));
+    }
+
+    #[test]
+    fn encodes_and_parses_dns_binding_ipc_messages() {
+        let req_raw = encode_object(&[
+            ("action", JsonValue::String("bind_dns_name".to_string())),
+            ("label", JsonValue::String("api.staging".to_string())),
+            ("peer_id", JsonValue::String("peer-1".to_string())),
+        ]);
+        let req = IpcRequest::parse(&req_raw).expect("valid bind_dns_name request");
+        assert_eq!(req.action, "bind_dns_name");
+        assert_eq!(req.get_str("label"), Some("api.staging"));
+        assert_eq!(req.get_str("peer_id"), Some("peer-1"));
+
+        let unbind_raw = encode_object(&[
+            ("action", JsonValue::String("unbind_dns_name".to_string())),
+            ("label", JsonValue::String("api.staging".to_string())),
+        ]);
+        let unbind_req = IpcRequest::parse(&unbind_raw).expect("valid unbind_dns_name request");
+        assert_eq!(unbind_req.action, "unbind_dns_name");
+        assert_eq!(unbind_req.get_str("label"), Some("api.staging"));
+
+        let list_raw =
+            encode_object(&[("action", JsonValue::String("list_dns_bindings".to_string()))]);
+        let list_req = IpcRequest::parse(&list_raw).expect("valid list_dns_bindings request");
+        assert_eq!(list_req.action, "list_dns_bindings");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ncmesh_vpn_core::VpnConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+        cfg.use_default_relays = false;
+        let engine = ncmesh_vpn_core::VpnEngine::new(cfg).expect("engine");
+        let node_id = engine.local_identity().expect("local identity").node_id;
+        let node_id_str = node_id.to_string();
+
+        let binding = ncmesh_vpn_core::DnsBinding {
+            label: "api.staging".to_string(),
+            fqdn: "api.staging.mesh".to_string(),
+            node_id,
+            overlay_ipv6: "fd00:abab::2".parse().unwrap(),
+            cgnat_ipv4: "100.64.10.2".parse().unwrap(),
+        };
+        let list_json = encode_dns_bindings_list(&[binding]);
+        assert!(list_json.contains(r#""ok":true"#));
+        assert!(list_json.contains(r#""dns_bindings":["#));
+        assert!(list_json.contains(r#""label":"api.staging""#));
+        assert!(list_json.contains(r#""fqdn":"api.staging.mesh""#));
+        assert!(list_json.contains(&format!(r#""node_id":"{node_id_str}""#)));
+        assert!(list_json.contains(r#""overlay_ipv6":"fd00:abab::2""#));
+        assert!(list_json.contains(r#""cgnat_ipv4":"100.64.10.2""#));
     }
 }

@@ -210,6 +210,28 @@ int32_t ncmesh_vpn_rename_peer(
 );
 
 /*
+ * Binds a custom *.mesh DNS name (e.g. "api" or "db.staging", optional ".mesh" suffix)
+ * to a paired peer (by NodeId hex/b64url, short_id, or primary name).
+ * Answers split-DNS queries immediately without restart and persists atomically.
+ * Replaces an existing alias with the same label; rejects collisions with local or
+ * another peer's primary hostname.
+ */
+int32_t ncmesh_vpn_bind_dns_name(
+    NcmeshVpnHandle *handle,
+    const char *label,
+    const char *peer_id_or_name
+);
+
+/*
+ * Removes a custom *.mesh DNS name binding (optional ".mesh" suffix) immediately
+ * without restart and persists atomically. Returns NCMESH_VPN_ERR_NOT_FOUND if unbound.
+ */
+int32_t ncmesh_vpn_unbind_dns_name(
+    NcmeshVpnHandle *handle,
+    const char *label
+);
+
+/*
  * Unpairs and removes a peer (by NodeId, short_id, or name).
  * Closes active session, removes routing/metadata, deletes only <peer>.contact and <peer>.meta
  * (preserving .seq/.floor anti-replay files), and restarts MeshService if running.

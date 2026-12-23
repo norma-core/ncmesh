@@ -27,8 +27,8 @@ use crate::dns::{apply_split_dns, revert_split_dns};
 use crate::ephemeral::EphemeralStateDir;
 use crate::exit_nat::{ExitNatHandle, ExitNatSpec};
 use crate::ipc::{
-    IpcRequest, JsonValue, TunnelSummary, encode_error, encode_object, encode_ok,
-    encode_tunnel_list,
+    IpcRequest, JsonValue, TunnelSummary, encode_dns_bindings_list, encode_error, encode_object,
+    encode_ok, encode_tunnel_list,
 };
 use crate::netlink::{NetlinkClient, NetlinkPathMonitor};
 use crate::netlink_wire::DefaultGateways;
@@ -475,6 +475,38 @@ impl DaemonManager {
                     Ok(_) => encode_ok(),
                     Err(err) => encode_error(&err.to_string()),
                 }
+            }
+            "bind_dns_name" => {
+                let label = req.get_str("label").unwrap_or("");
+                let peer_id = req.get_str("peer_id").unwrap_or("");
+                match engine.bind_dns_name(label, peer_id) {
+                    Ok(binding) => encode_object(&[
+                        ("ok", JsonValue::Bool(true)),
+                        ("label", JsonValue::String(binding.label)),
+                        ("fqdn", JsonValue::String(binding.fqdn)),
+                        ("node_id", JsonValue::String(binding.node_id.to_string())),
+                        (
+                            "overlay_ipv6",
+                            JsonValue::String(binding.overlay_ipv6.to_string()),
+                        ),
+                        (
+                            "cgnat_ipv4",
+                            JsonValue::String(binding.cgnat_ipv4.to_string()),
+                        ),
+                    ]),
+                    Err(err) => encode_error(&err.to_string()),
+                }
+            }
+            "unbind_dns_name" => {
+                let label = req.get_str("label").unwrap_or("");
+                match engine.unbind_dns_name(label) {
+                    Ok(()) => encode_ok(),
+                    Err(err) => encode_error(&err.to_string()),
+                }
+            }
+            "list_dns_bindings" => {
+                let bindings = engine.list_dns_bindings();
+                encode_dns_bindings_list(&bindings)
             }
             "remove_peer" => {
                 let peer_id = req.get_str("peer_id").unwrap_or("");

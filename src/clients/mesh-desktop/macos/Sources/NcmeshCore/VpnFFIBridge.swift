@@ -27,6 +27,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
     public let local: LocalNodeSnapshot
     public let metrics: MetricsSnapshot
     public let peers: [PeerSnapshot]
+    public let dnsBindings: [DnsBindingSnapshot]
     public let relays: [RelaySnapshot]
     public let events: [EventSnapshot]
     public let underlayExcludedIps: [String]
@@ -37,7 +38,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         case overlayIpv6Dns, cgnatIpv4Dns, overlayIpv6Shifted, overlayIpv6ShiftReason
         case cgnatIpv4Shifted, cgnatIpv4ShiftReason
         case addressSpaceProbeSource, addressSpaceConflicts
-        case local, metrics, peers, relays, events, underlayExcludedIps
+        case local, metrics, peers, dnsBindings, relays, events, underlayExcludedIps
     }
 
     public init(from decoder: Decoder) throws {
@@ -64,6 +65,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         local = try c.decode(LocalNodeSnapshot.self, forKey: .local)
         metrics = try c.decode(MetricsSnapshot.self, forKey: .metrics)
         peers = try c.decodeIfPresent([PeerSnapshot].self, forKey: .peers) ?? []
+        dnsBindings = try c.decodeIfPresent([DnsBindingSnapshot].self, forKey: .dnsBindings) ?? []
         relays = try c.decodeIfPresent([RelaySnapshot].self, forKey: .relays) ?? []
         events = try c.decodeIfPresent([EventSnapshot].self, forKey: .events) ?? []
         underlayExcludedIps = try c.decodeIfPresent([String].self, forKey: .underlayExcludedIps) ?? []
@@ -326,6 +328,14 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         public let tone: String
         public let title: String
         public let detail: String
+    }
+
+    public struct DnsBindingSnapshot: Decodable, Equatable, Sendable {
+        public let label: String
+        public let fqdn: String
+        public let nodeId: String
+        public let overlayIpv6: String
+        public let cgnatIpv4: String
     }
 }
 
@@ -757,6 +767,26 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
                 }
             }
             try checkStatus(code, operation: "ncmesh_vpn_rename_peer")
+        }
+    }
+
+    public func bindDnsName(label: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = label.withCString { labelPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_bind_dns_name(h, labelPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_bind_dns_name")
+        }
+    }
+
+    public func unbindDnsName(label: String) throws {
+        try withHandle { h in
+            let code = label.withCString { labelPtr in
+                ncmesh_vpn_unbind_dns_name(h, labelPtr)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_unbind_dns_name")
         }
     }
 

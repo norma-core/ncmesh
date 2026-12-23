@@ -361,17 +361,19 @@ pub fn maybe_answer_mesh_dns<L: DnsLookup>(
 
     let dns_reply = match qname_lower.strip_suffix(&suffix_dot) {
         Some(host_part) if !host_part.is_empty() => {
-            // If `host_part` contains `.` (e.g. `sub.host` from `sub.host.mesh`), resolve
-            // strictly by the rightmost label (`host`) so `sanitize_label` never strips `.`
-            // and falsely matches a peer named `subhost`.
-            let lookup_label = match host_part.rsplit_once('.') {
-                Some((_, rightmost)) => rightmost,
-                None => host_part,
-            };
-            let resolved = if lookup_label.is_empty() {
+            // Try exact full `host_part` first (supports explicit multi-label bindings like
+            // `db.staging` -> `db.staging.mesh`), then fall back to the rightmost label if
+            // `host_part` contains `.` (so `sub.host.mesh` resolves to `host` without ever
+            // collapsing `sub.host` into `subhost`).
+            let resolved = if host_part.split('.').any(str::is_empty) {
                 None
             } else {
-                lookup.lookup_mesh_host(lookup_label)
+                lookup.lookup_mesh_host(host_part).or_else(|| {
+                    host_part
+                        .rsplit_once('.')
+                        .and_then(|(_, rightmost)| (!rightmost.is_empty()).then_some(rightmost))
+                        .and_then(|rightmost| lookup.lookup_mesh_host(rightmost))
+                })
             };
             build_dns_response(
                 dns_payload,

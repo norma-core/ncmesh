@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use ncmesh::NodeId;
 use ncmesh::dns::Hosts;
 
-use crate::router::sanitize_label;
+use crate::router::{sanitize_label, validate_dns_binding_label};
 use crate::settings::VpnSettings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,12 @@ pub struct PersistedPeer {
     pub is_active_exit: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedDnsAlias {
+    pub label: String,
+    pub node_id: NodeId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistedDesktopState {
     pub relay_only: Option<bool>,
@@ -46,6 +52,7 @@ pub struct PersistedDesktopState {
     pub custom_relays: Vec<PersistedRelay>,
     pub removed_default_relays: Vec<PersistedRelay>,
     pub peers: Vec<PersistedPeer>,
+    pub dns_aliases: Vec<PersistedDnsAlias>,
 }
 
 /// Returns the canonical path of the persisted desktop metadata file.
@@ -306,6 +313,20 @@ fn serialize_tsv(state: &PersistedDesktopState, settings: &VpnSettings) -> io::R
         );
     }
 
+    let max_aliases = settings.dns().max_dns_bindings();
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    for alias in state.dns_aliases.iter().take(max_aliases) {
+        if alias.node_id == NodeId::ZERO {
+            continue;
+        }
+        let Ok(clean_label) = validate_dns_binding_label(&alias.label, settings) else {
+            continue;
+        };
+        if is_safe_tsv_token(&clean_label) && seen_aliases.insert(clean_label.clone()) {
+            let _ = writeln!(out, "dns_alias\t{clean_label}\t{}", alias.node_id);
+        }
+    }
+
     Ok(out)
 }
 
@@ -333,6 +354,8 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
     let mut seen_custom: HashSet<(bool, String)> = HashSet::new();
     let mut seen_removed: HashSet<(bool, String)> = HashSet::new();
     let mut seen_peers: HashSet<NodeId> = HashSet::new();
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    let max_aliases = settings.dns().max_dns_bindings();
     let mut has_active_exit = false;
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -413,6 +436,21 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
                     can_exit,
                     is_active_exit,
                 });
+            }
+            ["dns_alias", raw_label, node_id_str] => {
+                if state.dns_aliases.len() >= max_aliases {
+                    continue;
+                }
+                let Ok(label) = validate_dns_binding_label(raw_label, settings) else {
+                    continue;
+                };
+                let Ok(node_id) = NodeId::from_b64url_or_hex(node_id_str.trim()) else {
+                    continue;
+                };
+                if node_id == NodeId::ZERO || !seen_aliases.insert(label.clone()) {
+                    continue;
+                }
+                state.dns_aliases.push(PersistedDnsAlias { label, node_id });
             }
             _ => {}
         }

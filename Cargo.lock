@@ -2488,6 +2488,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ncmesh-mcp"
+version = "0.3.1"
+dependencies = [
+ "clap",
+ "env_logger",
+ "libc",
+ "log",
+ "ncmesh",
+ "ncmesh-vpn-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ncmesh-python"
 version = "0.3.1"
 dependencies = [

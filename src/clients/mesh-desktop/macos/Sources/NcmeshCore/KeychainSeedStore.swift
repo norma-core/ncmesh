@@ -116,8 +116,17 @@ public enum KeychainSeedPosture: Equatable, Sendable {
     }
 }
 
-/// Synchronizes `<seedDir>/.crypto_seed` with the local macOS Keychain (`ThisDeviceOnly`)
-/// and excludes the state/seed directories from Time Machine backups.
+/// Single-master-key macOS Keychain store (`ThisDeviceOnly`, non-synchronizable).
+///
+/// **Single-Master-Key Invariant:**
+/// - macOS Keychain stores **ONLY ONE item** — the local 32-byte master seed
+///   (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false`).
+/// - Seamlessly recognizes and reuses the existing `"root-crypto-seed"` Keychain account
+///   (`settings.masterKeychainAccountName()`) so installed `ncmesh.app` users keep their exact
+///   `NodeId` with zero migration pain.
+/// - Derived child local identities (`HMAC-SHA-384`) and wrapped external `.ncmesh-id` backups
+///   derive/unwrap from this single master seed and **NEVER** create per-identity Keychain entries.
+/// - Excludes state/seed directories from Time Machine backups.
 public final class KeychainSeedStore: Sendable {
     private let settings: NcmeshSettings
     private let backend: any KeychainSeedBackend
@@ -130,6 +139,16 @@ public final class KeychainSeedStore: Sendable {
         self.backend = backend
     }
 
+    /// Canonical Keychain service for the single local master seed.
+    public var masterServiceName: String {
+        settings.masterKeychainServiceName()
+    }
+
+    /// Canonical Keychain account for the single local master seed (defaults to `"root-crypto-seed"`).
+    public var masterAccountName: String {
+        settings.masterKeychainAccountName()
+    }
+
     /// Marks `url` as excluded from Time Machine / iCloud device backups (`isExcludedFromBackup = true`).
     public static func excludeDirectoryFromBackup(_ url: URL) {
         var mutableURL = url
@@ -138,21 +157,48 @@ public final class KeychainSeedStore: Sendable {
         try? mutableURL.setResourceValues(values)
     }
 
-    /// Synchronizes `.crypto_seed` between `seedDir` (or `stateDir`) and the local macOS Keychain.
+    /// Creates a child local identity directory with `0700` permissions and Time Machine exclusion.
     ///
-    /// - If Keychain holds a valid 32-byte seed and disk does not, hydrates `0600` `.crypto_seed`
-    ///   before `ncmesh-vpn-core` opens `DurableStore`.
-    /// - If disk holds a valid 32-byte seed and Keychain does not, seals it into Keychain
+    /// **Single-master-key invariant:** Child local identities derive from or are wrapped under
+    /// the single local master seed — preparing a child identity directory NEVER reads or writes
+    /// a per-identity Keychain item.
+    public func prepareChildIdentityDirectory(_ directory: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? fm.setAttributes(
+            [.posixPermissions: settings.bundle.seedDirectoryPosixPermissions],
+            ofItemAtPath: directory.path
+        )
+        Self.excludeDirectoryFromBackup(directory)
+    }
+
+    /// Reads the single local master seed from macOS Keychain (`ThisDeviceOnly`, non-synchronizable).
+    ///
+    /// **Single-master-key-only:** Always accesses ONLY the single canonical master account
+    /// (`masterAccountName`, defaulting to `"root-crypto-seed"` for seamless backward compatibility
+    /// with existing `ncmesh.app` installations). Never accesses or creates per-identity entries.
+    public func readMasterSeed() -> KeychainReadOutcome {
+        backend.readSeed(service: masterServiceName, account: masterAccountName)
+    }
+
+    /// Synchronizes ONLY the single local master `<seedDir>/.crypto_seed` with the single macOS
+    /// Keychain entry (`masterAccountName`, reusing `"root-crypto-seed"` seamlessly).
+    ///
+    /// **Single-master-key-only:**
+    /// - NEVER creates per-identity Keychain entries for derived or imported child identities.
+    /// - If Keychain holds a valid 32-byte master seed and disk does not, hydrates `0600`
+    ///   `.crypto_seed` before `ncmesh-vpn-core` opens `DurableStore`.
+    /// - If disk holds a valid 32-byte master seed and Keychain does not, seals it into Keychain
     ///   (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, non-synchronizable).
     /// - Only returns `.protectedInKeychain` when Keychain storage is actually verified.
-    public func syncSeed(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
+    public func syncMasterSeed(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
         let effectiveSeedDir = seedDir ?? stateDir
         Self.excludeDirectoryFromBackup(stateDir)
         Self.excludeDirectoryFromBackup(effectiveSeedDir)
 
         let sec = settings.identitySecurity
         let diskSeed = readRegularSeed(in: effectiveSeedDir)
-        let kcOutcome = backend.readSeed(service: sec.keychainServiceName, account: sec.keychainAccountName)
+        let kcOutcome = readMasterSeed()
 
         switch kcOutcome {
         case let .found(kcSeed) where kcSeed.count == sec.seedByteLength:
@@ -167,19 +213,19 @@ public final class KeychainSeedStore: Sendable {
             if diskSeed == kcSeed {
                 return .protectedInKeychain
             }
-            // Disk holds a newer or explicitly replaced seed — sync Keychain to match disk.
-            return persistSeedToKeychain(diskSeed!)
+            // Disk holds a newer or explicitly replaced master seed — sync Keychain to match disk.
+            return persistMasterSeedToKeychain(diskSeed!)
 
         case .found:
-            // Unexpected length in Keychain — replace if disk has a valid seed.
+            // Unexpected length in Keychain — replace if disk has a valid master seed.
             if let diskSeed {
-                return persistSeedToKeychain(diskSeed)
+                return persistMasterSeedToKeychain(diskSeed)
             }
             return .diskOnlyFallback(reason: "Keychain seed length mismatch")
 
         case .notFound:
             if let diskSeed {
-                return persistSeedToKeychain(diskSeed)
+                return persistMasterSeedToKeychain(diskSeed)
             }
             return .diskOnlyFallback(reason: "Identity seed not generated yet")
 
@@ -188,9 +234,16 @@ public final class KeychainSeedStore: Sendable {
         }
     }
 
-    /// Saves the current `<seedDir>/.crypto_seed` directly into Keychain after an explicit
-    /// user import or identity generation.
-    public func saveDiskSeedToKeychain(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
+    /// Backward-compatible alias for `syncMasterSeed(stateDir:seedDir:)`.
+    public func syncSeed(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
+        syncMasterSeed(stateDir: stateDir, seedDir: seedDir)
+    }
+
+    /// Saves the single local master `<seedDir>/.crypto_seed` directly into the single master
+    /// Keychain entry (`masterAccountName`) after explicit user import or initial generation.
+    ///
+    /// **Single-master-key-only:** Never writes a second account key.
+    public func saveMasterSeedToKeychain(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
         let effectiveSeedDir = seedDir ?? stateDir
         Self.excludeDirectoryFromBackup(stateDir)
         Self.excludeDirectoryFromBackup(effectiveSeedDir)
@@ -198,14 +251,22 @@ public final class KeychainSeedStore: Sendable {
         guard let diskSeed = readRegularSeed(in: effectiveSeedDir) else {
             return .diskOnlyFallback(reason: "No 32-byte .crypto_seed on disk")
         }
-        return persistSeedToKeychain(diskSeed)
+        return persistMasterSeedToKeychain(diskSeed)
     }
 
-    // MARK: - Private Helpers
+    /// Backward-compatible alias for `saveMasterSeedToKeychain(stateDir:seedDir:)`.
+    public func saveDiskSeedToKeychain(stateDir: URL, seedDir: URL? = nil) -> KeychainSeedPosture {
+        saveMasterSeedToKeychain(stateDir: stateDir, seedDir: seedDir)
+    }
 
-    private func persistSeedToKeychain(_ seed: Data) -> KeychainSeedPosture {
+    // MARK: - Private Single-Account Keychain Chokepoint & File Helpers
+
+    private func persistMasterSeedToKeychain(_ seed: Data) -> KeychainSeedPosture {
         let sec = settings.identitySecurity
-        switch backend.writeSeed(seed, service: sec.keychainServiceName, account: sec.keychainAccountName) {
+        guard seed.count == sec.seedByteLength else {
+            return .diskOnlyFallback(reason: "Master seed length mismatch")
+        }
+        switch backend.writeSeed(seed, service: masterServiceName, account: masterAccountName) {
         case .saved:
             return .protectedInKeychain
         case let .unavailable(status):
@@ -238,6 +299,11 @@ public final class KeychainSeedStore: Sendable {
             ofItemAtPath: directory.path
         )
         let target = directory.appendingPathComponent(sec.seedFilename)
+        if let existingAttrs = try? fm.attributesOfItem(atPath: target.path),
+           let fileType = existingAttrs[.type] as? FileAttributeType,
+           fileType == .typeSymbolicLink {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         let tmp = directory.appendingPathComponent(".crypto_seed.\(UUID().uuidString).tmp")
         do {
             try seed.write(to: tmp, options: [])

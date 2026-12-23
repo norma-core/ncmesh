@@ -51,6 +51,8 @@ private final class RecordingBackend: VpnEngineBackend, @unchecked Sendable {
     func restoreDefaultRelays() throws { try record("restoreDefaultRelays") }
     func reprobePeer(peerNodeIdHex: String) throws { try record("reprobePeer(\(peerNodeIdHex))") }
     func renamePeer(peerNodeIdHex: String, newName: String) throws { try record("renamePeer(\(peerNodeIdHex),\(newName))") }
+    func bindDnsName(label: String, peerNodeIdHex: String) throws { try record("bindDnsName(\(label),\(peerNodeIdHex))") }
+    func unbindDnsName(label: String) throws { try record("unbindDnsName(\(label))") }
     func removePeer(peerNodeIdHex: String) throws { try record("removePeer(\(peerNodeIdHex))") }
     func pingPeer(peerNodeIdHex: String) throws { try record("pingPeer(\(peerNodeIdHex))") }
     func notifyWake() throws { try record("notifyWake") }
@@ -112,7 +114,8 @@ private func makeStubSnapshotJson(
     cgnatIpv4Shifted: Bool = false,
     cgnatIpv4ShiftReasonJson: String = "null",
     addressSpaceProbeSourceJson: String = "null",
-    addressSpaceConflictsJson: String = "[]"
+    addressSpaceConflictsJson: String = "[]",
+    dnsBindingsJson: String = "[]"
 ) -> String {
     let exitJson = exitNodeId.map { "\"\($0)\"" } ?? "null"
     return """
@@ -194,6 +197,7 @@ private func makeStubSnapshotJson(
           "note": "Direct"
         }
       ],
+      "dns_bindings": \(dnsBindingsJson),
       "relays": [
         {
           "addr": "mesh.normacore.dev:443",
@@ -2933,5 +2937,251 @@ struct SysxHardeningTests {
         #expect(imported.ok)
         #expect(imported.restoredDesktopState)
         #expect(!imported.sameIdentity)
+    }
+
+    @Test("KeychainSeedStore enforces single-master-key invariant across multiple local identities and reuses legacy root-crypto-seed")
+    func keychainSeedStoreSingleMasterKeyInvariantAndBackwardCompat() throws {
+        final class AuditingKeychain: KeychainSeedBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String: Data] = [:]
+            private var readLog: [(service: String, account: String)] = []
+            private var writeLog: [(service: String, account: String)] = []
+            private var deleteLog: [(service: String, account: String)] = []
+
+            init(preseeded: [(service: String, account: String, data: Data)] = []) {
+                for entry in preseeded {
+                    storage["\(entry.service)::\(entry.account)"] = entry.data
+                }
+            }
+
+            func readSeed(service: String, account: String) -> KeychainReadOutcome {
+                lock.withLock {
+                    readLog.append((service, account))
+                    if let data = storage["\(service)::\(account)"] {
+                        return .found(data)
+                    }
+                    return .notFound
+                }
+            }
+
+            func writeSeed(_ seed: Data, service: String, account: String) -> KeychainWriteOutcome {
+                lock.withLock {
+                    writeLog.append((service, account))
+                    storage["\(service)::\(account)"] = seed
+                    return .saved
+                }
+            }
+
+            @discardableResult
+            func deleteSeed(service: String, account: String) -> Bool {
+                lock.withLock {
+                    deleteLog.append((service, account))
+                    storage.removeValue(forKey: "\(service)::\(account)")
+                    return true
+                }
+            }
+
+            var storedKeys: Set<String> { lock.withLock { Set(storage.keys) } }
+            var uniqueReadAccounts: Set<String> { lock.withLock { Set(readLog.map(\.account)) } }
+            var uniqueWrittenAccounts: Set<String> { lock.withLock { Set(writeLog.map(\.account)) } }
+            var uniqueServices: Set<String> {
+                lock.withLock { Set(readLog.map(\.service) + writeLog.map(\.service)) }
+            }
+            var deleteCount: Int { lock.withLock { deleteLog.count } }
+        }
+
+        let settings = NcmeshSettings.standard
+        #expect(settings.identitySecurity.maxKeychainSeedItems == 1)
+        #expect(settings.masterKeychainAccountName() == "root-crypto-seed")
+        #expect(settings.masterKeychainServiceName() == "net.normacore.ncmesh.desktop.seed")
+
+        // Simulate an existing installed ncmesh.app user with a legacy "root-crypto-seed" entry.
+        let legacyMasterSeed = Data((0..<32).map { UInt8(($0 &* 7) ^ 0xa3) })
+        let keychain = AuditingKeychain(preseeded: [(
+            service: settings.masterKeychainServiceName(),
+            account: "root-crypto-seed",
+            data: legacyMasterSeed
+        )])
+        let store = KeychainSeedStore(settings: settings, backend: keychain)
+        #expect(store.masterAccountName == "root-crypto-seed")
+        #expect(store.masterServiceName == "net.normacore.ncmesh.desktop.seed")
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-single-master-kc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        // 1. Direct readMasterSeed() seamlessly returns the existing legacy "root-crypto-seed".
+        #expect(store.readMasterSeed() == .found(legacyMasterSeed))
+
+        // 2. syncMasterSeed hydrates the exact legacy seed to disk (0600) so NodeId stays unchanged.
+        let posture = store.syncMasterSeed(stateDir: tempRoot)
+        #expect(posture == .protectedInKeychain)
+        let hydratedFile = tempRoot.appendingPathComponent(".crypto_seed")
+        #expect(try Data(contentsOf: hydratedFile) == legacyMasterSeed)
+
+        // Verify live Rust FFI opens the exact hydrated identity with zero migration pain.
+        let bridgeA = try VpnFFIBridge(
+            settings: settings,
+            stateDir: tempRoot,
+            listenAddr: "127.0.0.1:0",
+            useDefaultRelays: false
+        )
+        let snapA = try VpnSnapshotDecoder.decode(try bridgeA.snapshotJson())
+        bridgeA.shutdown()
+
+        // 3. Hydrate/manage multiple local child identities (derived & imported slots).
+        //    None of these may ever read or write a second Keychain account key.
+        let identitiesRoot = tempRoot.appendingPathComponent("identities", isDirectory: true)
+        for childName in ["agent-alpha", "agent-beta", "imported-workstation"] {
+            let childDir = identitiesRoot.appendingPathComponent(childName, isDirectory: true)
+            try store.prepareChildIdentityDirectory(childDir)
+
+            let childVals = try childDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            #expect(childVals.isExcludedFromBackup == true)
+            let childPerms = (try FileManager.default.attributesOfItem(atPath: childDir.path)[.posixPermissions] as? NSNumber)?.intValue
+            #expect(childPerms == 0o700)
+
+            // Hydrating child identity reads only the single master seed; never writes per-identity Keychain items.
+            #expect(store.readMasterSeed() == .found(legacyMasterSeed))
+            #expect(store.syncMasterSeed(stateDir: tempRoot) == .protectedInKeychain)
+        }
+
+        // Re-verify primary NodeId remained identical after multi-identity hydration cycles.
+        let bridgeB = try VpnFFIBridge(
+            settings: settings,
+            stateDir: tempRoot,
+            listenAddr: "127.0.0.1:0",
+            useDefaultRelays: false
+        )
+        let snapB = try VpnSnapshotDecoder.decode(try bridgeB.snapshotJson())
+        bridgeB.shutdown()
+        #expect(snapB.local.nodeId == snapA.local.nodeId)
+
+        // Even after explicitly re-saving the master seed, ONLY ONE Keychain account is ever touched.
+        let savePosture = store.saveMasterSeedToKeychain(stateDir: tempRoot)
+        #expect(savePosture == .protectedInKeychain)
+
+        #expect(keychain.storedKeys == ["net.normacore.ncmesh.desktop.seed::root-crypto-seed"])
+        #expect(keychain.uniqueReadAccounts == ["root-crypto-seed"])
+        #expect(keychain.uniqueWrittenAccounts == ["root-crypto-seed"])
+        #expect(keychain.uniqueServices == ["net.normacore.ncmesh.desktop.seed"])
+        #expect(keychain.deleteCount == 0)
+    }
+
+    @Test("SnapshotMapper decodes dns_bindings and VpnStore forwards bind/unbind through LiveEngineActor")
+    @MainActor
+    func dnsBindingsSnapshotMappingAndStoreForwarding() async throws {
+        let peerHex = String(repeating: "ab", count: 48)
+        let bindingsJson = """
+        [
+          {
+            "label": "api.staging",
+            "fqdn": "api.staging.mesh",
+            "node_id": "\(peerHex)",
+            "overlay_ipv6": "fd00:abab::2",
+            "cgnat_ipv4": "100.64.10.2"
+          }
+        ]
+        """
+        let snapJson = makeStubSnapshotJson(peerHex: peerHex, dnsBindingsJson: bindingsJson)
+        let decoded = try VpnSnapshotDecoder.decode(snapJson)
+        #expect(decoded.dnsBindings.count == 1)
+        #expect(decoded.dnsBindings[0].label == "api.staging")
+        #expect(decoded.dnsBindings[0].fqdn == "api.staging.mesh")
+        #expect(decoded.dnsBindings[0].nodeId == peerHex)
+
+        let mapped = SnapshotMapper.map(decoded)
+        #expect(mapped.dnsBindings.count == 1)
+        #expect(mapped.dnsBindings[0].id == "api.staging")
+        #expect(mapped.dnsBindings[0].overlayIpv6 == "fd00:abab::2")
+        #expect(mapped.dnsBindings[0].cgnatIpv4 == "100.64.10.2")
+
+        let backend = RecordingBackend(snapshotJson: snapJson)
+        let store = VpnStore(
+            settings: .standard,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { _ in backend },
+            autoDetectSystemExtension: false
+        )
+        await store.waitForPendingOperations()
+        #expect(store.dnsBindings.count == 1)
+        #expect(store.dnsBindings[0].fqdn == "api.staging.mesh")
+
+        store.bindDnsName(label: "db.prod", peerId: peerHex)
+        await store.waitForPendingOperations()
+        #expect(backend.operations.contains("bindDnsName(db.prod,\(peerHex))"))
+
+        store.unbindDnsName(label: "api.staging")
+        await store.waitForPendingOperations()
+        #expect(backend.operations.contains("unbindDnsName(api.staging)"))
+
+        await store.shutdownAsync()
+    }
+
+    @Test("VpnFFIBridge live Rust FFI round-trip for bindDnsName, snapshot dns_bindings, and unbindDnsName")
+    func vpnFfiBridgeLiveDnsBindingsRoundtrip() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-dns-ffi-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dirA = tempRoot.appendingPathComponent("node-a", isDirectory: true)
+        let bridgeA = try VpnFFIBridge(
+            settings: .standard,
+            stateDir: dirA,
+            nodeName: "mac-a",
+            listenAddr: "127.0.0.1:0",
+            useDefaultRelays: false
+        )
+        defer { bridgeA.shutdown() }
+
+        let peerBNodeId = String(repeating: "ab", count: 48)
+        let shareUriB = "ncmesh://\(peerBNodeId)#db-box"
+
+        try bridgeA.pairUri(shareUriB)
+
+        // Initially no custom DNS bindings.
+        let initialSnap = try VpnSnapshotDecoder.decode(try bridgeA.snapshotJson())
+        #expect(initialSnap.dnsBindings.isEmpty)
+
+        // Bind custom *.mesh alias via live Rust FFI and verify snapshot decoding.
+        try bridgeA.bindDnsName(label: "api.staging", peerNodeIdHex: peerBNodeId)
+        let boundSnap = try VpnSnapshotDecoder.decode(try bridgeA.snapshotJson())
+        #expect(boundSnap.dnsBindings.count == 1)
+        let binding = try #require(boundSnap.dnsBindings.first)
+        #expect(binding.label == "api.staging")
+        #expect(binding.fqdn == "api.staging.mesh")
+        #expect(binding.nodeId == peerBNodeId)
+        #expect(!binding.overlayIpv6.isEmpty)
+        #expect(!binding.cgnatIpv4.isEmpty)
+
+        // Bind a second alias with explicit ".mesh" suffix (normalized by vpn-core).
+        try bridgeA.bindDnsName(label: "metrics.mesh", peerNodeIdHex: peerBNodeId)
+        let twoBoundSnap = try VpnSnapshotDecoder.decode(try bridgeA.snapshotJson())
+        #expect(twoBoundSnap.dnsBindings.map(\.label).sorted() == ["api.staging", "metrics"])
+
+        // Unbind via live Rust FFI and verify removal from snapshot.
+        try bridgeA.unbindDnsName(label: "api.staging")
+        let afterUnbindSnap = try VpnSnapshotDecoder.decode(try bridgeA.snapshotJson())
+        #expect(afterUnbindSnap.dnsBindings.map(\.label) == ["metrics"])
+
+        // Unbinding a non-existent label surfaces NCMESH_VPN_ERR_NOT_FOUND (-5).
+        do {
+            try bridgeA.unbindDnsName(label: "does-not-exist")
+            Issue.record("Expected NCMESH_VPN_ERR_NOT_FOUND for unbound DNS label")
+        } catch let VpnBridgeError.ffiError(code, operation) {
+            #expect(code == -5)
+            #expect(operation == "ncmesh_vpn_unbind_dns_name")
+        }
+
+        // Invalid DNS label surfaces NCMESH_VPN_ERR_INVALID_ARG (-1).
+        do {
+            try bridgeA.bindDnsName(label: "-bad..label-", peerNodeIdHex: peerBNodeId)
+            Issue.record("Expected NCMESH_VPN_ERR_INVALID_ARG for malformed DNS label")
+        } catch let VpnBridgeError.ffiError(code, operation) {
+            #expect(code == -1)
+            #expect(operation == "ncmesh_vpn_bind_dns_name")
+        }
     }
 }

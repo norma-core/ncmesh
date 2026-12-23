@@ -39,7 +39,7 @@ use crate::persistence::{
 use crate::relay_probe::{
     RelayEntry, is_default_relay, listener_reaches, normalize_relay_endpoint,
 };
-use crate::router::{LocalIdentity, OutboundRoute, Router, parse_mesh_uri, redact_uri};
+use crate::router::{DnsBinding, LocalIdentity, OutboundRoute, Router, parse_mesh_uri, redact_uri};
 use crate::settings::VpnSettings;
 use crate::snapshot::{collect_underlay_excluded_ips, diagnostics_text, snapshot_json};
 use crate::workers::{
@@ -312,6 +312,9 @@ impl EngineState {
             router.restore_persisted_peers(&p.peers, relay_only);
         }
         hydrate_saved_peers(&config.state_dir, &mut router, relay_only);
+        if let Some(ref p) = persisted {
+            router.restore_persisted_dns_aliases(&p.dns_aliases);
+        }
 
         let mut state = Self {
             router,
@@ -359,6 +362,7 @@ impl EngineState {
             custom_relays,
             removed_default_relays: self.removed_default_relays.clone(),
             peers: self.router.export_persisted_peers(),
+            dns_aliases: self.router.export_persisted_dns_aliases(),
         }
     }
 
@@ -1252,6 +1256,65 @@ impl VpnEngine {
         };
         self.persist_desktop_state();
         Ok(final_name)
+    }
+
+    /// Binds a custom `*.mesh` DNS name (e.g. `api` or `db.staging`, optional `.mesh` suffix)
+    /// to a paired peer immediately with zero restart and persists atomically.
+    pub fn bind_dns_name(&self, label: &str, peer_ident: &str) -> Result<DnsBinding, VpnError> {
+        let binding = {
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+            let binding = st.router.bind_dns_name(label, peer_ident)?;
+            let peer_fqdn = st
+                .router
+                .peer(&binding.node_id)
+                .map(|p| p.fqdn(&self.config.settings))
+                .unwrap_or_else(|| binding.node_id.to_string());
+            st.push_event(
+                "route",
+                "primary",
+                format!("Bound DNS {}", binding.fqdn),
+                format!(
+                    "Mapped {} -> {} ({}).",
+                    binding.fqdn, peer_fqdn, binding.overlay_ipv6
+                ),
+                &self.config.settings,
+            );
+            binding
+        };
+        self.persist_desktop_state();
+        Ok(binding)
+    }
+
+    /// Removes a custom `*.mesh` DNS name binding immediately with zero restart and persists atomically.
+    pub fn unbind_dns_name(&self, label: &str) -> Result<(), VpnError> {
+        {
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+            let clean = st.router.unbind_dns_name(label)?;
+            let suffix = self.config.settings.dns().suffix();
+            st.push_event(
+                "route",
+                "warn",
+                format!("Unbound DNS {clean}.{suffix}"),
+                format!("Removed custom split-DNS alias {clean}.{suffix}."),
+                &self.config.settings,
+            );
+        }
+        self.persist_desktop_state();
+        Ok(())
+    }
+
+    /// Lists all active custom `*.mesh` DNS name bindings in deterministic label order.
+    pub fn list_dns_bindings(&self) -> Vec<DnsBinding> {
+        self.state
+            .read()
+            .map(|st| st.router.list_dns_bindings())
+            .unwrap_or_default()
     }
 
     pub fn remove_peer_blocking(&self, ident: &str) -> Result<(), VpnError> {

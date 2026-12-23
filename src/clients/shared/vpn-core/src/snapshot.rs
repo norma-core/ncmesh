@@ -13,7 +13,7 @@ use ncmesh::{RelayTransport, canonicalize_socket_addr};
 use crate::engine::EngineState;
 use crate::json::JsonWriter;
 use crate::relay_probe::{RelayEntry, RelayProbeState};
-use crate::router::{PeerEntry, sanitize_label};
+use crate::router::{PeerEntry, sanitize_label, short_node_id};
 use crate::settings::VpnSettings;
 use crate::workers::HotCounters;
 
@@ -297,6 +297,24 @@ pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnS
     }
     w.end_array();
 
+    // dns_bindings
+    w.comma();
+    w.key("dns_bindings");
+    w.begin_array();
+    for (idx, binding) in st.router.list_dns_bindings().iter().enumerate() {
+        if idx > 0 {
+            w.comma();
+        }
+        w.begin_object();
+        w.field_str("label", &binding.label, true);
+        w.field_str("fqdn", &binding.fqdn, false);
+        w.field_str("node_id", &binding.node_id.to_string(), false);
+        w.field_str("overlay_ipv6", &binding.overlay_ipv6.to_string(), false);
+        w.field_str("cgnat_ipv4", &binding.cgnat_ipv4.to_string(), false);
+        w.end_object();
+    }
+    w.end_array();
+
     // relays
     w.comma();
     w.key("relays");
@@ -470,6 +488,20 @@ pub(crate) fn diagnostics_text(
             peer.spoof_drops,
             peer.non_ip_drops,
             hops,
+        );
+    }
+
+    for binding in st
+        .router
+        .list_dns_bindings()
+        .iter()
+        .take(cfg.dns().max_dns_bindings())
+    {
+        let short = short_node_id(&binding.node_id, cfg);
+        let _ = writeln!(
+            out,
+            "dns_binding {} -> {}... ({}, {})",
+            binding.fqdn, short, binding.overlay_ipv6, binding.cgnat_ipv4,
         );
     }
 

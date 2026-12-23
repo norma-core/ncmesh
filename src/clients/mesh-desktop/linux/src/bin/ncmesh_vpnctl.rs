@@ -110,6 +110,12 @@ enum Cmd {
     Reprobe { peer: String },
     /// Rename a peer (updates split DNS without restarting the tunnel).
     Rename { peer: String, new_name: String },
+    /// Bind a custom *.mesh DNS name (e.g. "api" or "db.staging") to a paired peer.
+    DnsBind { label: String, peer: String },
+    /// Remove a custom *.mesh DNS name binding.
+    DnsUnbind { label: String },
+    /// List custom *.mesh DNS name bindings.
+    DnsList,
     /// Unpair and remove a peer (preserving anti-replay .seq/.floor files).
     Remove { peer: String },
     /// Send an E2E diagnostic ping to a connected peer.
@@ -240,6 +246,18 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
             fields.push(("action", JsonValue::String("rename_peer".into())));
             fields.push(("peer_id", JsonValue::String(peer.clone())));
             fields.push(("new_name", JsonValue::String(new_name.clone())));
+        }
+        Cmd::DnsBind { label, peer } => {
+            fields.push(("action", JsonValue::String("bind_dns_name".into())));
+            fields.push(("label", JsonValue::String(label.clone())));
+            fields.push(("peer_id", JsonValue::String(peer.clone())));
+        }
+        Cmd::DnsUnbind { label } => {
+            fields.push(("action", JsonValue::String("unbind_dns_name".into())));
+            fields.push(("label", JsonValue::String(label.clone())));
+        }
+        Cmd::DnsList => {
+            fields.push(("action", JsonValue::String("list_dns_bindings".into())));
         }
         Cmd::Remove { peer } => {
             fields.push(("action", JsonValue::String("remove_peer".into())));
@@ -498,6 +516,58 @@ fn format_response(cmd: &Cmd, raw: &str, json_mode: bool) -> (String, bool) {
                 }
             }
 
+            if let Some(bindings) = val.get("dns_bindings").and_then(Value::as_array)
+                && !bindings.is_empty()
+            {
+                lines.push(format!("\nDNS Bindings ({}):", bindings.len()));
+                for b in bindings {
+                    let fqdn = b.get("fqdn").and_then(Value::as_str).unwrap_or("-");
+                    let bv6 = b.get("overlay_ipv6").and_then(Value::as_str).unwrap_or("-");
+                    let bv4 = b.get("cgnat_ipv4").and_then(Value::as_str).unwrap_or("-");
+                    let nid = b.get("node_id").and_then(Value::as_str).unwrap_or("-");
+                    lines.push(format!("  {fqdn:<26} {bv6:<39} {bv4:<16} {nid}"));
+                }
+            }
+
+            (lines.join("\n"), false)
+        }
+        Cmd::DnsBind { .. } => {
+            if let Some(fqdn) = val.get("fqdn").and_then(Value::as_str) {
+                let nid = val.get("node_id").and_then(Value::as_str).unwrap_or("-");
+                let v6 = val
+                    .get("overlay_ipv6")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let v4 = val.get("cgnat_ipv4").and_then(Value::as_str).unwrap_or("-");
+                (format!("Bound {fqdn} -> {nid} (v6={v6}, v4={v4})"), false)
+            } else {
+                ("ok".to_string(), false)
+            }
+        }
+        Cmd::DnsUnbind { label } => (format!("Unbound {label}"), false),
+        Cmd::DnsList => {
+            let Some(bindings) = val.get("dns_bindings").and_then(Value::as_array) else {
+                return (raw.to_string(), false);
+            };
+            if bindings.is_empty() {
+                return (
+                    "No custom *.mesh DNS bindings configured.".to_string(),
+                    false,
+                );
+            }
+            let mut lines = Vec::with_capacity(bindings.len() + 1);
+            lines.push(format!(
+                "{:<20} {:<26} {:<39} {:<16} {}",
+                "LABEL", "FQDN", "OVERLAY IPV6", "OVERLAY IPV4", "NODE ID"
+            ));
+            for b in bindings {
+                let label = b.get("label").and_then(Value::as_str).unwrap_or("-");
+                let fqdn = b.get("fqdn").and_then(Value::as_str).unwrap_or("-");
+                let v6 = b.get("overlay_ipv6").and_then(Value::as_str).unwrap_or("-");
+                let v4 = b.get("cgnat_ipv4").and_then(Value::as_str).unwrap_or("-");
+                let nid = b.get("node_id").and_then(Value::as_str).unwrap_or("-");
+                lines.push(format!("{label:<20} {fqdn:<26} {v6:<39} {v4:<16} {nid}"));
+            }
             (lines.join("\n"), false)
         }
         Cmd::Diagnostics => (raw.to_string(), false),
@@ -1102,5 +1172,79 @@ mod tests {
         assert_eq!(raw_val["ok"], true);
         assert_eq!(raw_val["node_id"], export_val["node_id"]);
         assert_eq!(fs::read(&raw_out_file).unwrap(), seed_bytes);
+    }
+
+    #[test]
+    fn dns_binding_cli_builds_requests_and_formats_table_and_json() {
+        let bind_cli = Cli::try_parse_from([
+            "ncmesh-vpnctl",
+            "-i",
+            "ncmesh1",
+            "dns-bind",
+            "api.staging",
+            "db-box",
+        ])
+        .expect("parse dns-bind");
+        let bind_req_raw = build_request_json(&bind_cli).expect("encode dns-bind");
+        let bind_req: Value = serde_json::from_str(&bind_req_raw).unwrap();
+        assert_eq!(bind_req["action"], "bind_dns_name");
+        assert_eq!(bind_req["interface"], "ncmesh1");
+        assert_eq!(bind_req["label"], "api.staging");
+        assert_eq!(bind_req["peer_id"], "db-box");
+
+        let unbind_cli = Cli::try_parse_from(["ncmesh-vpnctl", "dns-unbind", "api.staging"])
+            .expect("parse dns-unbind");
+        let unbind_req_raw = build_request_json(&unbind_cli).expect("encode dns-unbind");
+        let unbind_req: Value = serde_json::from_str(&unbind_req_raw).unwrap();
+        assert_eq!(unbind_req["action"], "unbind_dns_name");
+        assert_eq!(unbind_req["label"], "api.staging");
+
+        let list_cli = Cli::try_parse_from(["ncmesh-vpnctl", "dns-list"]).expect("parse dns-list");
+        let list_req_raw = build_request_json(&list_cli).expect("encode dns-list");
+        let list_req: Value = serde_json::from_str(&list_req_raw).unwrap();
+        assert_eq!(list_req["action"], "list_dns_bindings");
+
+        let bind_resp = r#"{"ok":true,"label":"api.staging","fqdn":"api.staging.mesh","node_id":"abab","overlay_ipv6":"fd00:abab::2","cgnat_ipv4":"100.64.10.2"}"#;
+        let (bind_human, bind_err) = format_response(&bind_cli.command, bind_resp, false);
+        assert!(!bind_err);
+        assert!(
+            bind_human.contains("Bound api.staging.mesh -> abab"),
+            "{bind_human}"
+        );
+        assert!(bind_human.contains("fd00:abab::2"), "{bind_human}");
+
+        let (unbind_human, unbind_err) =
+            format_response(&unbind_cli.command, r#"{"ok":true}"#, false);
+        assert!(!unbind_err);
+        assert_eq!(unbind_human, "Unbound api.staging");
+
+        let (empty_out, empty_err) =
+            format_response(&Cmd::DnsList, r#"{"ok":true,"dns_bindings":[]}"#, false);
+        assert!(!empty_err);
+        assert!(
+            empty_out.contains("No custom *.mesh DNS bindings"),
+            "{empty_out}"
+        );
+
+        let list_resp = r#"{"ok":true,"dns_bindings":[{"label":"api.staging","fqdn":"api.staging.mesh","node_id":"abab","overlay_ipv6":"fd00:abab::2","cgnat_ipv4":"100.64.10.2"}]}"#;
+        let (table_out, table_err) = format_response(&Cmd::DnsList, list_resp, false);
+        assert!(!table_err);
+        assert!(table_out.contains("LABEL"), "{table_out}");
+        assert!(table_out.contains("FQDN"), "{table_out}");
+        assert!(table_out.contains("api.staging.mesh"), "{table_out}");
+        assert!(table_out.contains("fd00:abab::2"), "{table_out}");
+        assert!(table_out.contains("100.64.10.2"), "{table_out}");
+
+        let (json_out, json_err) = format_response(&Cmd::DnsList, list_resp, true);
+        assert!(!json_err);
+        assert_eq!(json_out, list_resp);
+
+        let (err_out, is_err) = format_response(
+            &Cmd::DnsList,
+            r#"{"ok":false,"error":"peer not found"}"#,
+            false,
+        );
+        assert!(is_err);
+        assert_eq!(err_out, "error: peer not found");
     }
 }

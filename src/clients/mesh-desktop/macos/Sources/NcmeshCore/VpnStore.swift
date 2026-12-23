@@ -147,6 +147,7 @@ public final class VpnStore {
     public var onboarding: ExtensionOnboardingState
 
     public var peers: [PeerItem]
+    public var dnsBindings: [DnsBindingItem]
     public var relays: [RelayItem]
     public var events: [MeshLogEvent]
 
@@ -233,6 +234,7 @@ public final class VpnStore {
             statusMessage: "macOS requires one-time approval to create \(settings.tunnel.defaultInterfaceName) without sudo."
         )
         self.peers = []
+        self.dnsBindings = []
         self.relays = []
         self.events = []
 
@@ -727,6 +729,7 @@ public final class VpnStore {
             )
             localIdentity = PreviewScenarioEngine.defaultIdentity()
             peers = PreviewScenarioEngine.defaultPeers()
+            dnsBindings = []
             relays = PreviewScenarioEngine.defaultRelays()
             events = PreviewScenarioEngine.defaultEvents()
             selectedPeerId = peers.first(where: { $0.id == "prod-eu-1" })?.id ?? peers.first?.id
@@ -877,6 +880,7 @@ public final class VpnStore {
         lastLiveShareOptions = nil
         localIdentity = Self.emptyLocalIdentity()
         peers = []
+        dnsBindings = []
         relays = []
         events = []
         selectedPeerId = nil
@@ -1288,6 +1292,85 @@ public final class VpnStore {
         }
     }
 
+    public func bindDnsName(label: String, peerId: String) {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLabel.isEmpty else {
+            lastEngineError = "Invalid *.mesh DNS name."
+            return
+        }
+        let targetPeerId = resolvePeer(peerId)?.nodeIdHex ?? peerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetPeerId.isEmpty else {
+            lastEngineError = "Peer could not be found for DNS name binding."
+            return
+        }
+
+        switch engineMode {
+        case .preview:
+            guard let peer = resolvePeer(peerId) else {
+                lastEngineError = "Peer could not be found for DNS name binding."
+                return
+            }
+            let normalized = trimmedLabel.lowercased().hasSuffix(".mesh")
+                ? String(trimmedLabel.lowercased().dropLast(5))
+                : trimmedLabel.lowercased()
+            let binding = DnsBindingItem(
+                id: normalized,
+                label: normalized,
+                fqdn: "\(normalized).mesh",
+                nodeIdHex: peer.nodeIdHex,
+                overlayIpv6: peer.ipv6,
+                cgnatIpv4: peer.ipv4
+            )
+            dnsBindings.removeAll { $0.label == normalized }
+            dnsBindings.append(binding)
+            dnsBindings.sort { $0.label < $1.label }
+            logEvent(
+                kind: .route,
+                title: "Bound \(binding.fqdn) → \(peer.name)",
+                detail: "Resolves to \(peer.ipv6) · \(peer.ipv4).",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "bindDnsName") { engine in
+                try await engine.bindDnsName(label: trimmedLabel, peerNodeIdHex: targetPeerId)
+            }
+
+        case .systemExtension:
+            lastEngineError = "Custom *.mesh DNS bindings are currently managed in Local Mesh mode."
+        }
+    }
+
+    public func unbindDnsName(label: String) {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLabel.isEmpty else {
+            lastEngineError = "Invalid *.mesh DNS name."
+            return
+        }
+
+        switch engineMode {
+        case .preview:
+            let normalized = trimmedLabel.lowercased().hasSuffix(".mesh")
+                ? String(trimmedLabel.lowercased().dropLast(5))
+                : trimmedLabel.lowercased()
+            dnsBindings.removeAll { $0.label == normalized }
+            logEvent(
+                kind: .route,
+                title: "Unbound \(normalized).mesh",
+                detail: "Removed custom split-DNS alias.",
+                tone: .warn
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "unbindDnsName") { engine in
+                try await engine.unbindDnsName(label: trimmedLabel)
+            }
+
+        case .systemExtension:
+            lastEngineError = "Custom *.mesh DNS bindings are currently managed in Local Mesh mode."
+        }
+    }
+
     public func removePeer(peerId: String) {
         guard let idx = peerIndex(for: peerId) else { return }
         let peer = peers[idx]
@@ -1295,6 +1378,7 @@ public final class VpnStore {
         switch engineMode {
         case .preview:
             peers.remove(at: idx)
+            dnsBindings.removeAll { $0.nodeIdHex == peer.nodeIdHex }
             if exitNodeId == peer.id || exitNodeId == peer.nodeIdHex {
                 exitNodeId = nil
             }
@@ -1612,8 +1696,8 @@ public final class VpnStore {
             return .diskOnlyFallback(reason: "Keychain sync skipped for isolated backend")
         }
         let result = saveAfterStart
-            ? keychainSeedStore.saveDiskSeedToKeychain(stateDir: stateDir)
-            : keychainSeedStore.syncSeed(stateDir: stateDir)
+            ? keychainSeedStore.saveMasterSeedToKeychain(stateDir: stateDir)
+            : keychainSeedStore.syncMasterSeed(stateDir: stateDir)
         isKeychainSeedProtected = result.isKeychainProtected
         if engineMode == .liveLocal {
             posture.identitySeedPosture = result.displayLabel(fallbackLabel: "0600 State Dir")
@@ -2378,6 +2462,7 @@ public final class VpnStore {
         localIdentity = mapped.localIdentity
         capacity = mapped.capacity
         peers = mapped.peers
+        dnsBindings = mapped.dnsBindings
         exitNodeId = mapped.exitNodeId
         relays = mapped.relays
         events = mapped.events
@@ -2477,6 +2562,8 @@ public final class VpnStore {
         case "setCgnatIpv4": return "Could not update IPv4 CGNAT map"
         case "reprobePeer": return "Could not re-probe peer"
         case "renamePeer": return "Could not rename peer"
+        case "bindDnsName": return "Could not bind *.mesh DNS name"
+        case "unbindDnsName": return "Could not remove *.mesh DNS name"
         case "removePeer": return "Could not unpair peer"
         case "pingPeer": return "Could not ping peer"
         case "notifyWake": return "Wake recovery failed"

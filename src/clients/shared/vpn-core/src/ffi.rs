@@ -776,6 +776,65 @@ pub unsafe extern "C" fn ncmesh_vpn_rename_peer(
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
+/// Binds a custom `*.mesh` DNS name to a paired peer immediately with zero restart.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `label` and `peer_id_or_name` must be valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_bind_dns_name(
+    handle: *mut NcmeshVpnHandle,
+    label: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { handle_ref(handle) } {
+            Ok(e) => e,
+            Err(code) => return code,
+        };
+        let max_ident = engine.settings().limits().max_ffi_ident_len();
+        let label_str = match unsafe { read_required_str(label, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let peer_str = match unsafe { read_required_str(peer_id_or_name, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match engine.bind_dns_name(label_str, peer_str) {
+            Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Removes a custom `*.mesh` DNS name binding immediately with zero restart.
+///
+/// # Safety
+/// `handle` must be a valid live handle and `label` a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_unbind_dns_name(
+    handle: *mut NcmeshVpnHandle,
+    label: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let engine = match unsafe { handle_ref(handle) } {
+            Ok(e) => e,
+            Err(code) => return code,
+        };
+        let max_ident = engine.settings().limits().max_ffi_ident_len();
+        let label_str = match unsafe { read_required_str(label, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match engine.unbind_dns_name(label_str) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
 /// Unpairs/removes a peer, deleting only its `.contact` and `.meta` files while preserving `.seq`/`.floor`.
 ///
 /// # Safety

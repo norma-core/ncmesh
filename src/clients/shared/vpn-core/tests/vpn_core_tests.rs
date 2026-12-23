@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use ncmesh::{MeshAddress, NodeId, SigningSeed};
 use ncmesh_vpn_core::ffi::*;
 use ncmesh_vpn_core::{
-    AddressSpacePlan, AntiSpoofVerdict, IpVersion, Ipv4Cidr, Ipv6Cidr, LocalIdentity,
-    OutboundRoute, PacketError, Router, SplitDnsOutcome, UriPreview, VpnConfig, VpnEngine,
-    VpnSettings, build_ipv4_udp_packet, build_ipv6_udp_packet, deterministic_cgnat_ipv4,
-    is_valid_exit_ip, maybe_answer_mesh_dns, parse_ip_packet, redact_uri,
+    AddressSpacePlan, AntiSpoofVerdict, IdentityKind, IdentityRegistry, IpVersion, Ipv4Cidr,
+    Ipv6Cidr, KeyringError, LocalIdentity, OutboundRoute, PacketError, Router, SplitDnsOutcome,
+    UriPreview, VpnConfig, VpnEngine, VpnError, VpnSettings, build_ipv4_udp_packet,
+    build_ipv6_udp_packet, deterministic_cgnat_ipv4, export_identity_backup, is_valid_exit_ip,
+    maybe_answer_mesh_dns, parse_ip_packet, redact_uri, validate_dns_binding_label,
     validate_inbound_destination, validate_inbound_source,
 };
 use tempfile::tempdir;
@@ -3699,6 +3700,7 @@ async fn live_identity_backup_export_restore_and_reconnect_via_ffi() {
     eng_b.start_async().await.unwrap();
 
     let orig_a_id = eng_a.local_identity().unwrap().node_id;
+    let orig_a_listen = eng_a.local_identity().unwrap().listen_addr;
     let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
     eng_a.pair_uri_async(&uri_b).await.unwrap();
 
@@ -3783,16 +3785,20 @@ async fn live_identity_backup_export_restore_and_reconnect_via_ffi() {
         "{import_json}"
     );
 
-    // Start a fresh engine on the restored directory and verify it derives the exact same
-    // NodeId and reconnects directly to beta with zero re-pairing!
-    let mut cfg_a_restored = VpnConfig::new(dir_a_restored.path(), "127.0.0.1:0".parse().unwrap());
+    // Start a fresh engine on the restored directory (rebinding the same direct loopback port
+    // since this test runs with no relays, so beta can reach alpha-restored even when beta is
+    // the deterministic Initiator) and verify it derives the exact same NodeId and reconnects
+    // without re-pairing!
+    let mut cfg_a_restored = VpnConfig::new(dir_a_restored.path(), orig_a_listen.parse().unwrap());
     cfg_a_restored.node_name = Some("alpha-restored".into());
     cfg_a_restored.use_default_relays = false;
     let eng_a2 = VpnEngine::new(cfg_a_restored).unwrap();
     eng_a2.start_async().await.unwrap();
     assert_eq!(eng_a2.local_identity().unwrap().node_id, orig_a_id);
+    let _ = eng_a2.reprobe_peer_async("beta").await;
+    let _ = eng_b.reprobe_peer_async(&orig_a_id.to_string()).await;
 
-    let reconnect_deadline = Instant::now() + Duration::from_secs(10);
+    let reconnect_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if eng_a2.snapshot_json().contains("\"peers_online\":1") {
             break;
@@ -3807,4 +3813,437 @@ async fn live_identity_backup_export_restore_and_reconnect_via_ffi() {
 
     eng_a2.stop_async().await.unwrap();
     eng_b.stop_async().await.unwrap();
+}
+
+#[test]
+fn dns_bindings_validation_collisions_resolution_and_peer_removal() {
+    let settings = VpnSettings::default().with_max_dns_bindings(3);
+    let local = LocalIdentity::from_node_id(
+        NodeId([0x01; 48]),
+        Some("macbook"),
+        "127.0.0.1:51820".parse().unwrap(),
+        &settings,
+    );
+    let mut router = Router::new(local.clone(), settings.clone());
+
+    let peer_a = NodeId([0x11; 48]);
+    let peer_b = NodeId([0x22; 48]);
+    router.upsert_peer(peer_a, Some("alpha"), None).unwrap();
+    router.upsert_peer(peer_b, Some("beta"), None).unwrap();
+    let (a_v6, a_v4) = {
+        let p = router.peer(&peer_a).unwrap();
+        (p.overlay_ipv6, p.cgnat_ipv4)
+    };
+    let (b_v6, b_v4) = {
+        let p = router.peer(&peer_b).unwrap();
+        (p.overlay_ipv6, p.cgnat_ipv4)
+    };
+
+    // Valid RFC 1035 labels (with/without trailing .mesh, mixed case, multi-label).
+    assert_eq!(validate_dns_binding_label("api", &settings).unwrap(), "api");
+    assert_eq!(
+        validate_dns_binding_label("API.MESH", &settings).unwrap(),
+        "api"
+    );
+    assert_eq!(
+        validate_dns_binding_label("db.staging.mesh.", &settings).unwrap(),
+        "db.staging"
+    );
+
+    // Invalid RFC 1035 labels strictly rejected.
+    let overlong_label = "a".repeat(64);
+    let too_many_sublabels = "a.b.c.d.e.f.g.h.i";
+    for bad in [
+        "",
+        "   ",
+        ".mesh",
+        "-leading",
+        "trailing-",
+        "under_score",
+        "a..b",
+        ".leading-dot",
+        "trailing-dot.",
+        "has space",
+        "café",
+        overlong_label.as_str(),
+        too_many_sublabels,
+    ] {
+        assert!(
+            matches!(
+                validate_dns_binding_label(bad, &settings),
+                Err(VpnError::InvalidArgument(_))
+            ),
+            "expected InvalidArgument for {bad:?}"
+        );
+    }
+
+    // Reject collisions with local hostname, local short_id, and another peer's primary hostname.
+    assert!(matches!(
+        router.bind_dns_name("macbook", "alpha"),
+        Err(VpnError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        router.bind_dns_name(&local.short_id, "alpha"),
+        Err(VpnError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        router.bind_dns_name("beta", "alpha"),
+        Err(VpnError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        router.bind_dns_name("api", "nonexistent-peer"),
+        Err(VpnError::NotFound)
+    ));
+
+    // Bind single-label `api` and multi-label `db.staging` to alpha.
+    let b1 = router.bind_dns_name("API.mesh", "alpha").unwrap();
+    assert_eq!(b1.label, "api");
+    assert_eq!(b1.fqdn, "api.mesh");
+    assert_eq!(b1.node_id, peer_a);
+    assert_eq!(b1.overlay_ipv6, a_v6);
+    assert_eq!(b1.cgnat_ipv4, a_v4);
+
+    let b2 = router
+        .bind_dns_name("db.staging", &peer_a.to_string())
+        .unwrap();
+    assert_eq!(b2.label, "db.staging");
+    assert_eq!(b2.fqdn, "db.staging.mesh");
+    assert_eq!(b2.node_id, peer_a);
+
+    // Resolve both via Router::resolve_dns and maybe_answer_mesh_dns (AAAA & A).
+    assert_eq!(router.resolve_dns("api.mesh"), Some((a_v6, a_v4)));
+    assert_eq!(router.resolve_dns("db.staging.mesh"), Some((a_v6, a_v4)));
+    assert_eq!(router.resolve_dns("staging.mesh"), None);
+
+    let dns_v6 = settings.dns().server_ipv6();
+    let dns_v4_ip = settings.dns().server_ipv4();
+    let dns_v4 = Some(dns_v4_ip);
+
+    let q_aaaa = build_dns_query(0x3131, "db.staging.mesh", 28);
+    let pkt6 = build_ipv6_udp_packet(local.overlay_ipv6, dns_v6, 51000, 53, &q_aaaa);
+    let parsed6 = parse_ip_packet(&pkt6, &settings).unwrap();
+    let SplitDnsOutcome::Reply { packet: rep6, af } =
+        maybe_answer_mesh_dns(&pkt6, &parsed6, &router, true, dns_v6, dns_v4, &settings)
+    else {
+        panic!("expected AAAA reply for db.staging.mesh");
+    };
+    assert_eq!(af, 6);
+    assert_eq!(&rep6[rep6.len() - 16..], &a_v6.octets());
+
+    let q_a = build_dns_query(0x3232, "api.mesh", 1);
+    let pkt4 = build_ipv4_udp_packet(local.cgnat_ipv4, dns_v4_ip, 51001, 53, &q_a);
+    let parsed4 = parse_ip_packet(&pkt4, &settings).unwrap();
+    let SplitDnsOutcome::Reply {
+        packet: rep4,
+        af: af4,
+    } = maybe_answer_mesh_dns(&pkt4, &parsed4, &router, true, dns_v6, dns_v4, &settings)
+    else {
+        panic!("expected A reply for api.mesh");
+    };
+    assert_eq!(af4, 4);
+    assert_eq!(&rep4[rep4.len() - 4..], &a_v4.octets());
+
+    // Replacing an existing alias moves it cleanly to peer B without hitting capacity.
+    let replaced = router.bind_dns_name("api", "beta").unwrap();
+    assert_eq!(replaced.node_id, peer_b);
+    assert_eq!(router.resolve_dns("api.mesh"), Some((b_v6, b_v4)));
+
+    // Enforce max_dns_bindings = 3.
+    router.bind_dns_name("cache", "beta").unwrap();
+    assert!(matches!(
+        router.bind_dns_name("overflow", "beta"),
+        Err(VpnError::Busy)
+    ));
+
+    // Removing peer_a cleans up `db.staging`, while peer_b's `api` and `cache` stay intact.
+    assert!(router.remove_peer("alpha").is_some());
+    assert_eq!(router.resolve_dns("db.staging.mesh"), None);
+    assert_eq!(router.resolve_dns("api.mesh"), Some((b_v6, b_v4)));
+    assert_eq!(router.list_dns_bindings().len(), 2);
+
+    // Unbind existing & missing.
+    assert_eq!(router.unbind_dns_name("API.mesh").unwrap(), "api");
+    assert_eq!(router.resolve_dns("api.mesh"), None);
+    assert!(matches!(
+        router.unbind_dns_name("api"),
+        Err(VpnError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn dns_bindings_live_engine_zero_restart_persistence_and_ffi_roundtrip() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("backend".into());
+    cfg_b.address_space_override = Some(AddressSpacePlan::canonical());
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+    eng_b.start_async().await.unwrap();
+    let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+    let peer_b_id = eng_b.local_identity().unwrap().node_id;
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("gateway".into());
+    cfg_a.address_space_override = Some(AddressSpacePlan::canonical());
+    let eng_a = VpnEngine::new(cfg_a).unwrap();
+    eng_a.start_async().await.unwrap();
+    eng_a.pair_uri_async(&uri_b).await.unwrap();
+
+    // Capture inbound synthesized DNS packets via callback while engine is live.
+    type CapturedPackets = Arc<Mutex<Vec<(Vec<u8>, u8)>>>;
+    let captured: CapturedPackets = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    eng_a.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        cap_clone.lock().unwrap().push((pkt.to_vec(), af));
+    })));
+
+    // Bind custom names while engine is running — ZERO restart!
+    let binding = eng_a.bind_dns_name("db.staging.mesh", "backend").unwrap();
+    assert_eq!(binding.label, "db.staging");
+    assert_eq!(binding.fqdn, "db.staging.mesh");
+    assert_eq!(binding.node_id, peer_b_id);
+
+    let snap = eng_a.snapshot_json();
+    assert!(snap.contains("\"dns_bindings\":[{"), "{snap}");
+    assert!(snap.contains("\"label\":\"db.staging\""), "{snap}");
+    assert!(snap.contains("\"fqdn\":\"db.staging.mesh\""), "{snap}");
+    assert!(
+        snap.contains(&format!("\"node_id\":\"{peer_b_id}\"")),
+        "{snap}"
+    );
+    assert!(
+        snap.contains(&format!("\"overlay_ipv6\":\"{}\"", binding.overlay_ipv6)),
+        "{snap}"
+    );
+    assert!(
+        snap.contains(&format!("\"cgnat_ipv4\":\"{}\"", binding.cgnat_ipv4)),
+        "{snap}"
+    );
+
+    // Inject a live AAAA query for `db.staging.mesh` and verify immediate reply.
+    let local_a = eng_a.local_identity().unwrap();
+    let dns_v6 = eng_a.address_space().unwrap().ipv6_dns_server;
+    let query = build_dns_query(0x4567, "db.staging.mesh", 28);
+    let pkt = build_ipv6_udp_packet(local_a.overlay_ipv6, dns_v6, 54321, 53, &query);
+    eng_a.inject_outbound_packet(&pkt).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !captured.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for split-DNS reply"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (reply_pkt, reply_af) = captured.lock().unwrap().remove(0);
+    assert_eq!(reply_af, 6);
+    assert_eq!(
+        &reply_pkt[reply_pkt.len() - 16..],
+        &binding.overlay_ipv6.octets()
+    );
+
+    // Verify atomic persistence in vpn_desktop_state.tsv (`dns_alias\t<label>\t<node_id>`).
+    let tsv = std::fs::read_to_string(dir_a.path().join("vpn_desktop_state.tsv")).unwrap();
+    assert!(
+        tsv.contains(&format!("dns_alias\tdb.staging\t{peer_b_id}")),
+        "missing dns_alias line in:\n{tsv}"
+    );
+
+    eng_a.stop_async().await.unwrap();
+
+    // Restart engine on same state_dir and verify binding is restored automatically.
+    let mut cfg_a2 = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a2.node_name = Some("gateway".into());
+    cfg_a2.address_space_override = Some(AddressSpacePlan::canonical());
+    let eng_a2 = VpnEngine::new(cfg_a2).unwrap();
+    let restored_bindings = eng_a2.list_dns_bindings();
+    assert_eq!(restored_bindings.len(), 1);
+    assert_eq!(restored_bindings[0].label, "db.staging");
+    assert_eq!(restored_bindings[0].node_id, peer_b_id);
+
+    // Verify C ABI round-trip on the same state directory (bind, snapshot, unbind, remove_peer).
+    // Run on a blocking thread because `ncmesh_vpn_remove_peer` calls `block_on` on the FFI handle's runtime.
+    drop(eng_a2);
+    let dir_a_path = dir_a.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let state_c = CString::new(dir_a_path.to_str().unwrap()).unwrap();
+        let node_c = CString::new("gateway").unwrap();
+        let listen_c = CString::new("127.0.0.1:0").unwrap();
+        let handle = unsafe {
+            ncmesh_vpn_create(
+                state_c.as_ptr(),
+                std::ptr::null(),
+                node_c.as_ptr(),
+                listen_c.as_ptr(),
+                false,
+                false,
+            )
+        };
+        assert!(!handle.is_null());
+
+        let api_c = CString::new("api.mesh").unwrap();
+        let peer_c = CString::new(peer_b_id.to_string()).unwrap();
+        let bad_label_c = CString::new("bad_label!").unwrap();
+        let missing_c = CString::new("does-not-exist").unwrap();
+
+        assert_eq!(
+            unsafe { ncmesh_vpn_bind_dns_name(handle, api_c.as_ptr(), peer_c.as_ptr()) },
+            NCMESH_VPN_OK
+        );
+        assert_eq!(
+            unsafe { ncmesh_vpn_bind_dns_name(handle, bad_label_c.as_ptr(), peer_c.as_ptr()) },
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            unsafe {
+                ncmesh_vpn_bind_dns_name(std::ptr::null_mut(), api_c.as_ptr(), peer_c.as_ptr())
+            },
+            NCMESH_VPN_ERR_INVALID_ARG
+        );
+
+        let snap_ptr = unsafe { ncmesh_vpn_snapshot_json(handle) };
+        assert!(!snap_ptr.is_null());
+        let ffi_snap = unsafe { CStr::from_ptr(snap_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { ncmesh_vpn_free_string(snap_ptr) };
+        assert!(ffi_snap.contains("\"label\":\"api\""), "{ffi_snap}");
+        assert!(ffi_snap.contains("\"label\":\"db.staging\""), "{ffi_snap}");
+
+        assert_eq!(
+            unsafe { ncmesh_vpn_unbind_dns_name(handle, api_c.as_ptr()) },
+            NCMESH_VPN_OK
+        );
+        assert_eq!(
+            unsafe { ncmesh_vpn_unbind_dns_name(handle, missing_c.as_ptr()) },
+            NCMESH_VPN_ERR_NOT_FOUND
+        );
+
+        // Removing the peer via C ABI must also purge its remaining DNS bindings (`db.staging`).
+        assert_eq!(
+            unsafe { ncmesh_vpn_remove_peer(handle, peer_c.as_ptr()) },
+            NCMESH_VPN_OK
+        );
+        let snap_after_ptr = unsafe { ncmesh_vpn_snapshot_json(handle) };
+        let snap_after = unsafe { CStr::from_ptr(snap_after_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { ncmesh_vpn_free_string(snap_after_ptr) };
+        assert!(
+            snap_after.contains("\"dns_bindings\":[]"),
+            "removing peer must remove its DNS bindings: {snap_after}"
+        );
+
+        unsafe { ncmesh_vpn_destroy(handle) };
+    })
+    .await
+    .unwrap();
+    eng_b.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn identity_keyring_single_master_multi_engine_loopback_and_backup_import() {
+    let settings = VpnSettings::default()
+        .with_backup_kdf_iterations(128, 64)
+        .with_status_poll_interval(Duration::from_millis(50));
+    let root = tempdir().unwrap();
+    let external_dir = tempdir().unwrap();
+
+    // Prepare an external .ncmesh-id backup from an independent identity.
+    let (ext_node_id, armored_backup) = {
+        let mut ext_cfg = VpnConfig::new(external_dir.path(), "127.0.0.1:0".parse().unwrap());
+        ext_cfg.node_name = Some("external-node".into());
+        ext_cfg.settings = settings.clone();
+        let ext_eng = VpnEngine::new(ext_cfg).unwrap();
+        ext_eng.start_async().await.unwrap();
+        let nid = ext_eng.local_identity().unwrap().node_id;
+        ext_eng.stop_async().await.unwrap();
+        let exp = export_identity_backup(
+            external_dir.path(),
+            None,
+            "keyring-import-passphrase",
+            &settings,
+        )
+        .unwrap();
+        (nid, exp.armored)
+    };
+
+    let ephem_dir: std::path::PathBuf;
+    {
+        let mut registry = IdentityRegistry::open(root.path(), settings.clone()).unwrap();
+        let default_nid = registry.ensure_master_seed().unwrap();
+
+        let agent_a = registry.create_derived_identity("agent-a", false).unwrap();
+        let ephem_b = registry.create_derived_identity("ephem-b", true).unwrap();
+        let imported_c = registry
+            .import_identity("ext-c", &armored_backup, "keyring-import-passphrase")
+            .unwrap();
+        ephem_dir = ephem_b.state_dir.clone();
+
+        assert_eq!(imported_c.node_id, ext_node_id);
+        assert_eq!(imported_c.kind, IdentityKind::Imported);
+        assert_ne!(agent_a.node_id, default_nid);
+        assert_ne!(ephem_b.node_id, agent_a.node_id);
+        assert!(matches!(
+            registry.delete_identity("default"),
+            Err(KeyringError::CannotDeleteDefault)
+        ));
+
+        // Hydrate agent-a and ephem-b and run TWO simultaneous VpnEngines from one master seed!
+        let hyd_a = registry.hydrate_seed("agent-a").unwrap();
+        let hyd_b = registry.hydrate_seed("ephem-b").unwrap();
+
+        let mut cfg_a = VpnConfig::new(hyd_a.state_dir(), "127.0.0.1:0".parse().unwrap());
+        cfg_a.seed_dir = Some(hyd_a.seed_dir().to_path_buf());
+        cfg_a.node_name = Some("agent-a".into());
+        cfg_a.settings = settings.clone();
+        let eng_a = VpnEngine::new(cfg_a).unwrap();
+
+        let mut cfg_b = VpnConfig::new(hyd_b.state_dir(), "127.0.0.1:0".parse().unwrap());
+        cfg_b.seed_dir = Some(hyd_b.seed_dir().to_path_buf());
+        cfg_b.node_name = Some("ephem-b".into());
+        cfg_b.settings = settings.clone();
+        let eng_b = VpnEngine::new(cfg_b).unwrap();
+
+        eng_a.start_async().await.unwrap();
+        eng_b.start_async().await.unwrap();
+        assert_eq!(eng_a.local_identity().unwrap().node_id, agent_a.node_id);
+        assert_eq!(eng_b.local_identity().unwrap().node_id, ephem_b.node_id);
+
+        // Pair them over loopback and verify live PQ session establishment.
+        let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+        eng_a.pair_uri_async(&uri_b).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if eng_a.snapshot_json().contains("\"peers_online\":1")
+                && eng_b.snapshot_json().contains("\"peers_online\":1")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child identity loopback pairing timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        eng_a.stop_async().await.unwrap();
+        eng_b.stop_async().await.unwrap();
+        drop(hyd_a);
+        drop(hyd_b);
+
+        // Zero plaintext child .crypto_seed files remain at rest once HydratedSeed guards drop!
+        assert!(root.path().join(".crypto_seed").exists());
+        assert!(!agent_a.seed_dir.join(".crypto_seed").exists());
+        assert!(!ephem_b.seed_dir.join(".crypto_seed").exists());
+        assert!(!imported_c.seed_dir.join(".crypto_seed").exists());
+        assert!(root.path().join("identities/ext-c/.wrapped_seed").exists());
+    }
+
+    // Ephemeral temp dir is completely removed when IdentityRegistry drops.
+    assert!(!ephem_dir.exists());
 }

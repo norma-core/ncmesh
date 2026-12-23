@@ -493,6 +493,33 @@ public enum PeerStatsFormatter {
     }
 }
 
+// MARK: - DNS Binding Models
+
+public struct DnsBindingItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public var label: String
+    public var fqdn: String
+    public var nodeIdHex: String
+    public var overlayIpv6: String
+    public var cgnatIpv4: String
+
+    public init(
+        id: String? = nil,
+        label: String,
+        fqdn: String,
+        nodeIdHex: String,
+        overlayIpv6: String,
+        cgnatIpv4: String
+    ) {
+        self.id = id ?? label
+        self.label = label
+        self.fqdn = fqdn
+        self.nodeIdHex = nodeIdHex
+        self.overlayIpv6 = overlayIpv6
+        self.cgnatIpv4 = cgnatIpv4
+    }
+}
+
 // MARK: - Relay Models
 
 public enum RelayProtocol: String, CaseIterable, Identifiable, Sendable, Hashable {
@@ -896,6 +923,16 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
             return "Invalid peer name. Enter a short hostname label (letters, digits, hyphens, underscores)."
         case ("ncmesh_vpn_rename_peer", -5):
             return "Peer could not be found to rename."
+        case ("ncmesh_vpn_bind_dns_name", -1):
+            return "Invalid *.mesh DNS name or collision with an existing hostname."
+        case ("ncmesh_vpn_bind_dns_name", -4):
+            return "DNS binding limit reached. Remove an existing binding before adding another."
+        case ("ncmesh_vpn_bind_dns_name", -5):
+            return "Peer could not be found for DNS name binding."
+        case ("ncmesh_vpn_unbind_dns_name", -1):
+            return "Invalid *.mesh DNS name."
+        case ("ncmesh_vpn_unbind_dns_name", -5):
+            return "DNS name binding was not found."
         case ("ncmesh_vpn_remove_peer", -5):
             return "Peer could not be found to unpair."
         case ("ncmesh_vpn_ping_peer", -2):
@@ -949,6 +986,8 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_restore_default_relays": return "restoring default relays"
         case "ncmesh_vpn_reprobe_peer": return "re-probing peer paths"
         case "ncmesh_vpn_rename_peer": return "renaming a peer"
+        case "ncmesh_vpn_bind_dns_name": return "binding a *.mesh DNS name"
+        case "ncmesh_vpn_unbind_dns_name": return "removing a *.mesh DNS name binding"
         case "ncmesh_vpn_remove_peer": return "removing a peer"
         case "ncmesh_vpn_ping_peer": return "pinging a peer"
         case "ncmesh_vpn_notify_wake": return "recovering after wake"
@@ -979,6 +1018,8 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func restoreDefaultRelays() throws
     func reprobePeer(peerNodeIdHex: String) throws
     func renamePeer(peerNodeIdHex: String, newName: String) throws
+    func bindDnsName(label: String, peerNodeIdHex: String) throws
+    func unbindDnsName(label: String) throws
     func removePeer(peerNodeIdHex: String) throws
     func pingPeer(peerNodeIdHex: String) throws
     func notifyWake() throws

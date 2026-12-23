@@ -6,6 +6,7 @@ pub mod diag_ping;
 pub mod engine;
 pub mod ffi;
 pub mod identity_backup;
+pub mod identity_keyring;
 mod json;
 pub mod packet;
 pub(crate) mod persistence;
@@ -28,6 +29,10 @@ pub use identity_backup::{
     BackupError, ExportIdentityResult, ImportIdentityResult, RawSeedExportResult,
     export_identity_backup, export_raw_seed, import_identity_backup,
 };
+pub use identity_keyring::{
+    HydratedSeed, IdentityKind, IdentityRecord, IdentityRegistry, KeyringError, ZeroizedSeed,
+    derive_child_seed, unwrap_external_seed, validate_identity_id, wrap_external_seed,
+};
 pub use packet::{
     AntiSpoofVerdict, DnsLookup, IpVersion, PacketError, ParsedPacket, SplitDnsOutcome,
     build_ipv4_udp_packet, build_ipv6_udp_packet, is_valid_exit_ip, maybe_answer_mesh_dns,
@@ -35,7 +40,8 @@ pub use packet::{
     validate_inbound_source,
 };
 pub use router::{
-    LocalIdentity, OutboundRoute, PeerEntry, Router, UriPreview, deterministic_cgnat_ipv4,
-    parse_mesh_uri, redact_uri, sanitize_label, short_node_id,
+    DnsBinding, LocalIdentity, OutboundRoute, PeerEntry, Router, UriPreview,
+    deterministic_cgnat_ipv4, parse_mesh_uri, redact_uri, sanitize_label, short_node_id,
+    validate_dns_binding_label,
 };
 pub use settings::VpnSettings;

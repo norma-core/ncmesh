@@ -37,6 +37,7 @@ public struct MappedLiveSnapshot: Sendable {
     public let localIdentity: LocalIdentity
     public let capacity: RelayCapacityMetrics
     public let peers: [PeerItem]
+    public let dnsBindings: [DnsBindingItem]
     public let relays: [RelayItem]
     public let events: [MeshLogEvent]
     public let exitNodeId: String?
@@ -70,6 +71,7 @@ public enum SnapshotMapper {
         )
 
         let peers: [PeerItem] = snap.peers.map { mapPeer($0) }
+        let dnsBindings: [DnsBindingItem] = snap.dnsBindings.map { mapDnsBinding($0) }
         let relays: [RelayItem] = snap.relays.map { mapRelay($0) }
         let events: [MeshLogEvent] = snap.events.map { mapEvent($0) }
 
@@ -170,6 +172,7 @@ public enum SnapshotMapper {
             localIdentity: localIdentity,
             capacity: capacity,
             peers: peers,
+            dnsBindings: dnsBindings,
             relays: relays,
             events: events,
             exitNodeId: resolvedExitNodeId,
@@ -261,6 +264,17 @@ public enum SnapshotMapper {
                 )
             },
             note: p.note
+        )
+    }
+
+    public static func mapDnsBinding(_ b: VpnCoreSnapshot.DnsBindingSnapshot) -> DnsBindingItem {
+        DnsBindingItem(
+            id: b.label,
+            label: b.label,
+            fqdn: b.fqdn,
+            nodeIdHex: b.nodeId,
+            overlayIpv6: b.overlayIpv6,
+            cgnatIpv4: b.cgnatIpv4
         )
     }
 

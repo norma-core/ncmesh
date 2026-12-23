@@ -566,9 +566,10 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
             export LIBCLANG_PATH="$(dirname "$(find /usr/local -name 'libclang.so' -print -quit)")"
             kldload -n if_tuntap || true
-            cargo build --locked -p mesh-node -p mesh-relay -p ncmesh-vpn-core -p ncmesh-vpn-linux
-            cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux --all-targets -- -D warnings
+            cargo build --locked -p mesh-node -p mesh-relay -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-mcp
+            cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-mcp --all-targets -- -D warnings
             cargo test --locked --no-fail-fast -p ncmesh --lib
             cargo test --locked --no-fail-fast -p mesh-relay
             cargo test --locked --no-fail-fast -p ncmesh-vpn-core
             cargo test --locked --no-fail-fast -p ncmesh-vpn-linux
+            cargo test --locked --no-fail-fast -p ncmesh-mcp

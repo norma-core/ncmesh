@@ -177,6 +177,16 @@ public actor LiveEngineActor {
         try engine.renamePeer(peerNodeIdHex: peerNodeIdHex, newName: newName)
     }
 
+    public func bindDnsName(label: String, peerNodeIdHex: String) throws {
+        let engine = try ensureBackend()
+        try engine.bindDnsName(label: label, peerNodeIdHex: peerNodeIdHex)
+    }
+
+    public func unbindDnsName(label: String) throws {
+        let engine = try ensureBackend()
+        try engine.unbindDnsName(label: label)
+    }
+
     public func removePeer(peerNodeIdHex: String) throws {
         let engine = try ensureBackend()
         try engine.removePeer(peerNodeIdHex: peerNodeIdHex)

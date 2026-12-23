@@ -297,6 +297,21 @@ impl<'a> DnsSettings<'a> {
     pub const fn reply_capacity_slack(&self) -> usize {
         32
     }
+
+    /// Maximum explicit custom `*.mesh` DNS name bindings stored and persisted.
+    pub const fn max_dns_bindings(&self) -> usize {
+        self.0.max_dns_bindings
+    }
+
+    /// Maximum character length of a custom DNS binding label (excluding `.mesh`, so +5 <= 253).
+    pub const fn max_binding_name_len(&self) -> usize {
+        248
+    }
+
+    /// Maximum `.`-separated sub-labels allowed in a custom DNS binding label (e.g. `db.staging`).
+    pub const fn max_binding_sublabels(&self) -> usize {
+        8
+    }
 }
 
 /// Scoped view over peer, relay, and FFI bounds.
@@ -753,6 +768,143 @@ impl<'a> IdentityBackupSettings<'a> {
     }
 }
 
+/// Scoped view over single-master-key multi-identity keyring parameters and bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityKeyringSettings<'a>(&'a VpnSettings);
+
+impl<'a> IdentityKeyringSettings<'a> {
+    /// Reserved primary identity identifier mapping directly to `<root>` + `<root>/.crypto_seed`.
+    pub const fn default_identity_id(&self) -> &'static str {
+        "default"
+    }
+
+    /// Crash-atomic registry metadata filename under `<root>`.
+    pub const fn registry_filename(&self) -> &'static str {
+        "identities.tsv"
+    }
+
+    /// Supported `identities.tsv` schema version.
+    pub const fn registry_schema_version(&self) -> u32 {
+        1
+    }
+
+    /// Subdirectory under `<root>` holding named child/imported identity directories.
+    pub const fn identities_subdir(&self) -> &'static str {
+        "identities"
+    }
+
+    /// Subdirectory under `<root>/identities/<id>/` holding durable peer/desktop state.
+    pub const fn state_subdir(&self) -> &'static str {
+        "state"
+    }
+
+    /// Subdirectory under `<root>/identities/<id>/` holding transient hydrated `.crypto_seed`.
+    pub const fn seed_subdir(&self) -> &'static str {
+        "seed"
+    }
+
+    /// Filename under `<root>/identities/<id>/` storing an AEAD-wrapped imported root seed.
+    pub const fn wrapped_seed_filename(&self) -> &'static str {
+        ".wrapped_seed"
+    }
+
+    /// Temp filename prefix in `<root>` for crash-atomic `identities.tsv` rename.
+    pub const fn temp_file_prefix(&self) -> &'static str {
+        ".identities."
+    }
+
+    /// Temp filename suffix in `<root>` for crash-atomic `identities.tsv` rename.
+    pub const fn temp_file_suffix(&self) -> &'static str {
+        ".tmp"
+    }
+
+    /// Prefix for `0700` ephemeral identity temp directories.
+    pub const fn ephemeral_dir_prefix(&self) -> &'static str {
+        "ncmesh-ephemeral-"
+    }
+
+    /// Domain separator prefix for deterministic child root seed derivation.
+    pub const fn child_seed_domain(&self) -> &'static [u8] {
+        b"ncmesh/local-identity/v1|"
+    }
+
+    /// Domain separator for deriving the wrapping master key from the root master seed.
+    pub const fn wrap_master_domain(&self) -> &'static [u8] {
+        b"ncmesh/identity-wrap/v1"
+    }
+
+    /// Domain separator for deriving the 32-byte ChaCha20 wrapping encryption key.
+    pub const fn wrap_enc_domain(&self) -> &'static [u8] {
+        b"ncmesh/identity-wrap/v1/chacha20-enc"
+    }
+
+    /// Domain separator for deriving the 48-byte HMAC-SHA-384 wrapping authentication key.
+    pub const fn wrap_mac_domain(&self) -> &'static [u8] {
+        b"ncmesh/identity-wrap/v1/hmac-sha384"
+    }
+
+    /// Binary envelope magic for `.wrapped_seed` files.
+    pub const fn wrap_magic(&self) -> &'static [u8; 8] {
+        b"NCMWRP01"
+    }
+
+    /// Binary envelope version for `.wrapped_seed` files.
+    pub const fn wrap_format_version(&self) -> u8 {
+        1
+    }
+
+    /// Cipher suite ID for ChaCha20 + Encrypt-then-MAC HMAC-SHA-384 seed wrapping.
+    pub const fn wrap_cipher_id(&self) -> u8 {
+        1
+    }
+
+    /// RFC 8439 ChaCha20 nonce length in bytes for wrapped seeds.
+    pub const fn wrap_nonce_len(&self) -> usize {
+        12
+    }
+
+    /// Fixed authenticated header length in bytes for `.wrapped_seed` (8 magic + 4 meta + 12 nonce).
+    pub const fn wrap_header_len(&self) -> usize {
+        24
+    }
+
+    /// HMAC-SHA-384 tag length in bytes for `.wrapped_seed`.
+    pub const fn wrap_mac_len(&self) -> usize {
+        ncmesh::sys::MESH_HASH_SIZE
+    }
+
+    /// Initial RFC 8439 ChaCha20 block counter for wrapped seeds.
+    pub const fn wrap_chacha20_initial_counter(&self) -> u32 {
+        1
+    }
+
+    /// Maximum total identities managed by an [`crate::identity_keyring::IdentityRegistry`]
+    /// (including `"default"`, persistent, and ephemeral identities).
+    pub const fn max_identities(&self) -> usize {
+        self.0.max_identities
+    }
+
+    /// Maximum length in ASCII bytes of a local identity identifier.
+    pub const fn max_identity_id_len(&self) -> usize {
+        48
+    }
+
+    /// Maximum accepted byte length when reading `<root>/identities.tsv`.
+    pub const fn max_registry_bytes(&self) -> usize {
+        self.0.max_identity_registry_bytes
+    }
+
+    /// Maximum accepted line count when parsing `<root>/identities.tsv`.
+    pub const fn max_registry_lines(&self) -> usize {
+        self.0.max_identity_registry_lines
+    }
+
+    /// Initial buffer capacity hint when serializing `identities.tsv`.
+    pub const fn registry_tsv_initial_capacity(&self) -> usize {
+        512
+    }
+}
+
 /// Root settings aggregate for `ncmesh-vpn-core`.
 #[derive(Debug, Clone)]
 pub struct VpnSettings {
@@ -768,6 +920,7 @@ pub struct VpnSettings {
     dns_port: u16,
     dns_ttl_secs: u32,
     dns_max_payload_len: usize,
+    max_dns_bindings: usize,
     max_peers: usize,
     max_relays: usize,
     max_dns_concurrent_lookups: usize,
@@ -789,6 +942,9 @@ pub struct VpnSettings {
     exit_server_default: bool,
     backup_kdf_iterations: u32,
     backup_min_kdf_iterations: u32,
+    max_identities: usize,
+    max_identity_registry_bytes: usize,
+    max_identity_registry_lines: usize,
 }
 
 impl Default for VpnSettings {
@@ -808,6 +964,7 @@ impl Default for VpnSettings {
             dns_port: 53,
             dns_ttl_secs: 60,
             dns_max_payload_len: 512,
+            max_dns_bindings: 128,
             max_peers: 128,
             max_relays: 32,
             max_dns_concurrent_lookups: 8,
@@ -829,6 +986,9 @@ impl Default for VpnSettings {
             exit_server_default: false,
             backup_kdf_iterations: 210_000,
             backup_min_kdf_iterations: 100_000,
+            max_identities: 32,
+            max_identity_registry_bytes: 128 * 1024,
+            max_identity_registry_lines: 512,
         }
     }
 }
@@ -876,6 +1036,22 @@ impl VpnSettings {
 
     pub fn identity_backup(&self) -> IdentityBackupSettings<'_> {
         IdentityBackupSettings(self)
+    }
+
+    pub fn identity_keyring(&self) -> IdentityKeyringSettings<'_> {
+        IdentityKeyringSettings(self)
+    }
+
+    /// Builder override for max explicit `*.mesh` DNS name bindings (useful in tests).
+    pub fn with_max_dns_bindings(mut self, cap: usize) -> Self {
+        self.max_dns_bindings = cap.max(1);
+        self
+    }
+
+    /// Builder override for max managed identities in `IdentityRegistry` (useful in tests).
+    pub fn with_max_identities(mut self, cap: usize) -> Self {
+        self.max_identities = cap.max(1);
+        self
     }
 
     /// Builder override for PBKDF2-HMAC-SHA-384 iteration counts (useful in fast unit tests).

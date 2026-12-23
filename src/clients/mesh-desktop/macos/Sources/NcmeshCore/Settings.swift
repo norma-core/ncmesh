@@ -206,6 +206,14 @@ public struct NcmeshSettings: Sendable, Equatable {
         }
     }
 
+    /// Single-master-key Keychain and encrypted backup settings.
+    ///
+    /// **Single-master-key invariant:** macOS Keychain stores ONLY ONE item per installation
+    /// (`keychainServiceName` + `keychainAccountName`, defaulting to `"root-crypto-seed"` for
+    /// zero-migration backward compatibility with existing `ncmesh.app` installs). Child local
+    /// identities are derived deterministically from that single master seed, and imported
+    /// external `.ncmesh-id` backups are wrapped at rest using a key derived from the same
+    /// master seed — never creating additional Keychain entries.
     public struct IdentitySecurityConfig: Sendable, Equatable {
         public let keychainServiceName: String
         public let keychainAccountName: String
@@ -218,6 +226,15 @@ public struct NcmeshSettings: Sendable, Equatable {
         public let defaultBackupFilename: String
         public let exportAuthReason: String
         public let importAuthReason: String
+
+        /// Canonical Keychain service for the single local master seed.
+        public var masterKeychainServiceName: String { keychainServiceName }
+
+        /// Canonical Keychain account for the single local master seed (reuses `"root-crypto-seed"`).
+        public var masterKeychainAccountName: String { keychainAccountName }
+
+        /// Enforced invariant: macOS Keychain stores at most one seed item (the master seed).
+        public var maxKeychainSeedItems: Int { 1 }
 
         public init(
             keychainServiceName: String = "net.normacore.ncmesh.desktop.seed",
@@ -294,6 +311,8 @@ public struct NcmeshSettings: Sendable, Equatable {
     public func enginePollNanoseconds() -> UInt64 {
         UInt64(max(0.2, telemetry.enginePollIntervalSeconds) * 1_000_000_000)
     }
+    public func masterKeychainServiceName() -> String { identitySecurity.masterKeychainServiceName }
+    public func masterKeychainAccountName() -> String { identitySecurity.masterKeychainAccountName }
     public func defaultStateDirectoryURL() -> URL {
         if let overridePath = bundle.stateDirectoryOverridePath, !overridePath.isEmpty {
             return URL(fileURLWithPath: overridePath, isDirectory: true)
