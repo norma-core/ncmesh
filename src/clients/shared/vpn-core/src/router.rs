@@ -1117,6 +1117,37 @@ impl Router {
             .collect()
     }
 
+    /// Counts active custom `*.mesh` DNS bindings whose target peer is still registered.
+    pub(crate) fn dns_binding_count(&self) -> usize {
+        self.dns_aliases
+            .values()
+            .filter(|nid| self.peers.contains_key(*nid))
+            .count()
+    }
+
+    /// Resolves ONLY an exact explicit custom `*.mesh` DNS alias (never falling back to
+    /// rightmost labels or primary hostnames). Used by `MultiIdentityHub` split-DNS.
+    pub(crate) fn resolve_dns_exact_alias(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {
+        let trimmed = host_label.trim();
+        if trimmed.is_empty() || !trimmed.is_ascii() {
+            return None;
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        let suffix_dot = format!(".{}", self.settings.dns().suffix());
+        let suffix_dot_root = format!("{suffix_dot}.");
+        let without_suffix = lowered
+            .strip_suffix(&suffix_dot_root)
+            .or_else(|| lowered.strip_suffix(&suffix_dot))
+            .unwrap_or(&lowered);
+
+        if without_suffix.is_empty() || without_suffix.split('.').any(str::is_empty) {
+            return None;
+        }
+        let &nid = self.dns_aliases.get(without_suffix)?;
+        let peer = self.peers.get(&nid)?;
+        Some((peer.overlay_ipv6, peer.cgnat_ipv4))
+    }
+
     /// Resolves a `*.mesh` hostname (explicit DNS binding, local node, peer primary hostname,
     /// or peer short_id) to `(overlay_ipv6, cgnat_ipv4)`.
     pub fn resolve_dns(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {

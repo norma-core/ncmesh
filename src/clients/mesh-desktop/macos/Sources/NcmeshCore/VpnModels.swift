@@ -4,6 +4,7 @@ import Foundation
 
 public enum MainTab: String, CaseIterable, Identifiable, Sendable {
     case peers
+    case identities
     case relays
     case pair
     case events
@@ -14,6 +15,7 @@ public enum MainTab: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .peers: return "Peers & Paths"
+        case .identities: return "Identities"
         case .relays: return "Relays"
         case .pair: return "Pair & Share"
         case .events: return "Live Events"
@@ -24,6 +26,7 @@ public enum MainTab: String, CaseIterable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .peers: return "point.3.connected.trianglepath.dotted"
+        case .identities: return "person.2.badge.key"
         case .relays: return "server.rack"
         case .pair: return "link"
         case .events: return "waveform.path.ecg"
@@ -724,6 +727,127 @@ public struct LocalIdentity: Equatable, Sendable {
     }
 }
 
+/// Summary of one local identity slot managed simultaneously by `MultiIdentityHub`.
+public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable, Sendable {
+    public let id: String
+    public let kind: String
+    public let generation: UInt64
+    public let ephemeral: Bool
+    public let running: Bool
+    public let nodeId: String
+    public let shortId: String
+    public let overlayIpv6: String
+    public let cgnatIpv4: String
+    public let peersOnline: UInt64
+    public let peersTotal: UInt64
+    public let rxMbps: Double
+    public let txMbps: Double
+    public let dnsBindingsCount: UInt64
+
+    public init(
+        id: String,
+        kind: String,
+        generation: UInt64 = 0,
+        ephemeral: Bool = false,
+        running: Bool = false,
+        nodeId: String,
+        shortId: String,
+        overlayIpv6: String,
+        cgnatIpv4: String,
+        peersOnline: UInt64 = 0,
+        peersTotal: UInt64 = 0,
+        rxMbps: Double = 0.0,
+        txMbps: Double = 0.0,
+        dnsBindingsCount: UInt64 = 0
+    ) {
+        self.id = id
+        self.kind = kind
+        self.generation = generation
+        self.ephemeral = ephemeral
+        self.running = running
+        self.nodeId = nodeId
+        self.shortId = shortId
+        self.overlayIpv6 = overlayIpv6
+        self.cgnatIpv4 = cgnatIpv4
+        self.peersOnline = peersOnline
+        self.peersTotal = peersTotal
+        self.rxMbps = rxMbps
+        self.txMbps = txMbps
+        self.dnsBindingsCount = dnsBindingsCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, generation, ephemeral, running
+        case nodeId, shortId, overlayIpv6, cgnatIpv4
+        case peersOnline, peersTotal, rxMbps, txMbps, dnsBindingsCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "derived"
+        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
+        ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        shortId = try c.decodeIfPresent(String.self, forKey: .shortId) ?? ""
+        overlayIpv6 = try c.decodeIfPresent(String.self, forKey: .overlayIpv6) ?? ""
+        cgnatIpv4 = try c.decodeIfPresent(String.self, forKey: .cgnatIpv4) ?? ""
+        peersOnline = try c.decodeIfPresent(UInt64.self, forKey: .peersOnline) ?? 0
+        peersTotal = try c.decodeIfPresent(UInt64.self, forKey: .peersTotal) ?? 0
+        rxMbps = try c.decodeIfPresent(Double.self, forKey: .rxMbps) ?? 0.0
+        txMbps = try c.decodeIfPresent(Double.self, forKey: .txMbps) ?? 0.0
+        dnsBindingsCount = try c.decodeIfPresent(UInt64.self, forKey: .dnsBindingsCount) ?? 0
+    }
+
+    public var isDefault: Bool {
+        id == "default" || kind == "default"
+    }
+
+    public var kindBadgeLabel: String {
+        switch kind.lowercased() {
+        case "default":
+            return "Master"
+        case "imported":
+            return "Imported"
+        default:
+            return generation > 0 ? "Derived #\(generation)" : "Derived"
+        }
+    }
+}
+
+/// Hub-level response decoded from `ncmesh_vpn_identities_json` / `list_identities`.
+public struct HubIdentitiesPayload: Decodable, Equatable, Sendable {
+    public let identities: [LocalIdentitySummary]
+    public let activeLocalIpv6Addrs: [String]
+    public let activeLocalIpv4Addrs: [String]
+    public let allUnderlayExcludedIps: [String]
+
+    public init(
+        identities: [LocalIdentitySummary],
+        activeLocalIpv6Addrs: [String] = [],
+        activeLocalIpv4Addrs: [String] = [],
+        allUnderlayExcludedIps: [String] = []
+    ) {
+        self.identities = identities
+        self.activeLocalIpv6Addrs = activeLocalIpv6Addrs
+        self.activeLocalIpv4Addrs = activeLocalIpv4Addrs
+        self.allUnderlayExcludedIps = allUnderlayExcludedIps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identities, activeLocalIpv6Addrs, activeLocalIpv4Addrs, allUnderlayExcludedIps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        identities = try c.decodeIfPresent([LocalIdentitySummary].self, forKey: .identities) ?? []
+        activeLocalIpv6Addrs = try c.decodeIfPresent([String].self, forKey: .activeLocalIpv6Addrs) ?? []
+        activeLocalIpv4Addrs = try c.decodeIfPresent([String].self, forKey: .activeLocalIpv4Addrs) ?? []
+        allUnderlayExcludedIps = try c.decodeIfPresent([String].self, forKey: .allUnderlayExcludedIps) ?? []
+    }
+}
+
 public struct TunnelPosture: Equatable, Sendable {
     public var interfaceName: String
     public var interfaceModeLabel: String
@@ -941,8 +1065,36 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
             return "Peer could not be found for diagnostic ping."
         case ("ncmesh_vpn_start", -6):
             return "Failed to start the VPN engine. Check that the local UDP port is available."
-        case ("ncmesh_vpn_share_uri", -2):
+        case ("ncmesh_vpn_share_uri", -2), ("ncmesh_vpn_identity_share_uri", -2):
             return "Start the VPN engine before generating a shareable pairing URI."
+        case ("ncmesh_vpn_identity_create", -1):
+            return "Invalid identity name (or name already exists). Use lowercase letters, digits, hyphens, or underscores (not 'default')."
+        case ("ncmesh_vpn_identity_create", -4):
+            return "Maximum local identities limit reached. Delete an unused identity first."
+        case ("ncmesh_vpn_identity_delete", -1):
+            return "The default master identity cannot be deleted."
+        case ("ncmesh_vpn_identity_delete", -5):
+            return "Identity could not be found."
+        case ("ncmesh_vpn_identity_start", -5):
+            return "Identity could not be found to start."
+        case ("ncmesh_vpn_identity_stop", -5):
+            return "Identity could not be found to stop."
+        case ("ncmesh_vpn_identity_add_relay", -1):
+            return "Invalid relay address. Enter host or host:port (e.g. mesh.normacore.dev:443 for UDP or TCP)."
+        case ("ncmesh_vpn_identity_add_relay", -4):
+            return "Relay list is full. Remove an existing relay before adding another."
+        case ("ncmesh_vpn_identity_pair_uri", -1):
+            return "Invalid pairing URI. Paste a complete ncmesh:// link from your peer."
+        case ("ncmesh_vpn_identity_bind_dns_name", -1):
+            return "Invalid *.mesh DNS name or collision with an existing hostname."
+        case ("ncmesh_vpn_identity_bind_dns_name", -4):
+            return "DNS binding limit reached. Remove an existing binding before adding another."
+        case ("ncmesh_vpn_identity_bind_dns_name", -5):
+            return "Peer could not be found for DNS name binding."
+        case ("ncmesh_vpn_identity_unbind_dns_name", -1):
+            return "Invalid *.mesh DNS name."
+        case ("ncmesh_vpn_identity_unbind_dns_name", -5):
+            return "DNS name binding was not found."
         default:
             break
         }
@@ -996,6 +1148,31 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_inject_outbound_packet": return "sending a tunnel packet"
         case "ncmesh_vpn_set_inbound_callback", "ncmesh_vpn_set_inbound_callback(nil)":
             return "configuring tunnel packet delivery"
+        case "ncmesh_vpn_identities_json": return "listing local identities"
+        case "ncmesh_vpn_identity_create": return "creating a local identity"
+        case "ncmesh_vpn_identity_start": return "starting a local identity"
+        case "ncmesh_vpn_identity_stop": return "stopping a local identity"
+        case "ncmesh_vpn_identity_delete": return "deleting a local identity"
+        case "ncmesh_vpn_identity_snapshot_json": return "reading identity status"
+        case "ncmesh_vpn_identity_diagnostics_text": return "collecting identity diagnostics"
+        case "ncmesh_vpn_identity_share_uri": return "generating an identity shareable URI"
+        case "ncmesh_vpn_identity_pair_uri": return "pairing a peer on this identity"
+        case "ncmesh_vpn_identity_add_relay": return "adding a relay"
+        case "ncmesh_vpn_identity_remove_relay": return "removing a relay"
+        case "ncmesh_vpn_identity_restore_default_relays": return "restoring default relays"
+        case "ncmesh_vpn_identity_set_relay_only": return "updating relay-only mode"
+        case "ncmesh_vpn_identity_set_exit_node": return "updating the exit node"
+        case "ncmesh_vpn_identity_set_peer_exit_allowed": return "updating exit node permission"
+        case "ncmesh_vpn_identity_set_split_dns": return "updating split DNS"
+        case "ncmesh_vpn_identity_set_cgnat_ipv4": return "updating IPv4 CGNAT mapping"
+        case "ncmesh_vpn_identity_reprobe_peer": return "re-probing peer paths"
+        case "ncmesh_vpn_identity_rename_peer": return "renaming a peer"
+        case "ncmesh_vpn_identity_bind_dns_name": return "binding a *.mesh DNS name"
+        case "ncmesh_vpn_identity_unbind_dns_name": return "removing a *.mesh DNS name binding"
+        case "ncmesh_vpn_identity_remove_peer": return "removing a peer"
+        case "ncmesh_vpn_identity_ping_peer": return "pinging a peer"
+        case "ncmesh_vpn_identity_export_backup_json": return "exporting an identity backup"
+        case "ncmesh_vpn_identity_import_backup_json": return "importing an identity backup"
         default:
             return "the VPN operation"
         }
@@ -1027,6 +1204,33 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func snapshotJson() throws -> String
     func diagnosticsText() throws -> String
     func parseUriPreview(_ uri: String) throws -> VpnUriPreviewPayload
+
+    // Simultaneous Multi-Identity Hub operations
+    func identitiesJson() throws -> String
+    func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) throws
+    func startIdentity(id: String) throws
+    func stopIdentity(id: String) throws
+    func deleteIdentity(id: String) throws
+    func snapshotJson(identityId: String) throws -> String
+    func diagnosticsText(identityId: String) throws -> String
+    func shareUri(identityId: String, options: ShareUriOptions) throws -> String
+    func pairUri(identityId: String, uri: String) throws
+    func addRelay(identityId: String, address: String, proto: RelayProtocol) throws
+    func removeRelay(identityId: String, address: String, proto: RelayProtocol) throws
+    func restoreDefaultRelays(identityId: String) throws
+    func setRelayOnly(identityId: String, enabled: Bool) throws
+    func setExitNode(identityId: String, peerNodeIdHex: String?) throws
+    func setPeerExitAllowed(identityId: String, peerNodeIdHex: String, allowed: Bool) throws
+    func setSplitDns(identityId: String, enabled: Bool) throws
+    func setCgnatIpv4(identityId: String, enabled: Bool) throws
+    func reprobePeer(identityId: String, peerNodeIdHex: String) throws
+    func renamePeer(identityId: String, peerNodeIdHex: String, newName: String) throws
+    func bindDnsName(identityId: String, label: String, peerNodeIdHex: String) throws
+    func unbindDnsName(identityId: String, label: String) throws
+    func removePeer(identityId: String, peerNodeIdHex: String) throws
+    func pingPeer(identityId: String, peerNodeIdHex: String) throws
+    func exportIdentityBackupJson(identityId: String, passphrase: String) throws -> String
+    func importIdentityBackupJson(identityId: String, armoredBackup: String, passphrase: String) throws -> String
 }
 
 public extension VpnEngineBackend {
@@ -1034,5 +1238,113 @@ public extension VpnEngineBackend {
 
     func parseUriPreview(_ uri: String) throws -> VpnUriPreviewPayload {
         try VpnFFIBridge.parseUriPreview(uri)
+    }
+
+    func identitiesJson() throws -> String {
+        #"{"identities":[],"active_local_ipv6_addrs":[],"active_local_ipv4_addrs":[],"all_underlay_excluded_ips":[]}"#
+    }
+
+    func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) throws {
+        throw VpnBridgeError.engineUnavailable("Multi-identity create is not supported by this backend.")
+    }
+
+    func startIdentity(id: String) throws {
+        if id.isEmpty || id == "default" {
+            try start()
+            return
+        }
+        throw VpnBridgeError.engineUnavailable("Multi-identity start is not supported by this backend.")
+    }
+
+    func stopIdentity(id: String) throws {
+        if id.isEmpty || id == "default" {
+            try stop()
+            return
+        }
+        throw VpnBridgeError.engineUnavailable("Multi-identity stop is not supported by this backend.")
+    }
+
+    func deleteIdentity(id: String) throws {
+        throw VpnBridgeError.engineUnavailable("Multi-identity delete is not supported by this backend.")
+    }
+
+    func snapshotJson(identityId: String) throws -> String {
+        try snapshotJson()
+    }
+
+    func diagnosticsText(identityId: String) throws -> String {
+        try diagnosticsText()
+    }
+
+    func shareUri(identityId: String, options: ShareUriOptions) throws -> String {
+        try shareUri(options: options)
+    }
+
+    func pairUri(identityId: String, uri: String) throws {
+        try pairUri(uri)
+    }
+
+    func addRelay(identityId: String, address: String, proto: RelayProtocol) throws {
+        try addRelay(address: address, proto: proto)
+    }
+
+    func removeRelay(identityId: String, address: String, proto: RelayProtocol) throws {
+        try removeRelay(address: address, proto: proto)
+    }
+
+    func restoreDefaultRelays(identityId: String) throws {
+        try restoreDefaultRelays()
+    }
+
+    func setRelayOnly(identityId: String, enabled: Bool) throws {
+        try setRelayOnly(enabled)
+    }
+
+    func setExitNode(identityId: String, peerNodeIdHex: String?) throws {
+        try setExitNode(peerNodeIdHex)
+    }
+
+    func setPeerExitAllowed(identityId: String, peerNodeIdHex: String, allowed: Bool) throws {
+        try setPeerExitAllowed(peerNodeIdHex: peerNodeIdHex, allowed: allowed)
+    }
+
+    func setSplitDns(identityId: String, enabled: Bool) throws {
+        try setSplitDns(enabled)
+    }
+
+    func setCgnatIpv4(identityId: String, enabled: Bool) throws {
+        try setCgnatIpv4(enabled)
+    }
+
+    func reprobePeer(identityId: String, peerNodeIdHex: String) throws {
+        try reprobePeer(peerNodeIdHex: peerNodeIdHex)
+    }
+
+    func renamePeer(identityId: String, peerNodeIdHex: String, newName: String) throws {
+        try renamePeer(peerNodeIdHex: peerNodeIdHex, newName: newName)
+    }
+
+    func bindDnsName(identityId: String, label: String, peerNodeIdHex: String) throws {
+        try bindDnsName(label: label, peerNodeIdHex: peerNodeIdHex)
+    }
+
+    func unbindDnsName(identityId: String, label: String) throws {
+        try unbindDnsName(label: label)
+    }
+
+    func removePeer(identityId: String, peerNodeIdHex: String) throws {
+        try removePeer(peerNodeIdHex: peerNodeIdHex)
+    }
+
+    func pingPeer(identityId: String, peerNodeIdHex: String) throws {
+        try pingPeer(peerNodeIdHex: peerNodeIdHex)
+    }
+
+    func exportIdentityBackupJson(identityId: String, passphrase: String) throws -> String {
+        throw VpnBridgeError.engineUnavailable("Hub identity backup export is not supported by this backend.")
+    }
+
+    func importIdentityBackupJson(identityId: String, armoredBackup: String, passphrase: String) throws -> String {
+        throw VpnBridgeError.engineUnavailable("Hub identity backup import is not supported by this backend.")
     }
 }

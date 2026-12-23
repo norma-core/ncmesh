@@ -281,6 +281,14 @@ pub fn is_valid_exit_ip(ip: IpAddr, plan: &AddressSpacePlan, settings: &VpnSetti
 /// Lookup interface used by the pure split-DNS responder to resolve `<host>.mesh`.
 pub trait DnsLookup {
     fn lookup_mesh_host(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)>;
+
+    /// Whether `maybe_answer_mesh_dns` should fall back to looking up the rightmost label
+    /// when a multi-label `host_part` misses. Implementations that perform their own
+    /// multi-label & identity-scoped resolution (such as `MultiIdentityHub`) return `false`
+    /// so `<unknown>.<identity>.mesh` returns `NXDOMAIN` instead of `<identity>`'s own IP.
+    fn allow_rightmost_fallback(&self, _host_part: &str) -> bool {
+        true
+    }
 }
 
 /// Outcome of inspecting an outbound packet for local `*.mesh` UDP/53 split-DNS interception.
@@ -369,6 +377,9 @@ pub fn maybe_answer_mesh_dns<L: DnsLookup>(
                 None
             } else {
                 lookup.lookup_mesh_host(host_part).or_else(|| {
+                    if !lookup.allow_rightmost_fallback(host_part) {
+                        return None;
+                    }
                     host_part
                         .rsplit_once('.')
                         .and_then(|(_, rightmost)| (!rightmost.is_empty()).then_some(rightmost))

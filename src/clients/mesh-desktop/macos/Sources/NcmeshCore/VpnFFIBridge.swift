@@ -31,6 +31,8 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
     public let relays: [RelaySnapshot]
     public let events: [EventSnapshot]
     public let underlayExcludedIps: [String]
+    public let activeLocalIpv6Addrs: [String]
+    public let activeLocalIpv4Addrs: [String]
 
     private enum CodingKeys: String, CodingKey {
         case version, running, status, relayOnly, splitDnsEnabled, cgnatIpv4Enabled
@@ -39,6 +41,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         case cgnatIpv4Shifted, cgnatIpv4ShiftReason
         case addressSpaceProbeSource, addressSpaceConflicts
         case local, metrics, peers, dnsBindings, relays, events, underlayExcludedIps
+        case activeLocalIpv6Addrs, activeLocalIpv4Addrs
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +72,8 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         relays = try c.decodeIfPresent([RelaySnapshot].self, forKey: .relays) ?? []
         events = try c.decodeIfPresent([EventSnapshot].self, forKey: .events) ?? []
         underlayExcludedIps = try c.decodeIfPresent([String].self, forKey: .underlayExcludedIps) ?? []
+        activeLocalIpv6Addrs = try c.decodeIfPresent([String].self, forKey: .activeLocalIpv6Addrs) ?? []
+        activeLocalIpv4Addrs = try c.decodeIfPresent([String].self, forKey: .activeLocalIpv4Addrs) ?? []
     }
 
     public struct LocalNodeSnapshot: Decodable, Sendable {
@@ -462,6 +467,19 @@ public enum VpnSnapshotDecoder {
             throw VpnBridgeError.invalidSnapshotJson(error.localizedDescription)
         }
     }
+
+    public static func decodeIdentities(_ json: String) throws -> HubIdentitiesPayload {
+        guard let data = json.data(using: .utf8) else {
+            throw VpnBridgeError.invalidUtf8
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do {
+            return try decoder.decode(HubIdentitiesPayload.self, from: data)
+        } catch {
+            throw VpnBridgeError.invalidSnapshotJson(error.localizedDescription)
+        }
+    }
 }
 
 // MARK: - Inbound Packet Callback Trampoline
@@ -829,6 +847,300 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
             let raw = ncmesh_vpn_diagnostics_text(h)
             return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_diagnostics_text")
         }
+    }
+
+    // MARK: - Simultaneous Multi-Identity Hub FFI
+
+    public func identitiesJson() throws -> String {
+        try withHandle { h in
+            let raw = ncmesh_vpn_identities_json(h)
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identities_json")
+        }
+    }
+
+    public func identities() throws -> HubIdentitiesPayload {
+        let json = try identitiesJson()
+        return try VpnSnapshotDecoder.decodeIdentities(json)
+    }
+
+    public func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) throws {
+        try withHandle { h in
+            let code = id.withCString { idPtr in
+                ncmesh_vpn_identity_create(h, idPtr, ephemeral, autoStart)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_create")
+        }
+    }
+
+    public func startIdentity(id: String) throws {
+        try withHandle { h in
+            let code = id.withCString { idPtr in
+                ncmesh_vpn_identity_start(h, idPtr)
+            }
+            if code != NCMESH_VPN_OK.rawValue && code != NCMESH_VPN_ERR_ALREADY_STARTED.rawValue {
+                throw VpnBridgeError.ffiError(code: code, operation: "ncmesh_vpn_identity_start")
+            }
+        }
+    }
+
+    public func stopIdentity(id: String) throws {
+        try withHandle { h in
+            let code = id.withCString { idPtr in
+                ncmesh_vpn_identity_stop(h, idPtr)
+            }
+            if code != NCMESH_VPN_OK.rawValue && code != NCMESH_VPN_ERR_NOT_STARTED.rawValue {
+                throw VpnBridgeError.ffiError(code: code, operation: "ncmesh_vpn_identity_stop")
+            }
+        }
+    }
+
+    public func deleteIdentity(id: String) throws {
+        try withHandle { h in
+            let code = id.withCString { idPtr in
+                ncmesh_vpn_identity_delete(h, idPtr)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_delete")
+        }
+    }
+
+    public func snapshotJson(identityId: String) throws -> String {
+        try withHandle { h in
+            let raw = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_snapshot_json(h, idPtr)
+            }
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identity_snapshot_json")
+        }
+    }
+
+    public func diagnosticsText(identityId: String) throws -> String {
+        try withHandle { h in
+            let raw = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_diagnostics_text(h, idPtr)
+            }
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identity_diagnostics_text")
+        }
+    }
+
+    public func shareUri(identityId: String, options: ShareUriOptions) throws -> String {
+        try withHandle { h in
+            let raw = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_share_uri(
+                    h,
+                    idPtr,
+                    options.permanentPrivate,
+                    options.embedOperatorRelays,
+                    options.includeDirectLanHint
+                )
+            }
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identity_share_uri")
+        }
+    }
+
+    public func pairUri(identityId: String, uri: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                uri.withCString { uriPtr in
+                    ncmesh_vpn_identity_pair_uri(h, idPtr, uriPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_pair_uri")
+        }
+    }
+
+    public func addRelay(identityId: String, address: String, proto: RelayProtocol) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                address.withCString { addrPtr in
+                    ncmesh_vpn_identity_add_relay(h, idPtr, addrPtr, proto == .tcp)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_add_relay")
+        }
+    }
+
+    public func removeRelay(identityId: String, address: String, proto: RelayProtocol) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                address.withCString { addrPtr in
+                    ncmesh_vpn_identity_remove_relay(h, idPtr, addrPtr, proto == .tcp)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_remove_relay")
+        }
+    }
+
+    public func restoreDefaultRelays(identityId: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_restore_default_relays(h, idPtr)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_restore_default_relays")
+        }
+    }
+
+    public func setRelayOnly(identityId: String, enabled: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_set_relay_only(h, idPtr, enabled)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_relay_only")
+        }
+    }
+
+    public func setExitNode(identityId: String, peerNodeIdHex: String?) throws {
+        try withHandle { h in
+            let code: Int32 = identityId.withCString { idPtr in
+                Self.withOptionalCString(peerNodeIdHex) { peerPtr in
+                    ncmesh_vpn_identity_set_exit_node(h, idPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_exit_node")
+        }
+    }
+
+    public func setPeerExitAllowed(identityId: String, peerNodeIdHex: String, allowed: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_identity_set_peer_exit_allowed(h, idPtr, peerPtr, allowed)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_peer_exit_allowed")
+        }
+    }
+
+    public func setSplitDns(identityId: String, enabled: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_set_split_dns(h, idPtr, enabled)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_split_dns")
+        }
+    }
+
+    public func setCgnatIpv4(identityId: String, enabled: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_set_cgnat_ipv4(h, idPtr, enabled)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_cgnat_ipv4")
+        }
+    }
+
+    public func reprobePeer(identityId: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_identity_reprobe_peer(h, idPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_reprobe_peer")
+        }
+    }
+
+    public func renamePeer(identityId: String, peerNodeIdHex: String, newName: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    newName.withCString { namePtr in
+                        ncmesh_vpn_identity_rename_peer(h, idPtr, peerPtr, namePtr)
+                    }
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_rename_peer")
+        }
+    }
+
+    public func bindDnsName(identityId: String, label: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                label.withCString { labelPtr in
+                    peerNodeIdHex.withCString { peerPtr in
+                        ncmesh_vpn_identity_bind_dns_name(h, idPtr, labelPtr, peerPtr)
+                    }
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_bind_dns_name")
+        }
+    }
+
+    public func unbindDnsName(identityId: String, label: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                label.withCString { labelPtr in
+                    ncmesh_vpn_identity_unbind_dns_name(h, idPtr, labelPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_unbind_dns_name")
+        }
+    }
+
+    public func removePeer(identityId: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_identity_remove_peer(h, idPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_remove_peer")
+        }
+    }
+
+    public func pingPeer(identityId: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_identity_ping_peer(h, idPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_ping_peer")
+        }
+    }
+
+    public func exportIdentityBackupJson(identityId: String, passphrase: String) throws -> String {
+        try withHandle { h in
+            let raw = identityId.withCString { idPtr in
+                passphrase.withCString { passPtr in
+                    ncmesh_vpn_identity_export_backup_json(h, idPtr, passPtr)
+                }
+            }
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identity_export_backup_json")
+        }
+    }
+
+    public func exportIdentityBackup(identityId: String, passphrase: String) throws -> IdentityBackupExportPayload {
+        let json = try exportIdentityBackupJson(identityId: identityId, passphrase: passphrase)
+        return try VpnSnapshotDecoder.decodeIdentityExport(json)
+    }
+
+    public func importIdentityBackupJson(
+        identityId: String,
+        armoredBackup: String,
+        passphrase: String
+    ) throws -> String {
+        try withHandle { h in
+            let raw = identityId.withCString { idPtr in
+                armoredBackup.withCString { armoredPtr in
+                    passphrase.withCString { passPtr in
+                        ncmesh_vpn_identity_import_backup_json(h, idPtr, armoredPtr, passPtr)
+                    }
+                }
+            }
+            return try Self.takeOwnedCString(raw, operation: "ncmesh_vpn_identity_import_backup_json")
+        }
+    }
+
+    public func importIdentityBackup(
+        identityId: String,
+        armoredBackup: String,
+        passphrase: String
+    ) throws -> IdentityBackupImportPayload {
+        let json = try importIdentityBackupJson(
+            identityId: identityId,
+            armoredBackup: armoredBackup,
+            passphrase: passphrase
+        )
+        return try VpnSnapshotDecoder.decodeIdentityImport(json)
     }
 
     // MARK: - L3 Packet Data Plane (used by PacketTunnelProvider & loopback tests)

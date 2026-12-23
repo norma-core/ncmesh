@@ -1,5 +1,10 @@
 //! Safe C ABI for Swift / macOS (`include/ncmesh_vpn.h`).
 //!
+//! Backed by [`MultiIdentityHub`] so all legacy `ncmesh_vpn_*` functions work 100%
+//! identically against `"default"`, while `ncmesh_vpn_inject_outbound_packet`,
+//! `ncmesh_vpn_set_inbound_callback`, and `ncmesh_vpn_notify_wake` automatically serve
+//! ALL simultaneously running identities on a single `utun` interface.
+//!
 //! Every `extern "C"` entrypoint:
 //! - Wraps execution in `std::panic::catch_unwind`.
 //! - Validates pointers, lengths, and UTF-8 strings up front.
@@ -12,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::addr_space::{format_occupied_cidrs, probe_host_occupied_ranges};
-use crate::engine::{InboundCallback, VpnConfig, VpnEngine, VpnError};
+use crate::engine::{InboundCallback, VpnConfig, VpnError};
+use crate::hub::MultiIdentityHub;
 use crate::identity_backup::{
     ExportIdentityResult, ImportIdentityResult, export_identity_backup, import_identity_backup,
 };
@@ -21,7 +27,7 @@ use crate::settings::VpnSettings;
 
 /// Opaque C handle type matching `typedef struct NcmeshVpnHandle NcmeshVpnHandle;`.
 pub struct NcmeshVpnHandle {
-    engine: VpnEngine,
+    hub: MultiIdentityHub,
 }
 
 /// C status codes matching `enum NcmeshVpnStatus` in `include/ncmesh_vpn.h`.
@@ -81,6 +87,14 @@ unsafe fn read_optional_str<'a>(
         .map_err(|_| NCMESH_VPN_ERR_INVALID_ARG)
 }
 
+unsafe fn read_identity_id<'a>(ptr: *const c_char, settings: &VpnSettings) -> Result<&'a str, i32> {
+    let kcfg = settings.identity_keyring();
+    match unsafe { read_optional_str(ptr, kcfg.max_identity_id_len()) }? {
+        Some(id) => Ok(id),
+        None => Ok(kcfg.default_identity_id()),
+    }
+}
+
 /// Preserves pointer provenance for opaque C callback `context` across threads.
 struct SendContextPtr(*mut c_void);
 
@@ -138,11 +152,11 @@ fn into_c_string(s: String) -> *mut c_char {
     }
 }
 
-unsafe fn handle_ref<'a>(handle: *mut NcmeshVpnHandle) -> Result<&'a VpnEngine, i32> {
+unsafe fn handle_ref<'a>(handle: *mut NcmeshVpnHandle) -> Result<&'a MultiIdentityHub, i32> {
     if handle.is_null() {
         return Err(NCMESH_VPN_ERR_INVALID_ARG);
     }
-    Ok(&unsafe { &*handle }.engine)
+    Ok(&unsafe { &*handle }.hub)
 }
 
 unsafe fn create_engine_handle(
@@ -196,13 +210,13 @@ unsafe fn create_engine_handle(
     cfg.extra_occupied_cidrs = extra_cidrs_opt;
     cfg.settings = settings;
 
-    match VpnEngine::new(cfg) {
-        Ok(engine) => Box::into_raw(Box::new(NcmeshVpnHandle { engine })),
+    match MultiIdentityHub::new(cfg) {
+        Ok(hub) => Box::into_raw(Box::new(NcmeshVpnHandle { hub })),
         Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// Creates a new stopped VPN engine handle.
+/// Creates a new stopped VPN hub handle (managing `"default"` plus any persisted identities).
 ///
 /// # Safety
 /// Every non-null C string argument must point to a valid NUL-terminated UTF-8 string
@@ -244,7 +258,7 @@ pub extern "C" fn ncmesh_vpn_probe_host_occupied_cidrs() -> *mut c_char {
     .unwrap_or(std::ptr::null_mut())
 }
 
-/// Creates a new stopped VPN engine handle with an optional serialized host-route handoff.
+/// Creates a new stopped VPN hub handle with an optional serialized host-route handoff.
 ///
 /// # Safety
 /// Every non-null C string argument must point to a valid NUL-terminated UTF-8 string
@@ -274,18 +288,18 @@ pub unsafe extern "C" fn ncmesh_vpn_create_with_host_routes(
     result.unwrap_or(std::ptr::null_mut())
 }
 
-/// Starts the VPN engine and underlying `ncmesh::MeshService`.
+/// Starts the `"default"` identity's underlying `ncmesh::MeshService`.
 ///
 /// # Safety
 /// `handle` must be null or a valid pointer returned by `ncmesh_vpn_create` and not yet destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_start(handle: *mut NcmeshVpnHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
-        match engine.start_blocking() {
+        match hub.start_blocking() {
             Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
@@ -293,18 +307,18 @@ pub unsafe extern "C" fn ncmesh_vpn_start(handle: *mut NcmeshVpnHandle) -> i32 {
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
-/// Gracefully stops the VPN engine (idempotent).
+/// Gracefully stops ALL running identities in the hub (idempotent).
 ///
 /// # Safety
 /// `handle` must be null or a valid pointer returned by `ncmesh_vpn_create` and not yet destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_stop(handle: *mut NcmeshVpnHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
-        match engine.stop_blocking() {
+        match hub.stop_blocking() {
             Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
@@ -312,7 +326,7 @@ pub unsafe extern "C" fn ncmesh_vpn_stop(handle: *mut NcmeshVpnHandle) -> i32 {
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
-/// Stops and frees a VPN engine handle.
+/// Stops all running identities and frees a VPN hub handle.
 ///
 /// # Safety
 /// `handle` must be null or a unique, live pointer returned by `ncmesh_vpn_create`
@@ -324,12 +338,12 @@ pub unsafe extern "C" fn ncmesh_vpn_destroy(handle: *mut NcmeshVpnHandle) {
             return;
         }
         let boxed = unsafe { Box::from_raw(handle) };
-        let _ = boxed.engine.stop_blocking();
+        let _ = boxed.hub.stop_blocking();
         drop(boxed);
     }));
 }
 
-/// Injects an outbound raw IPv4/IPv6 packet from TUN into the bounded TX queue.
+/// Injects an outbound raw IPv4/IPv6 packet from the single `utun` interface across ALL active identities.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `packet` must be readable for `len` bytes.
@@ -340,15 +354,15 @@ pub unsafe extern "C" fn ncmesh_vpn_inject_outbound_packet(
     len: usize,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
-        if packet.is_null() || len == 0 || len > engine.settings().tunnel().max_ip_packet_len() {
+        if packet.is_null() || len == 0 || len > hub.settings().tunnel().max_ip_packet_len() {
             return NCMESH_VPN_ERR_INVALID_ARG;
         }
         let slice = unsafe { std::slice::from_raw_parts(packet, len) };
-        match engine.inject_outbound_packet(slice) {
+        match hub.inject_outbound_packet(slice) {
             Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
@@ -356,11 +370,11 @@ pub unsafe extern "C" fn ncmesh_vpn_inject_outbound_packet(
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
-/// Registers or clears the inbound L3 packet callback.
+/// Registers or clears the single hub inbound L3 packet callback serving ALL active identities.
 ///
 /// # Safety
 /// `handle` must be a valid live handle, and `context` must remain valid until the callback
-/// is cleared or the engine is stopped/destroyed.
+/// is cleared or the hub is stopped/destroyed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_set_inbound_callback(
     handle: *mut NcmeshVpnHandle,
@@ -368,8 +382,8 @@ pub unsafe extern "C" fn ncmesh_vpn_set_inbound_callback(
     context: *mut c_void,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
         let wrapped: Option<InboundCallback> = callback.map(|cb_fn| {
@@ -384,45 +398,32 @@ pub unsafe extern "C" fn ncmesh_vpn_set_inbound_callback(
             });
             f
         });
-        engine.set_inbound_callback(wrapped);
+        hub.set_inbound_callback(wrapped);
         NCMESH_VPN_OK
     }))
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
-/// Returns a heap-allocated JSON snapshot string; free with `ncmesh_vpn_free_string`.
+/// Returns a heap-allocated JSON snapshot string for `"default"` (including hub-aggregated
+/// `active_local_ipv6_addrs`, `active_local_ipv4_addrs`, and unioned `underlay_excluded_ips`).
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_snapshot_json(handle: *mut NcmeshVpnHandle) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        into_c_string(engine.snapshot_json())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    unsafe { ncmesh_vpn_identity_snapshot_json(handle, std::ptr::null()) }
 }
 
-/// Returns a heap-allocated redacted diagnostics bundle; free with `ncmesh_vpn_free_string`.
+/// Returns a heap-allocated redacted diagnostics bundle for `"default"`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_diagnostics_text(handle: *mut NcmeshVpnHandle) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        into_c_string(engine.diagnostics_text())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    unsafe { ncmesh_vpn_identity_diagnostics_text(handle, std::ptr::null()) }
 }
 
-/// Toggles relay-only privacy mode at runtime.
+/// Toggles relay-only privacy mode on `"default"`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
@@ -431,20 +432,10 @@ pub unsafe extern "C" fn ncmesh_vpn_set_relay_only(
     handle: *mut NcmeshVpnHandle,
     relay_only: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        match engine.set_relay_only_blocking(relay_only) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_set_relay_only(handle, std::ptr::null(), relay_only) }
 }
 
-/// Sets or clears the active Exit Node.
+/// Sets or clears the active Exit Node on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle; if non-null, `peer_id_or_name` must be a valid NUL-terminated C string.
@@ -453,29 +444,10 @@ pub unsafe extern "C" fn ncmesh_vpn_set_exit_node(
     handle: *mut NcmeshVpnHandle,
     peer_id_or_name: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let target = match unsafe {
-            read_optional_str(
-                peer_id_or_name,
-                engine.settings().limits().max_ffi_ident_len(),
-            )
-        } {
-            Ok(opt) => opt,
-            Err(code) => return code,
-        };
-        match engine.set_exit_node(target) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_set_exit_node(handle, std::ptr::null(), peer_id_or_name) }
 }
 
-/// Grants or revokes exit-node anti-spoof authorization for a peer.
+/// Grants or revokes exit-node anti-spoof authorization for a peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `peer_id_or_name` a valid NUL-terminated C string.
@@ -485,29 +457,17 @@ pub unsafe extern "C" fn ncmesh_vpn_set_peer_exit_allowed(
     peer_id_or_name: *const c_char,
     allowed: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let ident = match unsafe {
-            read_required_str(
-                peer_id_or_name,
-                engine.settings().limits().max_ffi_ident_len(),
-            )
-        } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.set_peer_exit_allowed(ident, allowed) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe {
+        ncmesh_vpn_identity_set_peer_exit_allowed(
+            handle,
+            std::ptr::null(),
+            peer_id_or_name,
+            allowed,
+        )
+    }
 }
 
-/// Toggles local `*.mesh` split-DNS interception.
+/// Toggles local `*.mesh` split-DNS interception on `"default"`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
@@ -516,20 +476,10 @@ pub unsafe extern "C" fn ncmesh_vpn_set_split_dns(
     handle: *mut NcmeshVpnHandle,
     enabled: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        match engine.set_split_dns(enabled) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_set_split_dns(handle, std::ptr::null(), enabled) }
 }
 
-/// Toggles deterministic `100.64.0.0/10` CGNAT IPv4 overlay mapping.
+/// Toggles deterministic `100.64.0.0/10` CGNAT IPv4 overlay mapping on `"default"`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
@@ -538,20 +488,10 @@ pub unsafe extern "C" fn ncmesh_vpn_set_cgnat_ipv4(
     handle: *mut NcmeshVpnHandle,
     enabled: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        match engine.set_cgnat_ipv4(enabled) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_set_cgnat_ipv4(handle, std::ptr::null(), enabled) }
 }
 
-/// Pairs/connects to a peer via an `ncmesh://` URI.
+/// Pairs/connects to a peer via an `ncmesh://` URI on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `uri` a valid NUL-terminated C string.
@@ -560,25 +500,10 @@ pub unsafe extern "C" fn ncmesh_vpn_pair_uri(
     handle: *mut NcmeshVpnHandle,
     uri: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let uri_str =
-            match unsafe { read_required_str(uri, engine.settings().limits().max_ffi_uri_len()) } {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
-        match engine.pair_uri_blocking(uri_str) {
-            Ok(_) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_pair_uri(handle, std::ptr::null(), uri) }
 }
 
-/// Builds this node's shareable `ncmesh://` URI; free with `ncmesh_vpn_free_string`.
+/// Builds `"default"`'s shareable `ncmesh://` URI; free with `ncmesh_vpn_free_string`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
@@ -589,17 +514,15 @@ pub unsafe extern "C" fn ncmesh_vpn_share_uri(
     include_relays: bool,
     include_direct: bool,
 ) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        match engine.share_uri_blocking(permanent_private, include_relays, include_direct) {
-            Ok(uri) => into_c_string(uri),
-            Err(_) => std::ptr::null_mut(),
-        }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    unsafe {
+        ncmesh_vpn_identity_share_uri(
+            handle,
+            std::ptr::null(),
+            permanent_private,
+            include_relays,
+            include_direct,
+        )
+    }
 }
 
 /// Parses an `ncmesh://` URI into a redacted JSON preview; free with `ncmesh_vpn_free_string`.
@@ -636,7 +559,7 @@ pub unsafe extern "C" fn ncmesh_vpn_parse_uri_preview_json(uri: *const c_char) -
     .unwrap_or(std::ptr::null_mut())
 }
 
-/// Adds a UDP or TCP/443 relay endpoint.
+/// Adds a UDP or TCP/443 relay endpoint on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `endpoint` a valid NUL-terminated C string.
@@ -646,26 +569,10 @@ pub unsafe extern "C" fn ncmesh_vpn_add_relay(
     endpoint: *const c_char,
     is_tcp: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let ep = match unsafe {
-            read_required_str(endpoint, engine.settings().limits().max_ffi_ident_len())
-        } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.add_relay_blocking(ep, is_tcp) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_add_relay(handle, std::ptr::null(), endpoint, is_tcp) }
 }
 
-/// Removes a configured relay endpoint.
+/// Removes a configured relay endpoint on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `endpoint` a valid NUL-terminated C string.
@@ -675,45 +582,19 @@ pub unsafe extern "C" fn ncmesh_vpn_remove_relay(
     endpoint: *const c_char,
     is_tcp: bool,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let ep = match unsafe {
-            read_required_str(endpoint, engine.settings().limits().max_ffi_ident_len())
-        } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.remove_relay_blocking(ep, is_tcp) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_remove_relay(handle, std::ptr::null(), endpoint, is_tcp) }
 }
 
-/// Restores default operator UDP/TCP relays, clears removed-default suppressions, and triggers DNS refresh.
+/// Restores default operator UDP/TCP relays on `"default"`.
 ///
 /// # Safety
 /// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ncmesh_vpn_restore_default_relays(handle: *mut NcmeshVpnHandle) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        match engine.restore_default_relays_blocking() {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_restore_default_relays(handle, std::ptr::null()) }
 }
 
-/// Triggers a manual path re-probe for a peer.
+/// Triggers a manual path re-probe for a peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `peer_id_or_name` a valid NUL-terminated C string.
@@ -722,29 +603,10 @@ pub unsafe extern "C" fn ncmesh_vpn_reprobe_peer(
     handle: *mut NcmeshVpnHandle,
     peer_id_or_name: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let ident = match unsafe {
-            read_required_str(
-                peer_id_or_name,
-                engine.settings().limits().max_ffi_ident_len(),
-            )
-        } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.reprobe_peer_blocking(ident) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_reprobe_peer(handle, std::ptr::null(), peer_id_or_name) }
 }
 
-/// Renames a peer in the local routing table and persists desktop metadata (no restart).
+/// Renames a peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle; `peer_id_or_name` and `new_name` must be valid NUL-terminated C strings.
@@ -754,29 +616,10 @@ pub unsafe extern "C" fn ncmesh_vpn_rename_peer(
     peer_id_or_name: *const c_char,
     new_name: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let max_ident = engine.settings().limits().max_ffi_ident_len();
-        let ident = match unsafe { read_required_str(peer_id_or_name, max_ident) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let name = match unsafe { read_required_str(new_name, max_ident) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.rename_peer(ident, name) {
-            Ok(_) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_rename_peer(handle, std::ptr::null(), peer_id_or_name, new_name) }
 }
 
-/// Binds a custom `*.mesh` DNS name to a paired peer immediately with zero restart.
+/// Binds a custom `*.mesh` DNS name to a paired peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle; `label` and `peer_id_or_name` must be valid NUL-terminated C strings.
@@ -786,29 +629,10 @@ pub unsafe extern "C" fn ncmesh_vpn_bind_dns_name(
     label: *const c_char,
     peer_id_or_name: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let max_ident = engine.settings().limits().max_ffi_ident_len();
-        let label_str = match unsafe { read_required_str(label, max_ident) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        let peer_str = match unsafe { read_required_str(peer_id_or_name, max_ident) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.bind_dns_name(label_str, peer_str) {
-            Ok(_) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_bind_dns_name(handle, std::ptr::null(), label, peer_id_or_name) }
 }
 
-/// Removes a custom `*.mesh` DNS name binding immediately with zero restart.
+/// Removes a custom `*.mesh` DNS name binding on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `label` a valid NUL-terminated C string.
@@ -817,25 +641,10 @@ pub unsafe extern "C" fn ncmesh_vpn_unbind_dns_name(
     handle: *mut NcmeshVpnHandle,
     label: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let max_ident = engine.settings().limits().max_ffi_ident_len();
-        let label_str = match unsafe { read_required_str(label, max_ident) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.unbind_dns_name(label_str) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_unbind_dns_name(handle, std::ptr::null(), label) }
 }
 
-/// Unpairs/removes a peer, deleting only its `.contact` and `.meta` files while preserving `.seq`/`.floor`.
+/// Unpairs/removes a peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `peer_id_or_name` a valid NUL-terminated C string.
@@ -844,29 +653,10 @@ pub unsafe extern "C" fn ncmesh_vpn_remove_peer(
     handle: *mut NcmeshVpnHandle,
     peer_id_or_name: *const c_char,
 ) -> i32 {
-    catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
-            Err(code) => return code,
-        };
-        let ident = match unsafe {
-            read_required_str(
-                peer_id_or_name,
-                engine.settings().limits().max_ffi_ident_len(),
-            )
-        } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match engine.remove_peer_blocking(ident) {
-            Ok(()) => NCMESH_VPN_OK,
-            Err(err) => map_err(err),
-        }
-    }))
-    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+    unsafe { ncmesh_vpn_identity_remove_peer(handle, std::ptr::null(), peer_id_or_name) }
 }
 
-/// Sends an authenticated E2E diagnostic ping frame to a connected peer.
+/// Sends an authenticated E2E diagnostic ping frame to a connected peer on `"default"`.
 ///
 /// # Safety
 /// `handle` must be a valid live handle and `peer_id_or_name` a valid NUL-terminated C string.
@@ -875,21 +665,71 @@ pub unsafe extern "C" fn ncmesh_vpn_ping_peer(
     handle: *mut NcmeshVpnHandle,
     peer_id_or_name: *const c_char,
 ) -> i32 {
+    unsafe { ncmesh_vpn_identity_ping_peer(handle, std::ptr::null(), peer_id_or_name) }
+}
+
+/// Notifies ALL active identities in the hub of OS wake or network interface change.
+///
+/// # Safety
+/// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_notify_wake(handle: *mut NcmeshVpnHandle) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
-        let ident = match unsafe {
-            read_required_str(
-                peer_id_or_name,
-                engine.settings().limits().max_ffi_ident_len(),
-            )
-        } {
+        match hub.notify_wake_blocking() {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+// ============================================================================
+// Simultaneous Multi-Identity Hub C ABI (`ncmesh_vpn_identity_*`)
+// ============================================================================
+
+/// Returns hub-level JSON summarizing all managed identities and active single-`utun` addresses.
+/// Caller must release with `ncmesh_vpn_free_string`.
+///
+/// # Safety
+/// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identities_json(handle: *mut NcmeshVpnHandle) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        into_c_string(hub.identities_json())
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Derives a new child local identity from the single master key (optionally starting it immediately).
+///
+/// # Safety
+/// `handle` must be a valid live handle and `identity_id` a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_create(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    ephemeral: bool,
+    auto_start: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let max_id = hub.settings().identity_keyring().max_identity_id_len();
+        let id_str = match unsafe { read_required_str(identity_id, max_id) } {
             Ok(s) => s,
             Err(code) => return code,
         };
-        match engine.ping_peer_blocking(ident) {
+        match hub.create_identity_blocking(id_str, ephemeral, auto_start) {
             Ok(_) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
@@ -897,24 +737,748 @@ pub unsafe extern "C" fn ncmesh_vpn_ping_peer(
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
-/// Notifies the engine of OS wake or network interface change.
+/// Starts a specific local identity simultaneously alongside all other active identities.
+/// Passing NULL or `""` for `identity_id` targets `"default"`.
 ///
 /// # Safety
-/// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ncmesh_vpn_notify_wake(handle: *mut NcmeshVpnHandle) -> i32 {
+pub unsafe extern "C" fn ncmesh_vpn_identity_start(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let engine = match unsafe { handle_ref(handle) } {
-            Ok(e) => e,
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
             Err(code) => return code,
         };
-        match engine.notify_wake_blocking() {
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.start_identity_blocking(id_str) {
             Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
     }))
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
+
+/// Stops ONLY a specific local identity without stopping sibling active identities.
+/// Passing NULL or `""` for `identity_id` targets `"default"`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_stop(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.stop_identity_blocking(id_str) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Permanently deletes a non-default local identity (stopping it first if running).
+/// Refuses deleting `"default"` (`NCMESH_VPN_ERR_INVALID_ARG`).
+///
+/// # Safety
+/// `handle` must be a valid live handle and `identity_id` a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_delete(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let max_id = hub.settings().identity_keyring().max_identity_id_len();
+        let id_str = match unsafe { read_required_str(identity_id, max_id) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.delete_identity_blocking(id_str) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Returns a heap-allocated JSON snapshot for `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be null or a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_snapshot_json(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        match hub.snapshot_json_for(id_str) {
+            Ok(json) => into_c_string(json),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Returns a heap-allocated redacted diagnostics bundle for `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be null or a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_diagnostics_text(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        match hub.diagnostics_text_for(id_str) {
+            Ok(text) => into_c_string(text),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Builds a shareable `ncmesh://` URI for `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be null or a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_share_uri(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    permanent_private: bool,
+    include_relays: bool,
+    include_direct: bool,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        match hub.share_uri_for_blocking(id_str, permanent_private, include_relays, include_direct)
+        {
+            Ok(uri) => into_c_string(uri),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Pairs/connects to a peer via an `ncmesh://` URI on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; `uri` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_pair_uri(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    uri: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let uri_str =
+            match unsafe { read_required_str(uri, hub.settings().limits().max_ffi_uri_len()) } {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+        match hub.pair_uri_for_blocking(id_str, uri_str) {
+            Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Adds a UDP or TCP/443 relay endpoint on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; `endpoint` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_add_relay(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    endpoint: *const c_char,
+    is_tcp: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ep = match unsafe {
+            read_required_str(endpoint, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.add_relay_for_blocking(id_str, ep, is_tcp) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Removes a configured relay endpoint on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; `endpoint` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_remove_relay(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    endpoint: *const c_char,
+    is_tcp: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ep = match unsafe {
+            read_required_str(endpoint, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.remove_relay_for_blocking(id_str, ep, is_tcp) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Restores default operator UDP/TCP relays on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_restore_default_relays(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.restore_default_relays_for_blocking(id_str) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Toggles relay-only privacy mode on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_relay_only(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    relay_only: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_relay_only_for_blocking(id_str, relay_only) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Sets or clears the active Exit Node on `identity_id` (`NULL` / `""` => `"default"`).
+///
+/// # Safety
+/// `handle` must be a valid live handle; non-null C string args must be valid NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_exit_node(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let target = match unsafe {
+            read_optional_str(peer_id_or_name, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(opt) => opt,
+            Err(code) => return code,
+        };
+        match hub.set_exit_node_for(id_str, target) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Grants or revokes exit-node anti-spoof authorization for a peer on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `peer_id_or_name` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_peer_exit_allowed(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+    allowed: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ident = match unsafe {
+            read_required_str(peer_id_or_name, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_peer_exit_allowed_for(id_str, ident, allowed) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Toggles local `*.mesh` split-DNS interception on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_split_dns(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    enabled: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_split_dns_for(id_str, enabled) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Toggles deterministic CGNAT IPv4 overlay mapping on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_cgnat_ipv4(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    enabled: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_cgnat_ipv4_for(id_str, enabled) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Triggers a manual path re-probe for a peer on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `peer_id_or_name` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_reprobe_peer(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ident = match unsafe {
+            read_required_str(peer_id_or_name, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.reprobe_peer_for_blocking(id_str, ident) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Renames a peer on `identity_id` without restart.
+///
+/// # Safety
+/// `handle` must be a valid live handle; string args must be valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_rename_peer(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+    new_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let max_ident = hub.settings().limits().max_ffi_ident_len();
+        let ident = match unsafe { read_required_str(peer_id_or_name, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let name = match unsafe { read_required_str(new_name, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.rename_peer_for(id_str, ident, name) {
+            Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Unpairs/removes a peer on `identity_id` (preserving `.seq`/`.floor` anti-replay counters).
+///
+/// # Safety
+/// `handle` must be a valid live handle; `peer_id_or_name` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_remove_peer(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ident = match unsafe {
+            read_required_str(peer_id_or_name, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.remove_peer_for_blocking(id_str, ident) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Sends an authenticated E2E diagnostic ping frame to a connected peer on `identity_id`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `peer_id_or_name` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_ping_peer(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ident = match unsafe {
+            read_required_str(peer_id_or_name, hub.settings().limits().max_ffi_ident_len())
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.ping_peer_for_blocking(id_str, ident) {
+            Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Binds a custom `*.mesh` DNS name to a paired peer on `identity_id` immediately with zero restart.
+///
+/// # Safety
+/// `handle` must be a valid live handle; string args must be valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_bind_dns_name(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    label: *const c_char,
+    peer_id_or_name: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let max_ident = hub.settings().limits().max_ffi_ident_len();
+        let label_str = match unsafe { read_required_str(label, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let peer_str = match unsafe { read_required_str(peer_id_or_name, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.bind_dns_name_for(id_str, label_str, peer_str) {
+            Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Removes a custom `*.mesh` DNS name binding on `identity_id` immediately with zero restart.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `label` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_unbind_dns_name(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    label: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let max_ident = hub.settings().limits().max_ffi_ident_len();
+        let label_str = match unsafe { read_required_str(label, max_ident) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.unbind_dns_name_for(id_str, label_str) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Exports `identity_id` (`NULL` / `""` => `"default"`) from the hub into an encrypted `.ncmesh-id`
+/// JSON result. Caller wipes & frees with `ncmesh_vpn_free_string`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `passphrase` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_export_backup_json(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    passphrase: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => {
+                return into_c_string(ExportIdentityResult::error_json("invalid VPN hub handle"));
+            }
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(_) => {
+                return into_c_string(ExportIdentityResult::error_json("invalid identity_id"));
+            }
+        };
+        let bcfg = hub.settings().identity_backup();
+        let passphrase_str =
+            match unsafe { read_required_str(passphrase, bcfg.max_passphrase_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ExportIdentityResult::error_json(
+                        "passphrase is missing, empty, or exceeds maximum length",
+                    ));
+                }
+            };
+        match hub.export_identity_backup(id_str, passphrase_str) {
+            Ok(res) => into_c_string(res.to_ok_json()),
+            Err(err) => into_c_string(ExportIdentityResult::error_json(&err.to_string())),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Stops `identity_id` if running, verifies and imports an encrypted `.ncmesh-id` backup into
+/// `identity_id` (wrapping non-default seeds under the single master key), and restarts `identity_id`
+/// if it was running. Caller frees with `ncmesh_vpn_free_string`.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `armored_backup`, `passphrase`, and non-null `identity_id`
+/// must be valid NUL-terminated UTF-8 C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_import_backup_json(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    armored_backup: *const c_char,
+    passphrase: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(_) => {
+                return into_c_string(ImportIdentityResult::error_json("invalid VPN hub handle"));
+            }
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(_) => {
+                return into_c_string(ImportIdentityResult::error_json("invalid identity_id"));
+            }
+        };
+        let bcfg = hub.settings().identity_backup();
+        let armored_str =
+            match unsafe { read_required_str(armored_backup, bcfg.max_armored_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ImportIdentityResult::error_json(
+                        "backup payload is missing, empty, or exceeds maximum allowed size",
+                    ));
+                }
+            };
+        let passphrase_str =
+            match unsafe { read_required_str(passphrase, bcfg.max_passphrase_bytes()) } {
+                Ok(s) => s,
+                Err(_) => {
+                    return into_c_string(ImportIdentityResult::error_json(
+                        "passphrase is missing, empty, or exceeds maximum length",
+                    ));
+                }
+            };
+        match hub.import_identity_backup_blocking(id_str, armored_str, passphrase_str) {
+            Ok(res) => into_c_string(res.to_ok_json()),
+            Err(err) => into_c_string(ImportIdentityResult::error_json(&err.to_string())),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+// ============================================================================
+// Standalone Directory Backup Export / Import (Backward-Compatible)
+// ============================================================================
 
 /// Exports `<seed_dir>/.crypto_seed`, `<state_dir>/peers/*`, and optional desktop state
 /// into an ASCII-armored, passphrase-encrypted `.ncmesh-id` JSON result.

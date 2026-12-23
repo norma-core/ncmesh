@@ -5,6 +5,7 @@ pub mod addr_space;
 pub mod diag_ping;
 pub mod engine;
 pub mod ffi;
+pub mod hub;
 pub mod identity_backup;
 pub mod identity_keyring;
 mod json;
@@ -25,6 +26,7 @@ pub use diag_ping::{
     DIAG_FRAME_LEN, DiagFrame, PING_PREFIX, PONG_PREFIX, decode_frame, encode_ping, encode_pong,
 };
 pub use engine::{InboundCallback, RouteSnapshot, VpnConfig, VpnEngine, VpnError};
+pub use hub::{HubIdentitiesSnapshot, LocalIdentitySnapshot, MultiIdentityHub};
 pub use identity_backup::{
     BackupError, ExportIdentityResult, ImportIdentityResult, RawSeedExportResult,
     export_identity_backup, export_raw_seed, import_identity_backup,

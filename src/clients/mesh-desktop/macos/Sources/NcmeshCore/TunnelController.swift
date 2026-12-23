@@ -377,87 +377,123 @@ public final class TunnelController {
 
     // MARK: - Typed IPC Delegation
 
-    public func requestSnapshotJson() async throws -> String {
-        try await ipcClient.getSnapshotJson()
+    public func requestSnapshotJson(identityId: String? = nil) async throws -> String {
+        try await ipcClient.getSnapshotJson(identityId: identityId)
     }
 
-    public func requestDiagnosticsText() async throws -> String {
-        try await ipcClient.getDiagnosticsText()
+    public func requestDiagnosticsText(identityId: String? = nil) async throws -> String {
+        try await ipcClient.getDiagnosticsText(identityId: identityId)
     }
 
-    public func requestShareUri(options: ShareUriOptions) async throws -> String {
-        try await ipcClient.shareUri(options: options)
+    public func requestShareUri(options: ShareUriOptions, identityId: String? = nil) async throws -> String {
+        try await ipcClient.shareUri(options: options, identityId: identityId)
+    }
+
+    public func requestIdentities() async throws -> HubIdentitiesPayload {
+        try await ipcClient.listIdentities()
+    }
+
+    public func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) async throws {
+        try await ipcClient.createIdentity(id: id, ephemeral: ephemeral, autoStart: autoStart)
+    }
+
+    public func startIdentity(id: String) async throws {
+        try await ipcClient.startIdentity(id: id)
+    }
+
+    public func stopIdentity(id: String) async throws {
+        try await ipcClient.stopIdentity(id: id)
+    }
+
+    public func deleteIdentity(id: String) async throws {
+        try await ipcClient.deleteIdentity(id: id)
     }
 
     public func requestTunnelInfo() async throws -> TunnelRuntimeInfo {
         try await ipcClient.requestTunnelInfo()
     }
 
-    public func setRelayOnly(_ enabled: Bool) async throws {
-        try await ipcClient.setRelayOnly(enabled)
+    public func setRelayOnly(_ enabled: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setRelayOnly(enabled, identityId: identityId)
     }
 
-    public func setExitNode(_ peerId: String?) async throws {
-        try await ipcClient.setExitNode(peerId)
+    public func setExitNode(_ peerId: String?, identityId: String? = nil) async throws {
+        try await ipcClient.setExitNode(peerId, identityId: identityId)
     }
 
-    public func setPeerExitAllowed(peerId: String, allowed: Bool) async throws {
-        try await ipcClient.setPeerExitAllowed(peerId: peerId, allowed: allowed)
+    public func setPeerExitAllowed(peerId: String, allowed: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setPeerExitAllowed(peerId: peerId, allowed: allowed, identityId: identityId)
     }
 
-    public func setSplitDns(_ enabled: Bool) async throws {
-        try await ipcClient.setSplitDns(enabled)
+    public func setSplitDns(_ enabled: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setSplitDns(enabled, identityId: identityId)
     }
 
-    public func setCgnatIpv4(_ enabled: Bool) async throws {
-        try await ipcClient.setCgnatIpv4(enabled)
+    public func setCgnatIpv4(_ enabled: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setCgnatIpv4(enabled, identityId: identityId)
     }
 
-    public func pairUri(_ uri: String) async throws {
-        try await ipcClient.pairUri(uri)
+    public func pairUri(_ uri: String, identityId: String? = nil) async throws {
+        try await ipcClient.pairUri(uri, identityId: identityId)
     }
 
-    public func addRelay(address: String, proto: RelayProtocol) async throws {
-        try await ipcClient.addRelay(address: address, proto: proto)
+    public func addRelay(address: String, proto: RelayProtocol, identityId: String? = nil) async throws {
+        try await ipcClient.addRelay(address: address, proto: proto, identityId: identityId)
     }
 
-    public func removeRelay(address: String, proto: RelayProtocol) async throws {
-        try await ipcClient.removeRelay(address: address, proto: proto)
+    public func removeRelay(address: String, proto: RelayProtocol, identityId: String? = nil) async throws {
+        try await ipcClient.removeRelay(address: address, proto: proto, identityId: identityId)
     }
 
-    public func restoreDefaultRelays() async throws {
-        try await ipcClient.restoreDefaultRelays()
+    public func restoreDefaultRelays(identityId: String? = nil) async throws {
+        try await ipcClient.restoreDefaultRelays(identityId: identityId)
     }
 
-    public func reprobePeer(peerId: String) async throws {
-        try await ipcClient.reprobePeer(peerId: peerId)
+    public func reprobePeer(peerId: String, identityId: String? = nil) async throws {
+        try await ipcClient.reprobePeer(peerId: peerId, identityId: identityId)
     }
 
-    public func renamePeer(peerId: String, newName: String) async throws {
-        try await ipcClient.renamePeer(peerId: peerId, newName: newName)
+    public func renamePeer(peerId: String, newName: String, identityId: String? = nil) async throws {
+        try await ipcClient.renamePeer(peerId: peerId, newName: newName, identityId: identityId)
     }
 
-    public func removePeer(peerId: String) async throws {
-        try await ipcClient.removePeer(peerId: peerId)
+    public func bindDnsName(label: String, peerId: String, identityId: String? = nil) async throws {
+        try await ipcClient.bindDnsName(label: label, peerId: peerId, identityId: identityId)
     }
 
-    public func pingPeer(peerId: String) async throws {
-        try await ipcClient.pingPeer(peerId: peerId)
+    public func unbindDnsName(label: String, identityId: String? = nil) async throws {
+        try await ipcClient.unbindDnsName(label: label, identityId: identityId)
+    }
+
+    public func removePeer(peerId: String, identityId: String? = nil) async throws {
+        try await ipcClient.removePeer(peerId: peerId, identityId: identityId)
+    }
+
+    public func pingPeer(peerId: String, identityId: String? = nil) async throws {
+        try await ipcClient.pingPeer(peerId: peerId, identityId: identityId)
     }
 
     public func notifyWake() async throws {
         try await ipcClient.notifyWake()
     }
 
-    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
-        try await ipcClient.exportIdentityBackup(passphrase: passphrase)
+    public func exportIdentityBackup(
+        passphrase: String,
+        identityId: String? = nil
+    ) async throws -> IdentityBackupExportPayload {
+        try await ipcClient.exportIdentityBackup(passphrase: passphrase, identityId: identityId)
     }
 
     public func importIdentityBackup(
         armoredBackup: String,
-        passphrase: String
+        passphrase: String,
+        identityId: String? = nil
     ) async throws -> IdentityBackupImportPayload {
-        try await ipcClient.importIdentityBackup(armoredBackup: armoredBackup, passphrase: passphrase)
+        try await ipcClient.importIdentityBackup(
+            armoredBackup: armoredBackup,
+            passphrase: passphrase,
+            identityId: identityId
+        )
     }
 }
 

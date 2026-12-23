@@ -42,6 +42,8 @@ public struct MappedLiveSnapshot: Sendable {
     public let events: [MeshLogEvent]
     public let exitNodeId: String?
     public let underlayExcludedIps: [String]
+    public let activeLocalIpv6Addrs: [String]
+    public let activeLocalIpv4Addrs: [String]
 }
 
 /// Pure, side-effect-free mapper converting `VpnCoreSnapshot` into `NcmeshCore` view models.
@@ -176,7 +178,9 @@ public enum SnapshotMapper {
             relays: relays,
             events: events,
             exitNodeId: resolvedExitNodeId,
-            underlayExcludedIps: snap.underlayExcludedIps
+            underlayExcludedIps: snap.underlayExcludedIps,
+            activeLocalIpv6Addrs: snap.activeLocalIpv6Addrs,
+            activeLocalIpv4Addrs: snap.activeLocalIpv4Addrs
         )
     }
 

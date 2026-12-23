@@ -682,7 +682,7 @@ pub(crate) enum PeerFileKind {
     Floor,
 }
 
-fn parse_valid_peer_filename(name: &str) -> Option<(NodeId, PeerFileKind)> {
+pub(crate) fn parse_valid_peer_filename(name: &str) -> Option<(NodeId, PeerFileKind)> {
     if name.contains('/') || name.contains('\\') || name.contains('\0') {
         return None;
     }

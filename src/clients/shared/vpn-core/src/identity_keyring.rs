@@ -29,9 +29,10 @@ use ncmesh::store::ROOT_CRYPTO_SEED_FILE;
 use ncmesh::{NodeId, SigningSeed};
 
 use crate::identity_backup::{
-    BackupError, ZeroizingArr, ZeroizingVec, acquire_store_lock, atomic_write_private_file,
-    chacha20_xor_in_place, decode_armored_backup, ensure_private_dir, read_regular_file_bounded,
-    sync_parent_dir, wipe_slice,
+    BackupError, ImportIdentityResult, PeerFileKind, ZeroizingArr, ZeroizingVec,
+    acquire_store_lock, atomic_write_private_file, chacha20_xor_in_place, decode_armored_backup,
+    ensure_private_dir, parse_valid_peer_filename, read_regular_file_bounded, sync_parent_dir,
+    wipe_slice,
 };
 use crate::persistence::desktop_state_path;
 use crate::router::short_node_id;
@@ -399,7 +400,8 @@ pub enum IdentityKind {
 }
 
 impl IdentityKind {
-    fn as_tsv_str(self) -> &'static str {
+    /// Canonical lowercase kind tag (`"default"`, `"derived"`, or `"imported"`).
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Derived { .. } => "derived",
@@ -407,11 +409,16 @@ impl IdentityKind {
         }
     }
 
-    fn generation(self) -> u64 {
+    /// Monotonic derivation generation (`>= 1` for `Derived`, `0` for `Default`/`Imported`).
+    pub const fn generation(self) -> u64 {
         match self {
             Self::Derived { generation } => generation,
             Self::Default | Self::Imported => 0,
         }
+    }
+
+    fn as_tsv_str(self) -> &'static str {
+        self.as_str()
     }
 }
 
@@ -489,6 +496,7 @@ struct StoredEntry {
 /// - Ephemeral `0700` temp directories securely zero-overwritten & removed on delete/drop.
 pub struct IdentityRegistry {
     root_dir: PathBuf,
+    master_seed_dir: PathBuf,
     settings: VpnSettings,
     default_node_id: NodeId,
     next_generation: u64,
@@ -496,12 +504,29 @@ pub struct IdentityRegistry {
 }
 
 impl IdentityRegistry {
-    /// Opens (or initializes) the single-master-key identity registry at `root_dir`.
+    /// Opens (or initializes) the single-master-key identity registry at `root_dir`,
+    /// reading `<root_dir>/.crypto_seed` as the single master seed.
     ///
     /// Rejects symlinks on `root_dir`, `identities.tsv`, `identities/`, and `.crypto_seed`.
     pub fn open(root_dir: impl Into<PathBuf>, settings: VpnSettings) -> Result<Self, KeyringError> {
+        Self::open_with_seed_dir(root_dir, None, settings)
+    }
+
+    /// Opens (or initializes) the single-master-key identity registry at `root_dir`
+    /// while storing/reading the single master `.crypto_seed` in `master_seed_dir`
+    /// (falling back to `root_dir` when `None`).
+    ///
+    /// Used on macOS where the single Keychain-backed master seed is hydrated into a
+    /// dedicated private `seed_dir` separate from durable peer state (`state_dir`).
+    pub fn open_with_seed_dir(
+        root_dir: impl Into<PathBuf>,
+        master_seed_dir: Option<PathBuf>,
+        settings: VpnSettings,
+    ) -> Result<Self, KeyringError> {
         let root_dir = root_dir.into();
         ensure_private_dir(&root_dir, &settings)?;
+        let master_seed_dir = master_seed_dir.unwrap_or_else(|| root_dir.clone());
+        ensure_private_dir(&master_seed_dir, &settings)?;
 
         let kcfg = settings.identity_keyring();
         let identities_dir = root_dir.join(kcfg.identities_subdir());
@@ -513,7 +538,7 @@ impl IdentityRegistry {
             ));
         }
 
-        let master_path = root_dir.join(ROOT_CRYPTO_SEED_FILE);
+        let master_path = master_seed_dir.join(ROOT_CRYPTO_SEED_FILE);
         let default_node_id = match fs::symlink_metadata(&master_path) {
             Ok(_) => {
                 let seed = read_seed_file(&master_path)?;
@@ -527,6 +552,7 @@ impl IdentityRegistry {
 
         Ok(Self {
             root_dir,
+            master_seed_dir,
             settings,
             default_node_id,
             next_generation,
@@ -539,14 +565,31 @@ impl IdentityRegistry {
         &self.root_dir
     }
 
+    /// Returns the directory holding the single master `.crypto_seed`.
+    pub fn master_seed_dir(&self) -> &Path {
+        &self.master_seed_dir
+    }
+
     /// Returns the settings governing this registry.
     pub fn settings(&self) -> &VpnSettings {
         &self.settings
     }
 
-    /// Returns the path of the single 32-byte master seed (`<root>/.crypto_seed`).
+    /// Returns the path of the single 32-byte master seed (`<master_seed_dir>/.crypto_seed`).
     pub fn master_seed_path(&self) -> PathBuf {
-        self.root_dir.join(ROOT_CRYPTO_SEED_FILE)
+        self.master_seed_dir.join(ROOT_CRYPTO_SEED_FILE)
+    }
+
+    /// Re-reads `<master_seed_dir>/.crypto_seed` (if present) and updates the cached `"default"` `NodeId`.
+    pub fn refresh_default_node_id(&mut self) -> Result<NodeId, KeyringError> {
+        let master_path = self.master_seed_path();
+        let node_id = match fs::symlink_metadata(&master_path) {
+            Ok(_) => read_seed_file(&master_path)?.derive_node_id()?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => NodeId::ZERO,
+            Err(err) => return Err(KeyringError::Io(err)),
+        };
+        self.default_node_id = node_id;
+        Ok(node_id)
     }
 
     /// Ensures `<root>/.crypto_seed` exists (creating it atomically at `0600` if missing),
@@ -758,6 +801,185 @@ impl IdentityRegistry {
         Ok(record)
     }
 
+    /// Verifies, decrypts, and imports an ASCII-armored `.ncmesh-id` backup into a new OR
+    /// existing persistent non-default identity slot, wrapping the imported root seed under
+    /// the single master key (zero additional Keychain entries).
+    ///
+    /// - Refuses `"default"` (use `import_identity_backup` on the root directory) and refuses
+    ///   ephemeral slots.
+    /// - Acquires `<state_dir>/.store.lock` before modifying disk so no running engine races.
+    /// - Preserves `max(existing, backup)` for `.seq`/`.floor` anti-replay counters when
+    ///   restoring the same identity; cleans stale peer files and `identity.pub` when switching.
+    pub fn import_or_replace_identity(
+        &mut self,
+        id: &str,
+        armored_backup: &str,
+        passphrase: &str,
+    ) -> Result<(IdentityRecord, ImportIdentityResult), KeyringError> {
+        validate_identity_id(id, &self.settings)?;
+        let kcfg = self.settings.identity_keyring();
+        if id == kcfg.default_identity_id() {
+            return Err(KeyringError::InvalidArgument(
+                "cannot import into reserved \"default\" slot; use import_identity_backup on the root directory".into(),
+            ));
+        }
+
+        let existing = self.entries.get(id).cloned();
+        if let Some(ref entry) = existing {
+            if entry.record.ephemeral {
+                return Err(KeyringError::InvalidArgument(
+                    "cannot import persistent backup into an ephemeral identity".into(),
+                ));
+            }
+        } else {
+            self.check_capacity()?;
+        }
+
+        // Authenticate and validate the backup completely in memory before touching disk.
+        let decoded = decode_armored_backup(armored_backup, passphrase, &self.settings)?;
+
+        let master = self.load_or_create_master_seed()?;
+        self.default_node_id = master.derive_node_id()?;
+
+        let wrapped = wrap_external_seed(
+            master.as_bytes(),
+            id,
+            decoded.root_seed.as_array(),
+            &self.settings,
+        )?;
+
+        let identity_dir = self.persistent_identity_dir(id);
+        let is_new = existing.is_none();
+        let same_identity = existing
+            .as_ref()
+            .is_some_and(|e| e.record.node_id == decoded.node_id);
+
+        let setup_res = (|| -> Result<(PathBuf, PathBuf), KeyringError> {
+            let (state_dir, seed_dir) =
+                ensure_persistent_identity_dirs(&self.root_dir, id, &self.settings)?;
+            let _lock = acquire_store_lock(&state_dir, &self.settings)?;
+
+            let peers_dir = state_dir.join(self.settings.identity_backup().peers_subdir());
+            ensure_private_dir(&peers_dir, &self.settings)?;
+
+            if !same_identity {
+                for entry_res in fs::read_dir(&peers_dir)? {
+                    let entry = entry_res?;
+                    let fname_os = entry.file_name();
+                    let Some(fname) = fname_os.to_str() else {
+                        continue;
+                    };
+                    if parse_valid_peer_filename(fname).is_some()
+                        && !decoded.peer_files.contains_key(fname)
+                    {
+                        let meta = fs::symlink_metadata(entry.path())?;
+                        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                let pub_path =
+                    state_dir.join(self.settings.identity_backup().identity_pub_filename());
+                if let Ok(meta) = fs::symlink_metadata(&pub_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                {
+                    let _ = fs::remove_file(&pub_path);
+                }
+            }
+
+            let wrapped_path = identity_dir.join(kcfg.wrapped_seed_filename());
+            atomic_write_private_file(&wrapped_path, &wrapped, &self.settings)?;
+
+            for (fname, (_peer_id, kind, data)) in &decoded.peer_files {
+                let dst_path = peers_dir.join(fname);
+                if same_identity && matches!(kind, PeerFileKind::Seq | PeerFileKind::Floor) {
+                    let backup_val = u64::from_le_bytes(data[..8].try_into().unwrap_or([0u8; 8]));
+                    let existing_val = read_regular_file_bounded(&dst_path, 8)
+                        .ok()
+                        .filter(|b| b.len() == 8)
+                        .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap_or([0u8; 8])))
+                        .unwrap_or(0);
+                    let merged = existing_val.max(backup_val).to_le_bytes();
+                    atomic_write_private_file(&dst_path, &merged, &self.settings)?;
+                } else {
+                    atomic_write_private_file(&dst_path, data, &self.settings)?;
+                }
+            }
+
+            let desktop_path = desktop_state_path(&state_dir, &self.settings);
+            if let Some(ref tsv) = decoded.desktop_state_tsv {
+                atomic_write_private_file(&desktop_path, tsv, &self.settings)?;
+            } else if !same_identity
+                && let Ok(meta) = fs::symlink_metadata(&desktop_path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                let _ = fs::remove_file(&desktop_path);
+            }
+
+            Ok((state_dir, seed_dir))
+        })();
+
+        let (state_dir, seed_dir) = match setup_res {
+            Ok(dirs) => dirs,
+            Err(err) => {
+                if is_new {
+                    let _ = secure_remove_dir_all(&identity_dir, kcfg.wrapped_seed_filename());
+                }
+                return Err(err);
+            }
+        };
+
+        let short_id = short_node_id(&decoded.node_id, &self.settings);
+        let record = IdentityRecord {
+            id: id.to_string(),
+            node_id: decoded.node_id,
+            short_id: short_id.clone(),
+            kind: IdentityKind::Imported,
+            ephemeral: false,
+            state_dir,
+            seed_dir,
+            created_at_unix: existing
+                .as_ref()
+                .map(|e| e.record.created_at_unix)
+                .unwrap_or_else(now_unix_secs),
+        };
+
+        let prev_entry = self.entries.insert(
+            id.to_string(),
+            StoredEntry {
+                record: record.clone(),
+                ephemeral_root: None,
+            },
+        );
+
+        if let Err(err) = self.save_registry_tsv() {
+            match prev_entry {
+                Some(prev) => {
+                    self.entries.insert(id.to_string(), prev);
+                }
+                None => {
+                    self.entries.remove(id);
+                    let _ = secure_remove_dir_all(
+                        &identity_dir,
+                        self.settings.identity_keyring().wrapped_seed_filename(),
+                    );
+                }
+            }
+            return Err(err);
+        }
+
+        let summary = ImportIdentityResult {
+            node_id: decoded.node_id,
+            short_id,
+            peer_files: decoded.peer_files.len(),
+            restored_desktop_state: decoded.desktop_state_tsv.is_some(),
+            same_identity,
+        };
+        Ok((record, summary))
+    }
+
     /// Permanently deletes a non-default identity, securely zero-overwriting any seed/wrapped
     /// key material and removing its directory. Refuses deleting `"default"`, symlinked
     /// directory chains, or any identity currently locked by a running `DurableStore`.
@@ -817,7 +1039,7 @@ impl IdentityRegistry {
                 id: default_id.to_string(),
                 node_id,
                 state_dir: self.root_dir.clone(),
-                seed_dir: self.root_dir.clone(),
+                seed_dir: self.master_seed_dir.clone(),
                 seed_file_path: None,
                 wipe_on_drop: false,
                 ephemeral: false,
@@ -949,7 +1171,7 @@ impl IdentityRegistry {
             kind: IdentityKind::Default,
             ephemeral: false,
             state_dir: self.root_dir.clone(),
-            seed_dir: self.root_dir.clone(),
+            seed_dir: self.master_seed_dir.clone(),
             created_at_unix: 0,
         }
     }
@@ -970,7 +1192,7 @@ impl IdentityRegistry {
     }
 
     fn load_or_create_master_seed(&self) -> Result<ZeroizedSeed, KeyringError> {
-        ensure_private_dir(&self.root_dir, &self.settings)?;
+        ensure_private_dir(&self.master_seed_dir, &self.settings)?;
         let master_path = self.master_seed_path();
         match fs::symlink_metadata(&master_path) {
             Ok(_) => read_seed_file(&master_path),

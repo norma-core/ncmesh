@@ -218,8 +218,11 @@ public struct ExtensionIPCClient: Sendable {
 
     // MARK: - Queries
 
-    public func getSnapshotJson() async throws -> String {
-        let data = try await sendRaw(action: "get_snapshot", payload: ["action": "get_snapshot"])
+    public func getSnapshotJson(identityId: String? = nil) async throws -> String {
+        let data = try await sendRaw(
+            action: "get_snapshot",
+            payload: withIdentityId(["action": "get_snapshot"], identityId: identityId)
+        )
         try checkIfErrorEnvelope(data, action: "get_snapshot")
         guard let json = String(data: data, encoding: .utf8), !json.isEmpty else {
             throw ExtensionIPCError.invalidResponse(action: "get_snapshot", detail: "Invalid UTF-8 snapshot payload.")
@@ -227,8 +230,11 @@ public struct ExtensionIPCClient: Sendable {
         return json
     }
 
-    public func getDiagnosticsText() async throws -> String {
-        let data = try await sendRaw(action: "get_diagnostics", payload: ["action": "get_diagnostics"])
+    public func getDiagnosticsText(identityId: String? = nil) async throws -> String {
+        let data = try await sendRaw(
+            action: "get_diagnostics",
+            payload: withIdentityId(["action": "get_diagnostics"], identityId: identityId)
+        )
         try checkIfErrorEnvelope(data, action: "get_diagnostics")
         guard let text = String(data: data, encoding: .utf8) else {
             throw ExtensionIPCError.invalidResponse(action: "get_diagnostics", detail: "Invalid UTF-8 diagnostics payload.")
@@ -236,20 +242,38 @@ public struct ExtensionIPCClient: Sendable {
         return text
     }
 
-    public func shareUri(options: ShareUriOptions) async throws -> String {
+    public func shareUri(options: ShareUriOptions, identityId: String? = nil) async throws -> String {
         let ack = try await sendAck(
             action: "share_uri",
-            payload: [
+            payload: withIdentityId([
                 "action": "share_uri",
                 "permanent_private": options.permanentPrivate,
                 "include_relays": options.embedOperatorRelays,
                 "include_direct": options.includeDirectLanHint
-            ]
+            ], identityId: identityId)
         )
         guard let uri = ack.uri, !uri.isEmpty else {
             throw ExtensionIPCError.invalidResponse(action: "share_uri", detail: "Missing 'uri' in share_uri response.")
         }
         return uri
+    }
+
+    public func listIdentitiesJson() async throws -> String {
+        let data = try await sendRaw(action: "list_identities", payload: ["action": "list_identities"])
+        try checkIfErrorEnvelope(data, action: "list_identities")
+        guard let json = String(data: data, encoding: .utf8), !json.isEmpty else {
+            throw ExtensionIPCError.invalidResponse(action: "list_identities", detail: "Invalid UTF-8 identities payload.")
+        }
+        return json
+    }
+
+    public func listIdentities() async throws -> HubIdentitiesPayload {
+        let json = try await listIdentitiesJson()
+        do {
+            return try VpnSnapshotDecoder.decodeIdentities(json)
+        } catch {
+            throw ExtensionIPCError.invalidResponse(action: "list_identities", detail: error.localizedDescription)
+        }
     }
 
     public func requestTunnelInfo() async throws -> TunnelRuntimeInfo {
@@ -288,83 +312,180 @@ public struct ExtensionIPCClient: Sendable {
         )
     }
 
+    // MARK: - Multi-Identity Lifecycle
+
+    public func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) async throws {
+        _ = try await sendAck(
+            action: "create_identity",
+            payload: [
+                "action": "create_identity",
+                "id": id,
+                "ephemeral": ephemeral,
+                "auto_start": autoStart
+            ]
+        )
+    }
+
+    public func startIdentity(id: String) async throws {
+        _ = try await sendAck(
+            action: "start_identity",
+            payload: ["action": "start_identity", "id": id]
+        )
+    }
+
+    public func stopIdentity(id: String) async throws {
+        _ = try await sendAck(
+            action: "stop_identity",
+            payload: ["action": "stop_identity", "id": id]
+        )
+    }
+
+    public func deleteIdentity(id: String) async throws {
+        _ = try await sendAck(
+            action: "delete_identity",
+            payload: ["action": "delete_identity", "id": id]
+        )
+    }
+
     // MARK: - Mutations
 
-    public func setRelayOnly(_ enabled: Bool) async throws {
-        _ = try await sendAck(action: "set_relay_only", payload: ["action": "set_relay_only", "enabled": enabled])
+    public func setRelayOnly(_ enabled: Bool, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "set_relay_only",
+            payload: withIdentityId(["action": "set_relay_only", "enabled": enabled], identityId: identityId)
+        )
     }
 
-    public func setExitNode(_ peerId: String?) async throws {
+    public func setExitNode(_ peerId: String?, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "set_exit_node",
-            payload: ["action": "set_exit_node", "peer_id": peerId ?? ""]
+            payload: withIdentityId(["action": "set_exit_node", "peer_id": peerId ?? ""], identityId: identityId)
         )
     }
 
-    public func setPeerExitAllowed(peerId: String, allowed: Bool) async throws {
+    public func setPeerExitAllowed(peerId: String, allowed: Bool, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "set_peer_exit_allowed",
-            payload: ["action": "set_peer_exit_allowed", "peer_id": peerId, "allowed": allowed]
+            payload: withIdentityId(
+                ["action": "set_peer_exit_allowed", "peer_id": peerId, "allowed": allowed],
+                identityId: identityId
+            )
         )
     }
 
-    public func setSplitDns(_ enabled: Bool) async throws {
-        _ = try await sendAck(action: "set_split_dns", payload: ["action": "set_split_dns", "enabled": enabled])
+    public func setSplitDns(_ enabled: Bool, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "set_split_dns",
+            payload: withIdentityId(["action": "set_split_dns", "enabled": enabled], identityId: identityId)
+        )
     }
 
-    public func setCgnatIpv4(_ enabled: Bool) async throws {
-        _ = try await sendAck(action: "set_cgnat_ipv4", payload: ["action": "set_cgnat_ipv4", "enabled": enabled])
+    public func setCgnatIpv4(_ enabled: Bool, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "set_cgnat_ipv4",
+            payload: withIdentityId(["action": "set_cgnat_ipv4", "enabled": enabled], identityId: identityId)
+        )
     }
 
-    public func pairUri(_ uri: String) async throws {
-        _ = try await sendAck(action: "pair_uri", payload: ["action": "pair_uri", "uri": uri])
+    public func pairUri(_ uri: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "pair_uri",
+            payload: withIdentityId(["action": "pair_uri", "uri": uri], identityId: identityId)
+        )
     }
 
-    public func addRelay(address: String, proto: RelayProtocol) async throws {
+    public func addRelay(address: String, proto: RelayProtocol, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "add_relay",
-            payload: ["action": "add_relay", "address": address, "is_tcp": proto == .tcp]
+            payload: withIdentityId(
+                ["action": "add_relay", "address": address, "is_tcp": proto == .tcp],
+                identityId: identityId
+            )
         )
     }
 
-    public func removeRelay(address: String, proto: RelayProtocol) async throws {
+    public func removeRelay(address: String, proto: RelayProtocol, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "remove_relay",
-            payload: ["action": "remove_relay", "address": address, "is_tcp": proto == .tcp]
+            payload: withIdentityId(
+                ["action": "remove_relay", "address": address, "is_tcp": proto == .tcp],
+                identityId: identityId
+            )
         )
     }
 
-    public func restoreDefaultRelays() async throws {
-        _ = try await sendAck(action: "restore_default_relays", payload: ["action": "restore_default_relays"])
+    public func restoreDefaultRelays(identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "restore_default_relays",
+            payload: withIdentityId(["action": "restore_default_relays"], identityId: identityId)
+        )
     }
 
-    public func reprobePeer(peerId: String) async throws {
-        _ = try await sendAck(action: "reprobe_peer", payload: ["action": "reprobe_peer", "peer_id": peerId])
+    public func reprobePeer(peerId: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "reprobe_peer",
+            payload: withIdentityId(["action": "reprobe_peer", "peer_id": peerId], identityId: identityId)
+        )
     }
 
-    public func renamePeer(peerId: String, newName: String) async throws {
+    public func renamePeer(peerId: String, newName: String, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "rename_peer",
-            payload: ["action": "rename_peer", "peer_id": peerId, "new_name": newName]
+            payload: withIdentityId(
+                ["action": "rename_peer", "peer_id": peerId, "new_name": newName],
+                identityId: identityId
+            )
         )
     }
 
-    public func removePeer(peerId: String) async throws {
-        _ = try await sendAck(action: "remove_peer", payload: ["action": "remove_peer", "peer_id": peerId])
+    public func bindDnsName(label: String, peerId: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "bind_dns_name",
+            payload: withIdentityId(
+                ["action": "bind_dns_name", "label": label, "peer_id": peerId],
+                identityId: identityId
+            )
+        )
     }
 
-    public func pingPeer(peerId: String) async throws {
-        _ = try await sendAck(action: "ping_peer", payload: ["action": "ping_peer", "peer_id": peerId])
+    public func unbindDnsName(label: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "unbind_dns_name",
+            payload: withIdentityId(
+                ["action": "unbind_dns_name", "label": label],
+                identityId: identityId
+            )
+        )
+    }
+
+    public func removePeer(peerId: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "remove_peer",
+            payload: withIdentityId(["action": "remove_peer", "peer_id": peerId], identityId: identityId)
+        )
+    }
+
+    public func pingPeer(peerId: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "ping_peer",
+            payload: withIdentityId(["action": "ping_peer", "peer_id": peerId], identityId: identityId)
+        )
     }
 
     public func notifyWake() async throws {
         _ = try await sendAck(action: "notify_wake", payload: ["action": "notify_wake"])
     }
 
-    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
+    public func exportIdentityBackup(
+        passphrase: String,
+        identityId: String? = nil
+    ) async throws -> IdentityBackupExportPayload {
         let data = try await sendRaw(
             action: "export_identity_backup",
-            payload: ["action": "export_identity_backup", "passphrase": passphrase]
+            payload: withIdentityId(
+                ["action": "export_identity_backup", "passphrase": passphrase],
+                identityId: identityId
+            )
         )
         guard let json = String(data: data, encoding: .utf8) else {
             throw ExtensionIPCError.invalidResponse(action: "export_identity_backup", detail: "Response was not valid UTF-8.")
@@ -387,15 +508,16 @@ public struct ExtensionIPCClient: Sendable {
 
     public func importIdentityBackup(
         armoredBackup: String,
-        passphrase: String
+        passphrase: String,
+        identityId: String? = nil
     ) async throws -> IdentityBackupImportPayload {
         let data = try await sendRaw(
             action: "import_identity_backup",
-            payload: [
+            payload: withIdentityId([
                 "action": "import_identity_backup",
                 "armored_backup": armoredBackup,
                 "passphrase": passphrase
-            ]
+            ], identityId: identityId)
         )
         guard let json = String(data: data, encoding: .utf8) else {
             throw ExtensionIPCError.invalidResponse(action: "import_identity_backup", detail: "Response was not valid UTF-8.")
@@ -417,6 +539,16 @@ public struct ExtensionIPCClient: Sendable {
     }
 
     // MARK: - Private Helpers
+
+    private func withIdentityId(_ payload: [String: Any], identityId: String?) -> [String: Any] {
+        guard let trimmed = identityId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return payload
+        }
+        var copy = payload
+        copy["identity_id"] = trimmed
+        return copy
+    }
 
     private func sendRaw(action: String, payload: [String: Any]) async throws -> Data {
         let body: Data

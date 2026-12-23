@@ -3184,4 +3184,303 @@ struct SysxHardeningTests {
             #expect(operation == "ncmesh_vpn_bind_dns_name")
         }
     }
+
+    @Test("TunnelRouteBuilder installs multi-identity IPv6 /128 and IPv4 /32 addresses with default at index 0")
+    func tunnelRouteBuilderMultiIdentitySingleUtun() {
+        let neSettings = TunnelRouteBuilder.buildNetworkSettings(
+            localOverlayIpv6Addresses: ["fd00:1111::1", "fd00:2222::1", "fd00:1111::1", "fd00:3333::1"],
+            localCgnatIpv4Addresses: ["100.64.1.1", "100.64.2.1", "100.64.2.1", "100.64.3.1"],
+            splitDnsEnabled: true,
+            cgnatIpv4Enabled: true,
+            exitNodeId: "peer-exit",
+            underlayExcludedIps: ["203.0.113.10", "198.51.100.20", "2001:db8::99"],
+            overlayIpv6PrefixCidr: "fd00::/16",
+            ipv4OverlayPrefixCidr: "100.64.0.0/10"
+        )
+
+        #expect(neSettings.ipv6Settings?.addresses == ["fd00:1111::1", "fd00:2222::1", "fd00:3333::1"])
+        #expect(neSettings.ipv6Settings?.networkPrefixLengths == [128, 128, 128])
+        #expect(neSettings.ipv4Settings?.addresses == ["100.64.1.1", "100.64.2.1", "100.64.3.1"])
+        #expect(neSettings.ipv4Settings?.subnetMasks == ["255.255.255.255", "255.255.255.255", "255.255.255.255"])
+
+        let includedV4 = neSettings.ipv4Settings?.includedRoutes ?? []
+        #expect(includedV4.contains(where: { $0.destinationAddress == "100.64.0.0" && $0.destinationSubnetMask == "255.192.0.0" }))
+        #expect(includedV4.contains(where: { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" }))
+
+        let excludedV4 = neSettings.ipv4Settings?.excludedRoutes ?? []
+        #expect(excludedV4.contains(where: { $0.destinationAddress == "203.0.113.10" && $0.destinationSubnetMask == "255.255.255.255" }))
+        #expect(excludedV4.contains(where: { $0.destinationAddress == "198.51.100.20" && $0.destinationSubnetMask == "255.255.255.255" }))
+
+        let excludedV6 = neSettings.ipv6Settings?.excludedRoutes ?? []
+        #expect(excludedV6.contains(where: { $0.destinationAddress == "2001:db8::99" && $0.destinationNetworkPrefixLength == 128 }))
+
+        // Single-identity legacy call remains 100% backward compatible.
+        let legacy = TunnelRouteBuilder.buildNetworkSettings(
+            localOverlayIpv6: "fd00:1111::1",
+            localCgnatIpv4: "100.64.1.1",
+            splitDnsEnabled: true,
+            cgnatIpv4Enabled: true,
+            exitNodeId: nil
+        )
+        #expect(legacy.ipv6Settings?.addresses == ["fd00:1111::1"])
+        #expect(legacy.ipv6Settings?.networkPrefixLengths == [128])
+        #expect(legacy.ipv4Settings?.addresses == ["100.64.1.1"])
+        #expect(legacy.ipv4Settings?.subnetMasks == ["255.192.0.0"])
+    }
+
+    @Test("ExtensionIPCClient encodes and decodes simultaneous multi-identity actions and identity_id routing")
+    func extensionIpcMultiIdentityActions() async throws {
+        let transport = MockIPCTransport { obj in
+            let action = obj["action"] as? String ?? ""
+            switch action {
+            case "list_identities":
+                return Data("""
+                {
+                  "identities": [
+                    {
+                      "id": "default", "kind": "default", "generation": 0, "ephemeral": false, "running": true,
+                      "node_id": "\(String(repeating: "11", count: 48))", "short_id": "11111111",
+                      "overlay_ipv6": "fd00:1111::1", "cgnat_ipv4": "100.64.0.1",
+                      "peers_online": 1, "peers_total": 1, "rx_mbps": 2.5, "tx_mbps": 1.1, "dns_bindings_count": 1
+                    },
+                    {
+                      "id": "work", "kind": "derived", "generation": 1, "ephemeral": false, "running": true,
+                      "node_id": "\(String(repeating: "22", count: 48))", "short_id": "22222222",
+                      "overlay_ipv6": "fd00:2222::1", "cgnat_ipv4": "100.64.0.2",
+                      "peers_online": 0, "peers_total": 1, "rx_mbps": 0.0, "tx_mbps": 0.0, "dns_bindings_count": 2
+                    }
+                  ],
+                  "active_local_ipv6_addrs": ["fd00:1111::1", "fd00:2222::1"],
+                  "active_local_ipv4_addrs": ["100.64.0.1", "100.64.0.2"],
+                  "all_underlay_excluded_ips": ["203.0.113.10"]
+                }
+                """.utf8)
+            case "create_identity":
+                #expect(obj["id"] as? String == "work")
+                #expect(obj["ephemeral"] as? Bool == false)
+                #expect(obj["auto_start"] as? Bool == true)
+                return Data(#"{"ok":true}"#.utf8)
+            case "start_identity", "stop_identity", "delete_identity":
+                #expect(obj["id"] as? String == "work")
+                return Data(#"{"ok":true}"#.utf8)
+            case "bind_dns_name":
+                #expect(obj["identity_id"] as? String == "work")
+                #expect(obj["label"] as? String == "api")
+                #expect(obj["peer_id"] as? String == "peer-hex")
+                return Data(#"{"ok":true}"#.utf8)
+            case "unbind_dns_name":
+                #expect(obj["identity_id"] as? String == "work")
+                #expect(obj["label"] as? String == "api")
+                return Data(#"{"ok":true}"#.utf8)
+            case "get_snapshot":
+                #expect(obj["identity_id"] as? String == "work")
+                return Data(makeStubSnapshotJson().utf8)
+            case "share_uri":
+                #expect(obj["identity_id"] as? String == "work")
+                return Data(#"{"ok":true,"uri":"ncmesh://work-uri"}"#.utf8)
+            case "export_identity_backup":
+                #expect(obj["identity_id"] as? String == "work")
+                return Data(#"{"ok":true,"node_id":"2222","short_id":"22222222","peer_files":1,"has_desktop_state":true,"armored":"-----BEGIN NCMESH ENCRYPTED IDENTITY-----\nAA==\n-----END NCMESH ENCRYPTED IDENTITY-----\n","error":null}"#.utf8)
+            case "import_identity_backup":
+                #expect(obj["identity_id"] as? String == "imported-slot")
+                return Data(#"{"ok":true,"node_id":"2222","short_id":"22222222","peer_files":1,"restored_desktop_state":true,"same_identity":false,"error":null}"#.utf8)
+            default:
+                return Data(#"{"ok":false,"error":"unexpected action: \#(action)"}"#.utf8)
+            }
+        }
+
+        let ipc = ExtensionIPCClient(transport: transport)
+        let hub = try await ipc.listIdentities()
+        #expect(hub.identities.count == 2)
+        #expect(hub.identities[0].id == "default")
+        #expect(hub.identities[0].isDefault)
+        #expect(hub.identities[1].id == "work")
+        #expect(hub.identities[1].running)
+        #expect(hub.identities[1].kindBadgeLabel == "Derived #1")
+        #expect(hub.activeLocalIpv6Addrs == ["fd00:1111::1", "fd00:2222::1"])
+        #expect(hub.activeLocalIpv4Addrs == ["100.64.0.1", "100.64.0.2"])
+
+        try await ipc.createIdentity(id: "work", ephemeral: false, autoStart: true)
+        try await ipc.startIdentity(id: "work")
+        try await ipc.stopIdentity(id: "work")
+        try await ipc.deleteIdentity(id: "work")
+        try await ipc.bindDnsName(label: "api", peerId: "peer-hex", identityId: "work")
+        try await ipc.unbindDnsName(label: "api", identityId: "work")
+        _ = try await ipc.getSnapshotJson(identityId: "work")
+        let uri = try await ipc.shareUri(options: ShareUriOptions(), identityId: "work")
+        #expect(uri == "ncmesh://work-uri")
+        let exported = try await ipc.exportIdentityBackup(passphrase: "passphrase-123", identityId: "work")
+        #expect(exported.ok)
+        let imported = try await ipc.importIdentityBackup(
+            armoredBackup: exported.armored ?? "",
+            passphrase: "passphrase-123",
+            identityId: "imported-slot"
+        )
+        #expect(imported.ok)
+    }
+
+    @Test("Live VpnStore runs 2 simultaneous identities (default + work), focuses without stopping, binds DNS, and keeps single Keychain master account")
+    @MainActor
+    func liveVpnStoreSimultaneousMultiIdentityAndSingleKeychainInvariant() async throws {
+        final class AuditingKeychain: KeychainSeedBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String: Data] = [:]
+            private var accountsTouched: Set<String> = []
+            private var writeCount: Int = 0
+
+            func readSeed(service: String, account: String) -> KeychainReadOutcome {
+                lock.withLock {
+                    accountsTouched.insert(account)
+                    if let data = storage["\(service)::\(account)"] {
+                        return .found(data)
+                    }
+                    return .notFound
+                }
+            }
+
+            func writeSeed(_ seed: Data, service: String, account: String) -> KeychainWriteOutcome {
+                lock.withLock {
+                    accountsTouched.insert(account)
+                    writeCount += 1
+                    storage["\(service)::\(account)"] = seed
+                    return .saved
+                }
+            }
+
+            @discardableResult
+            func deleteSeed(service: String, account: String) -> Bool { true }
+
+            var touchedAccounts: Set<String> { lock.withLock { accountsTouched } }
+            var storedKeyCount: Int { lock.withLock { storage.count } }
+            var totalWrites: Int { lock.withLock { writeCount } }
+        }
+
+        struct AlwaysApproveAuthorizer: BiometricAuthorizing {
+            func authenticate(reason: String) async -> BiometricAuthResult { .authenticated }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-multi-id-store-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let settings = NcmeshSettings(
+            bundle: .init(stateDirectoryOverridePath: tempRoot.path)
+        )
+        let auditingKeychain = AuditingKeychain()
+        let store = VpnStore(
+            settings: settings,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            keychainSeedStore: KeychainSeedStore(settings: settings, backend: auditingKeychain),
+            biometricAuthorizer: AlwaysApproveAuthorizer()
+        )
+        await store.waitForPendingOperations()
+
+        // Initially only "default" exists and is running.
+        #expect(store.focusedIdentityId == "default")
+        #expect(store.identities.count == 1)
+        #expect(store.runningIdentitiesCount == 1)
+        let defaultNodeId = store.localIdentity.nodeIdHex
+        #expect(!defaultNodeId.isEmpty)
+        let writesAfterStartup = auditingKeychain.totalWrites
+        #expect(auditingKeychain.touchedAccounts == ["root-crypto-seed"])
+
+        // Create "work" with autoStart = true -> BOTH "default" and "work" run simultaneously!
+        store.createLocalIdentity(name: "work", ephemeral: false, autoStart: true)
+        await store.waitForPendingOperations()
+
+        #expect(store.identities.count == 2)
+        #expect(store.runningIdentitiesCount == 2)
+        let defaultSummary = try #require(store.identities.first(where: { $0.id == "default" }))
+        let workSummary = try #require(store.identities.first(where: { $0.id == "work" }))
+        #expect(defaultSummary.running)
+        #expect(workSummary.running)
+        #expect(workSummary.nodeId != defaultSummary.nodeId)
+        #expect(workSummary.overlayIpv6 != defaultSummary.overlayIpv6)
+
+        // Focus "work" -> inspects "work" WITHOUT stopping "default"!
+        store.selectFocusedIdentity("work")
+        await store.waitForPendingOperations()
+
+        #expect(store.focusedIdentityId == "work")
+        #expect(store.focusedIdentitySummary?.id == "work")
+        #expect(store.localIdentity.nodeIdHex == workSummary.nodeId)
+        #expect(store.runningIdentitiesCount == 2)
+        #expect(store.identities.first(where: { $0.id == "default" })?.running == true)
+
+        // Pair a real peer (using a live 0.1.5 permanent private share URI) and bind a custom *.mesh DNS name on "work".
+        let peerDir = tempRoot.appendingPathComponent("remote-work-peer", isDirectory: true)
+        let remotePeer = try VpnFFIBridge(
+            settings: settings,
+            stateDir: peerDir,
+            nodeName: "work-api",
+            listenAddr: "127.0.0.1:0",
+            useDefaultRelays: false
+        )
+        defer { remotePeer.shutdown() }
+        try remotePeer.start()
+        let remoteSnap = try VpnSnapshotDecoder.decode(try remotePeer.snapshotJson())
+        let workPeerHex = remoteSnap.local.nodeId
+        let remoteShareUri = try remotePeer.shareUri(
+            options: ShareUriOptions(
+                permanentPrivate: true,
+                embedOperatorRelays: false,
+                includeDirectLanHint: true
+            )
+        )
+        let paired = store.importPeer(uri: remoteShareUri)
+        #expect(paired)
+        await store.waitForPendingOperations()
+        #expect(store.lastEngineError == nil)
+        #expect(store.peers.contains(where: { $0.nodeIdHex == workPeerHex }))
+
+        store.bindDnsName(label: "work-db", peerId: workPeerHex)
+        await store.waitForPendingOperations()
+        #expect(store.dnsBindings.contains(where: { $0.label == "work-db" && $0.fqdn == "work-db.mesh" }))
+
+        // Switching focus back to "default" shows "default"'s own peer/DNS list (isolated from "work") while both stay running.
+        store.selectFocusedIdentity("default")
+        await store.waitForPendingOperations()
+        #expect(store.localIdentity.nodeIdHex == defaultNodeId)
+        #expect(!store.peers.contains(where: { $0.nodeIdHex == workPeerHex }))
+        #expect(!store.dnsBindings.contains(where: { $0.label == "work-db" }))
+        #expect(store.runningIdentitiesCount == 2)
+
+        // Export "work" backup and import it into a new named child slot "work-clone" without touching Keychain!
+        let exportedWork = try await store.exportIdentityBackup(identityId: "work", passphrase: "strong-multi-id-pass")
+        #expect(exportedWork.ok)
+        #expect(exportedWork.nodeId == workSummary.nodeId)
+        let importedClone = try await store.importIdentityBackup(
+            identityId: "work-clone",
+            armoredBackup: try #require(exportedWork.armored),
+            passphrase: "strong-multi-id-pass"
+        )
+        #expect(importedClone.ok)
+        #expect(importedClone.nodeId == workSummary.nodeId)
+        #expect(store.identities.contains(where: { $0.id == "work-clone" }))
+
+        // Stop "work" independently -> "default" stays online.
+        store.stopLocalIdentity("work")
+        await store.waitForPendingOperations()
+        #expect(store.identities.first(where: { $0.id == "default" })?.running == true)
+        #expect(store.identities.first(where: { $0.id == "work" })?.running == false)
+        #expect(store.runningIdentitiesCount == 1)
+
+        // Delete "work" and "work-clone" cleanly.
+        store.deleteLocalIdentity("work")
+        store.deleteLocalIdentity("work-clone")
+        await store.waitForPendingOperations()
+        #expect(store.identities.map(\.id) == ["default"])
+
+        // Single-master-key Keychain invariant: zero extra accounts and zero extra Keychain writes for child identities!
+        #expect(auditingKeychain.touchedAccounts == ["root-crypto-seed"])
+        #expect(auditingKeychain.storedKeyCount == 1)
+        #expect(auditingKeychain.totalWrites == writesAfterStartup)
+
+        await store.shutdownAsync()
+    }
 }

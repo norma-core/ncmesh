@@ -1,16 +1,23 @@
 import Foundation
 import os
 
-/// Batched snapshot, diagnostics, and optional share URI fetched off `@MainActor`.
+/// Batched snapshot, diagnostics, optional share URI, and hub identities fetched off `@MainActor`.
 public struct LivePollBundle: Sendable {
     public let snapshotJson: String
     public let diagnosticsText: String?
     public let shareUri: String?
+    public let identitiesJson: String?
 
-    public init(snapshotJson: String, diagnosticsText: String?, shareUri: String?) {
+    public init(
+        snapshotJson: String,
+        diagnosticsText: String?,
+        shareUri: String?,
+        identitiesJson: String? = nil
+    ) {
         self.snapshotJson = snapshotJson
         self.diagnosticsText = diagnosticsText
         self.shareUri = shareUri
+        self.identitiesJson = identitiesJson
     }
 }
 
@@ -84,19 +91,30 @@ public actor LiveEngineActor {
 
     // MARK: - Queries
 
-    public func snapshotJson() throws -> String {
+    public func identitiesJson() throws -> String {
         let engine = try ensureBackend()
-        return try engine.snapshotJson()
+        return try engine.identitiesJson()
     }
 
-    public func diagnosticsText() throws -> String {
+    public func snapshotJson(identityId: String = "default") throws -> String {
         let engine = try ensureBackend()
-        return try engine.diagnosticsText()
+        return identityId == "default"
+            ? try engine.snapshotJson()
+            : try engine.snapshotJson(identityId: identityId)
     }
 
-    public func shareUri(options: ShareUriOptions) throws -> String {
+    public func diagnosticsText(identityId: String = "default") throws -> String {
         let engine = try ensureBackend()
-        return try engine.shareUri(options: options)
+        return identityId == "default"
+            ? try engine.diagnosticsText()
+            : try engine.diagnosticsText(identityId: identityId)
+    }
+
+    public func shareUri(options: ShareUriOptions, identityId: String = "default") throws -> String {
+        let engine = try ensureBackend()
+        return identityId == "default"
+            ? try engine.shareUri(options: options)
+            : try engine.shareUri(identityId: identityId, options: options)
     }
 
     public func parseUriPreview(_ uri: String) throws -> VpnUriPreviewPayload {
@@ -106,95 +124,234 @@ public actor LiveEngineActor {
         return try VpnFFIBridge.parseUriPreview(uri)
     }
 
-    /// Fetches snapshot JSON, diagnostics text, and (when requested) share URI in a single actor hop.
+    /// Fetches hub identities list, focused identity snapshot JSON, diagnostics text,
+    /// and (when requested) share URI in a single actor hop.
     public func fetchPollBundle(
+        identityId: String = "default",
         shareOptions: ShareUriOptions,
         includeShareUri: Bool
     ) throws -> LivePollBundle {
         guard let engine = backend else {
             throw VpnBridgeError.engineUnavailable("Live VPN engine has not been initialized.")
         }
-        let share = includeShareUri ? (try? engine.shareUri(options: shareOptions)) : nil
-        let snapshot = try engine.snapshotJson()
-        let diagnostics = try? engine.diagnosticsText()
-        return LivePollBundle(snapshotJson: snapshot, diagnosticsText: diagnostics, shareUri: share)
+        let targetId = identityId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveId = targetId.isEmpty ? "default" : targetId
+        let identities = try? engine.identitiesJson()
+        let share: String?
+        if includeShareUri {
+            share = effectiveId == "default"
+                ? (try? engine.shareUri(options: shareOptions))
+                : (try? engine.shareUri(identityId: effectiveId, options: shareOptions))
+        } else {
+            share = nil
+        }
+        let snapshot: String
+        let diagnostics: String?
+        if effectiveId == "default" {
+            snapshot = try engine.snapshotJson()
+            diagnostics = try? engine.diagnosticsText()
+        } else {
+            do {
+                snapshot = try engine.snapshotJson(identityId: effectiveId)
+                diagnostics = try? engine.diagnosticsText(identityId: effectiveId)
+            } catch {
+                // If focused identity was concurrently deleted, fall back to "default".
+                snapshot = try engine.snapshotJson()
+                diagnostics = try? engine.diagnosticsText()
+            }
+        }
+        return LivePollBundle(
+            snapshotJson: snapshot,
+            diagnosticsText: diagnostics,
+            shareUri: share,
+            identitiesJson: identities
+        )
+    }
+
+    // MARK: - Simultaneous Multi-Identity Lifecycle
+
+    public func createIdentity(id: String, ephemeral: Bool, autoStart: Bool) throws {
+        let engine = try ensureBackend()
+        try engine.createIdentity(id: id, ephemeral: ephemeral, autoStart: autoStart)
+    }
+
+    public func startIdentity(id: String) throws {
+        let engine = try ensureBackend()
+        try engine.startIdentity(id: id)
+    }
+
+    public func stopIdentity(id: String) throws {
+        let engine = try ensureBackend()
+        try engine.stopIdentity(id: id)
+    }
+
+    public func deleteIdentity(id: String) throws {
+        let engine = try ensureBackend()
+        try engine.deleteIdentity(id: id)
+    }
+
+    public func exportIdentityBackup(
+        identityId: String = "default",
+        passphrase: String
+    ) throws -> IdentityBackupExportPayload {
+        let engine = try ensureBackend()
+        let json = try engine.exportIdentityBackupJson(identityId: identityId, passphrase: passphrase)
+        return try VpnSnapshotDecoder.decodeIdentityExport(json)
+    }
+
+    public func importIdentityBackup(
+        identityId: String = "default",
+        armoredBackup: String,
+        passphrase: String
+    ) throws -> IdentityBackupImportPayload {
+        let engine = try ensureBackend()
+        let json = try engine.importIdentityBackupJson(
+            identityId: identityId,
+            armoredBackup: armoredBackup,
+            passphrase: passphrase
+        )
+        return try VpnSnapshotDecoder.decodeIdentityImport(json)
     }
 
     // MARK: - Mutations
 
-    public func pairUri(_ uri: String) throws {
+    public func pairUri(_ uri: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.pairUri(uri)
+        if identityId == "default" {
+            try engine.pairUri(uri)
+        } else {
+            try engine.pairUri(identityId: identityId, uri: uri)
+        }
     }
 
-    public func addRelay(address: String, proto: RelayProtocol) throws {
+    public func addRelay(address: String, proto: RelayProtocol, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.addRelay(address: address, proto: proto)
+        if identityId == "default" {
+            try engine.addRelay(address: address, proto: proto)
+        } else {
+            try engine.addRelay(identityId: identityId, address: address, proto: proto)
+        }
     }
 
-    public func removeRelay(address: String, proto: RelayProtocol) throws {
+    public func removeRelay(address: String, proto: RelayProtocol, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.removeRelay(address: address, proto: proto)
+        if identityId == "default" {
+            try engine.removeRelay(address: address, proto: proto)
+        } else {
+            try engine.removeRelay(identityId: identityId, address: address, proto: proto)
+        }
     }
 
-    public func restoreDefaultRelays() throws {
+    public func restoreDefaultRelays(identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.restoreDefaultRelays()
+        if identityId == "default" {
+            try engine.restoreDefaultRelays()
+        } else {
+            try engine.restoreDefaultRelays(identityId: identityId)
+        }
     }
 
-    public func setRelayOnly(_ enabled: Bool) throws {
+    public func setRelayOnly(_ enabled: Bool, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.setRelayOnly(enabled)
+        if identityId == "default" {
+            try engine.setRelayOnly(enabled)
+        } else {
+            try engine.setRelayOnly(identityId: identityId, enabled: enabled)
+        }
     }
 
-    public func setExitNode(_ peerNodeIdHex: String?) throws {
+    public func setExitNode(_ peerNodeIdHex: String?, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.setExitNode(peerNodeIdHex)
+        if identityId == "default" {
+            try engine.setExitNode(peerNodeIdHex)
+        } else {
+            try engine.setExitNode(identityId: identityId, peerNodeIdHex: peerNodeIdHex)
+        }
     }
 
-    public func setPeerExitAllowed(peerNodeIdHex: String, allowed: Bool) throws {
+    public func setPeerExitAllowed(
+        peerNodeIdHex: String,
+        allowed: Bool,
+        identityId: String = "default"
+    ) throws {
         let engine = try ensureBackend()
-        try engine.setPeerExitAllowed(peerNodeIdHex: peerNodeIdHex, allowed: allowed)
+        if identityId == "default" {
+            try engine.setPeerExitAllowed(peerNodeIdHex: peerNodeIdHex, allowed: allowed)
+        } else {
+            try engine.setPeerExitAllowed(identityId: identityId, peerNodeIdHex: peerNodeIdHex, allowed: allowed)
+        }
     }
 
-    public func setSplitDns(_ enabled: Bool) throws {
+    public func setSplitDns(_ enabled: Bool, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.setSplitDns(enabled)
+        if identityId == "default" {
+            try engine.setSplitDns(enabled)
+        } else {
+            try engine.setSplitDns(identityId: identityId, enabled: enabled)
+        }
     }
 
-    public func setCgnatIpv4(_ enabled: Bool) throws {
+    public func setCgnatIpv4(_ enabled: Bool, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.setCgnatIpv4(enabled)
+        if identityId == "default" {
+            try engine.setCgnatIpv4(enabled)
+        } else {
+            try engine.setCgnatIpv4(identityId: identityId, enabled: enabled)
+        }
     }
 
-    public func reprobePeer(peerNodeIdHex: String) throws {
+    public func reprobePeer(peerNodeIdHex: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.reprobePeer(peerNodeIdHex: peerNodeIdHex)
+        if identityId == "default" {
+            try engine.reprobePeer(peerNodeIdHex: peerNodeIdHex)
+        } else {
+            try engine.reprobePeer(identityId: identityId, peerNodeIdHex: peerNodeIdHex)
+        }
     }
 
-    public func renamePeer(peerNodeIdHex: String, newName: String) throws {
+    public func renamePeer(peerNodeIdHex: String, newName: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.renamePeer(peerNodeIdHex: peerNodeIdHex, newName: newName)
+        if identityId == "default" {
+            try engine.renamePeer(peerNodeIdHex: peerNodeIdHex, newName: newName)
+        } else {
+            try engine.renamePeer(identityId: identityId, peerNodeIdHex: peerNodeIdHex, newName: newName)
+        }
     }
 
-    public func bindDnsName(label: String, peerNodeIdHex: String) throws {
+    public func bindDnsName(label: String, peerNodeIdHex: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.bindDnsName(label: label, peerNodeIdHex: peerNodeIdHex)
+        if identityId == "default" {
+            try engine.bindDnsName(label: label, peerNodeIdHex: peerNodeIdHex)
+        } else {
+            try engine.bindDnsName(identityId: identityId, label: label, peerNodeIdHex: peerNodeIdHex)
+        }
     }
 
-    public func unbindDnsName(label: String) throws {
+    public func unbindDnsName(label: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.unbindDnsName(label: label)
+        if identityId == "default" {
+            try engine.unbindDnsName(label: label)
+        } else {
+            try engine.unbindDnsName(identityId: identityId, label: label)
+        }
     }
 
-    public func removePeer(peerNodeIdHex: String) throws {
+    public func removePeer(peerNodeIdHex: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.removePeer(peerNodeIdHex: peerNodeIdHex)
+        if identityId == "default" {
+            try engine.removePeer(peerNodeIdHex: peerNodeIdHex)
+        } else {
+            try engine.removePeer(identityId: identityId, peerNodeIdHex: peerNodeIdHex)
+        }
     }
 
-    public func pingPeer(peerNodeIdHex: String) throws {
+    public func pingPeer(peerNodeIdHex: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
-        try engine.pingPeer(peerNodeIdHex: peerNodeIdHex)
+        if identityId == "default" {
+            try engine.pingPeer(peerNodeIdHex: peerNodeIdHex)
+        } else {
+            try engine.pingPeer(identityId: identityId, peerNodeIdHex: peerNodeIdHex)
+        }
     }
 
     public func notifyWake() throws {

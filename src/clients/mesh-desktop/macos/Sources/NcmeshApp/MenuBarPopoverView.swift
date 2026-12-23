@@ -179,6 +179,26 @@ struct MenuBarPopoverView: View {
                     .disabled(store.generatedShareUri.isEmpty)
                 }
             }
+
+            if store.runningIdentitiesCount > 1 {
+                HStack(spacing: DS.space8) {
+                    SemanticPill(
+                        text: "\(store.runningIdentitiesCount) identities active",
+                        tone: .ok,
+                        showDot: true,
+                        horizontalPadding: 8,
+                        verticalPadding: 2
+                    )
+
+                    Spacer(minLength: DS.space4)
+
+                    Button("Identities") {
+                        openDashboard(tab: .identities)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.horizontal, DS.space20)
         .padding(.vertical, DS.space16)

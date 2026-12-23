@@ -42,11 +42,14 @@ public struct TunnelRoutePlan: Equatable, Sendable {
     public let mtuBytes: Int
     public let tunnelRemoteAddress: String
     public let localOverlayIpv6: String
+    public let localOverlayIpv6Addresses: [String]
     public let includedIpv6Routes: [IPv6RouteSpec]
     public let excludedIpv6Routes: [IPv6RouteSpec]
     public let ipv4Enabled: Bool
     public let localCgnatIpv4: String?
+    public let localCgnatIpv4Addresses: [String]
     public let cgnatSubnetMask: String
+    public let cgnatSubnetMasks: [String]
     public let includedIpv4Routes: [IPv4RouteSpec]
     public let excludedIpv4Routes: [IPv4RouteSpec]
     public let dns: DNSRouteSpec?
@@ -57,25 +60,53 @@ public struct TunnelRoutePlan: Equatable, Sendable {
         mtuBytes: Int,
         tunnelRemoteAddress: String,
         localOverlayIpv6: String,
+        localOverlayIpv6Addresses: [String]? = nil,
         includedIpv6Routes: [IPv6RouteSpec],
         excludedIpv6Routes: [IPv6RouteSpec],
         ipv4Enabled: Bool,
         localCgnatIpv4: String?,
+        localCgnatIpv4Addresses: [String]? = nil,
         cgnatSubnetMask: String,
+        cgnatSubnetMasks: [String]? = nil,
         includedIpv4Routes: [IPv4RouteSpec],
         excludedIpv4Routes: [IPv4RouteSpec],
         dns: DNSRouteSpec?,
         excludedUnderlayIpv4: [String],
         excludedUnderlayIpv6: [String]
     ) {
+        let resolvedV6 = (localOverlayIpv6Addresses?.isEmpty == false)
+            ? (localOverlayIpv6Addresses ?? [localOverlayIpv6])
+            : [localOverlayIpv6]
+        let resolvedV4: [String]
+        if let explicitV4 = localCgnatIpv4Addresses, !explicitV4.isEmpty {
+            resolvedV4 = explicitV4
+        } else if let singleV4 = localCgnatIpv4 {
+            resolvedV4 = [singleV4]
+        } else {
+            resolvedV4 = []
+        }
+        let resolvedV4Masks: [String]
+        if let explicitMasks = cgnatSubnetMasks, explicitMasks.count == resolvedV4.count {
+            resolvedV4Masks = explicitMasks
+        } else if resolvedV4.count > 1 {
+            resolvedV4Masks = Array(repeating: "255.255.255.255", count: resolvedV4.count)
+        } else if resolvedV4.count == 1 {
+            resolvedV4Masks = [cgnatSubnetMask]
+        } else {
+            resolvedV4Masks = []
+        }
+
         self.mtuBytes = mtuBytes
         self.tunnelRemoteAddress = tunnelRemoteAddress
-        self.localOverlayIpv6 = localOverlayIpv6
+        self.localOverlayIpv6 = resolvedV6.first ?? localOverlayIpv6
+        self.localOverlayIpv6Addresses = resolvedV6
         self.includedIpv6Routes = includedIpv6Routes
         self.excludedIpv6Routes = excludedIpv6Routes
         self.ipv4Enabled = ipv4Enabled
-        self.localCgnatIpv4 = localCgnatIpv4
-        self.cgnatSubnetMask = cgnatSubnetMask
+        self.localCgnatIpv4 = resolvedV4.first
+        self.localCgnatIpv4Addresses = resolvedV4
+        self.cgnatSubnetMask = resolvedV4Masks.first ?? cgnatSubnetMask
+        self.cgnatSubnetMasks = resolvedV4Masks
         self.includedIpv4Routes = includedIpv4Routes
         self.excludedIpv4Routes = excludedIpv4Routes
         self.dns = dns
@@ -150,8 +181,12 @@ public enum TunnelRouteBuilder {
         overlayIpv6PrefixCidr: String? = nil,
         ipv4OverlayPrefixCidr: String? = nil,
         dnsServerIpv6: String? = nil,
-        dnsServerIpv4: String? = nil
+        dnsServerIpv4: String? = nil,
+        localOverlayIpv6Addresses: [String]? = nil,
+        localCgnatIpv4Addresses: [String]? = nil
     ) -> TunnelRoutePlan {
+        let resolvedLocalV6Addrs = normalizeLocalAddresses(localOverlayIpv6Addresses, fallback: localOverlayIpv6)
+        let resolvedLocalV4OverlayAddrs = normalizeLocalAddresses(localCgnatIpv4Addresses, fallback: localCgnatIpv4)
         let exitActive = exitNodeId.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
         let (dynamicV4, dynamicV6) = exitActive
             ? partitionCanonicalUnderlayIps(
@@ -192,7 +227,7 @@ public enum TunnelRouteBuilder {
             resolvedIpv4Network = parseIpv4Network(settings.defaultCgnatIpv4Cidr())
         }
 
-        // IPv6 overlay: deterministic ULA /128 address with active /16 route (+ optional ::/0 exit node).
+        // IPv6 overlay: deterministic ULA /128 address(es) with active /16 route (+ optional ::/0 exit node).
         var includedV6: [IPv6RouteSpec] = [resolvedIpv6Route]
         var excludedV6: [IPv6RouteSpec] = settings.tunnel.excludedBaseIpv6Cidrs.compactMap { parseIpv6Cidr($0) }
         if exitActive {
@@ -205,17 +240,31 @@ public enum TunnelRouteBuilder {
         // IPv4 dynamic overlay route + optional 0.0.0.0/0 exit node with underlay bypass.
         let ipv4OverlayActive = cgnatIpv4Enabled && resolvedIpv4Route != nil
         let ipv4Enabled = ipv4OverlayActive || exitActive
-        let effectiveLocalIpv4: String?
+        let effectiveLocalIpv4Addresses: [String]
+        let effectiveIpv4SubnetMasks: [String]
         let effectiveIpv4SubnetMask: String
         if ipv4OverlayActive, let overlayV4Route = resolvedIpv4Route {
-            effectiveLocalIpv4 = localCgnatIpv4
-            effectiveIpv4SubnetMask = overlayV4Route.subnetMask
+            effectiveLocalIpv4Addresses = resolvedLocalV4OverlayAddrs
+            if resolvedLocalV4OverlayAddrs.count > 1 || localCgnatIpv4Addresses != nil {
+                // Multi-address single-utun uses /32 host masks per identity address so BSD never
+                // collides interface routes while `includedRoutes` carries the full overlay CIDR.
+                effectiveIpv4SubnetMasks = Array(
+                    repeating: "255.255.255.255",
+                    count: effectiveLocalIpv4Addresses.count
+                )
+                effectiveIpv4SubnetMask = "255.255.255.255"
+            } else {
+                effectiveIpv4SubnetMasks = [overlayV4Route.subnetMask]
+                effectiveIpv4SubnetMask = overlayV4Route.subnetMask
+            }
         } else if exitActive {
             // Use a /32 host mask and non-conflicting RFC 5737 fallback IP so 100.64.0.0/10 is never implicitly routed.
-            effectiveLocalIpv4 = settings.tunnel.tunnelFallbackIpv4
+            effectiveLocalIpv4Addresses = [settings.tunnel.tunnelFallbackIpv4]
+            effectiveIpv4SubnetMasks = ["255.255.255.255"]
             effectiveIpv4SubnetMask = "255.255.255.255"
         } else {
-            effectiveLocalIpv4 = nil
+            effectiveLocalIpv4Addresses = []
+            effectiveIpv4SubnetMasks = []
             effectiveIpv4SubnetMask = "255.255.255.255"
         }
 
@@ -283,12 +332,15 @@ public enum TunnelRouteBuilder {
         return TunnelRoutePlan(
             mtuBytes: settings.tunnelMtuBytes(),
             tunnelRemoteAddress: settings.tunnel.tunnelRemoteAddress,
-            localOverlayIpv6: localOverlayIpv6,
+            localOverlayIpv6: resolvedLocalV6Addrs.first ?? localOverlayIpv6,
+            localOverlayIpv6Addresses: resolvedLocalV6Addrs,
             includedIpv6Routes: includedV6,
             excludedIpv6Routes: excludedV6,
             ipv4Enabled: ipv4Enabled,
-            localCgnatIpv4: effectiveLocalIpv4,
+            localCgnatIpv4: effectiveLocalIpv4Addresses.first,
+            localCgnatIpv4Addresses: effectiveLocalIpv4Addresses,
             cgnatSubnetMask: effectiveIpv4SubnetMask,
+            cgnatSubnetMasks: effectiveIpv4SubnetMasks,
             includedIpv4Routes: includedV4,
             excludedIpv4Routes: excludedV4,
             dns: dns,
@@ -297,14 +349,49 @@ public enum TunnelRouteBuilder {
         )
     }
 
+    /// Multi-address overload accepting all simultaneously active local IPv6 & IPv4 addresses
+    /// (with `"default"` always placed at index `0` when running).
+    public static func buildPlan(
+        settings: NcmeshSettings = .standard,
+        localOverlayIpv6Addresses: [String],
+        localCgnatIpv4Addresses: [String],
+        splitDnsEnabled: Bool,
+        cgnatIpv4Enabled: Bool,
+        exitNodeId: String?,
+        underlayExcludedIps: [String] = [],
+        overlayIpv6PrefixCidr: String? = nil,
+        ipv4OverlayPrefixCidr: String? = nil,
+        dnsServerIpv6: String? = nil,
+        dnsServerIpv4: String? = nil
+    ) -> TunnelRoutePlan {
+        buildPlan(
+            settings: settings,
+            localOverlayIpv6: localOverlayIpv6Addresses.first ?? settings.tunnel.defaultLocalOverlayIpv6,
+            localCgnatIpv4: localCgnatIpv4Addresses.first ?? settings.tunnel.defaultLocalCgnatIpv4,
+            splitDnsEnabled: splitDnsEnabled,
+            cgnatIpv4Enabled: cgnatIpv4Enabled,
+            exitNodeId: exitNodeId,
+            underlayExcludedIps: underlayExcludedIps,
+            overlayIpv6PrefixCidr: overlayIpv6PrefixCidr,
+            ipv4OverlayPrefixCidr: ipv4OverlayPrefixCidr,
+            dnsServerIpv6: dnsServerIpv6,
+            dnsServerIpv4: dnsServerIpv4,
+            localOverlayIpv6Addresses: localOverlayIpv6Addresses,
+            localCgnatIpv4Addresses: localCgnatIpv4Addresses
+        )
+    }
+
     /// Converts a `TunnelRoutePlan` into `NEPacketTunnelNetworkSettings`.
     public static func buildNetworkSettings(from plan: TunnelRoutePlan) -> NEPacketTunnelNetworkSettings {
         let tunnelSettings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: plan.tunnelRemoteAddress)
         tunnelSettings.mtu = NSNumber(value: plan.mtuBytes)
 
+        let v6Addresses = plan.localOverlayIpv6Addresses.isEmpty
+            ? [plan.localOverlayIpv6]
+            : plan.localOverlayIpv6Addresses
         let ipv6 = NEIPv6Settings(
-            addresses: [plan.localOverlayIpv6],
-            networkPrefixLengths: [128]
+            addresses: v6Addresses,
+            networkPrefixLengths: Array(repeating: NSNumber(value: 128), count: v6Addresses.count)
         )
         ipv6.includedRoutes = plan.includedIpv6Routes.map { route in
             if route.destinationAddress == "::" && route.networkPrefixLength == 0 {
@@ -323,21 +410,39 @@ public enum TunnelRouteBuilder {
         }
         tunnelSettings.ipv6Settings = ipv6
 
-        if plan.ipv4Enabled, let localIpv4 = plan.localCgnatIpv4 {
-            let ipv4 = NEIPv4Settings(
-                addresses: [localIpv4],
-                subnetMasks: [plan.cgnatSubnetMask]
-            )
-            ipv4.includedRoutes = plan.includedIpv4Routes.map { route in
-                if route.destinationAddress == "0.0.0.0" && route.subnetMask == "0.0.0.0" {
-                    return NEIPv4Route.default()
+        if plan.ipv4Enabled {
+            let v4Addresses: [String]
+            if !plan.localCgnatIpv4Addresses.isEmpty {
+                v4Addresses = plan.localCgnatIpv4Addresses
+            } else if let localIpv4 = plan.localCgnatIpv4 {
+                v4Addresses = [localIpv4]
+            } else {
+                v4Addresses = []
+            }
+            if !v4Addresses.isEmpty {
+                let masks: [String]
+                if plan.cgnatSubnetMasks.count == v4Addresses.count {
+                    masks = plan.cgnatSubnetMasks
+                } else if v4Addresses.count > 1 {
+                    masks = Array(repeating: "255.255.255.255", count: v4Addresses.count)
+                } else {
+                    masks = [plan.cgnatSubnetMask]
                 }
-                return NEIPv4Route(destinationAddress: route.destinationAddress, subnetMask: route.subnetMask)
+                let ipv4 = NEIPv4Settings(
+                    addresses: v4Addresses,
+                    subnetMasks: masks
+                )
+                ipv4.includedRoutes = plan.includedIpv4Routes.map { route in
+                    if route.destinationAddress == "0.0.0.0" && route.subnetMask == "0.0.0.0" {
+                        return NEIPv4Route.default()
+                    }
+                    return NEIPv4Route(destinationAddress: route.destinationAddress, subnetMask: route.subnetMask)
+                }
+                ipv4.excludedRoutes = plan.excludedIpv4Routes.map { route in
+                    NEIPv4Route(destinationAddress: route.destinationAddress, subnetMask: route.subnetMask)
+                }
+                tunnelSettings.ipv4Settings = ipv4
             }
-            ipv4.excludedRoutes = plan.excludedIpv4Routes.map { route in
-                NEIPv4Route(destinationAddress: route.destinationAddress, subnetMask: route.subnetMask)
-            }
-            tunnelSettings.ipv4Settings = ipv4
         }
 
         if let dnsSpec = plan.dns {
@@ -363,7 +468,9 @@ public enum TunnelRouteBuilder {
         overlayIpv6PrefixCidr: String? = nil,
         ipv4OverlayPrefixCidr: String? = nil,
         dnsServerIpv6: String? = nil,
-        dnsServerIpv4: String? = nil
+        dnsServerIpv4: String? = nil,
+        localOverlayIpv6Addresses: [String]? = nil,
+        localCgnatIpv4Addresses: [String]? = nil
     ) -> NEPacketTunnelNetworkSettings {
         let plan = buildPlan(
             settings: settings,
@@ -376,9 +483,61 @@ public enum TunnelRouteBuilder {
             overlayIpv6PrefixCidr: overlayIpv6PrefixCidr,
             ipv4OverlayPrefixCidr: ipv4OverlayPrefixCidr,
             dnsServerIpv6: dnsServerIpv6,
+            dnsServerIpv4: dnsServerIpv4,
+            localOverlayIpv6Addresses: localOverlayIpv6Addresses,
+            localCgnatIpv4Addresses: localCgnatIpv4Addresses
+        )
+        return buildNetworkSettings(from: plan)
+    }
+
+    /// Multi-address convenience helper combining `buildPlan` and `buildNetworkSettings(from:)`.
+    public static func buildNetworkSettings(
+        settings: NcmeshSettings = .standard,
+        localOverlayIpv6Addresses: [String],
+        localCgnatIpv4Addresses: [String],
+        splitDnsEnabled: Bool,
+        cgnatIpv4Enabled: Bool,
+        exitNodeId: String?,
+        underlayExcludedIps: [String] = [],
+        overlayIpv6PrefixCidr: String? = nil,
+        ipv4OverlayPrefixCidr: String? = nil,
+        dnsServerIpv6: String? = nil,
+        dnsServerIpv4: String? = nil
+    ) -> NEPacketTunnelNetworkSettings {
+        let plan = buildPlan(
+            settings: settings,
+            localOverlayIpv6Addresses: localOverlayIpv6Addresses,
+            localCgnatIpv4Addresses: localCgnatIpv4Addresses,
+            splitDnsEnabled: splitDnsEnabled,
+            cgnatIpv4Enabled: cgnatIpv4Enabled,
+            exitNodeId: exitNodeId,
+            underlayExcludedIps: underlayExcludedIps,
+            overlayIpv6PrefixCidr: overlayIpv6PrefixCidr,
+            ipv4OverlayPrefixCidr: ipv4OverlayPrefixCidr,
+            dnsServerIpv6: dnsServerIpv6,
             dnsServerIpv4: dnsServerIpv4
         )
         return buildNetworkSettings(from: plan)
+    }
+
+    private static func normalizeLocalAddresses(_ explicit: [String]?, fallback: String) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        let candidates = (explicit?.isEmpty == false) ? (explicit ?? []) : [fallback]
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        if result.isEmpty {
+            let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedFallback.isEmpty {
+                result.append(trimmedFallback)
+            }
+        }
+        return result
     }
 
     /// Canonicalizes, filters, deduplicates, and sorts underlay IP literals into `(ipv4, ipv6)`.

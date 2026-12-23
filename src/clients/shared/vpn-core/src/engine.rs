@@ -41,7 +41,10 @@ use crate::relay_probe::{
 };
 use crate::router::{DnsBinding, LocalIdentity, OutboundRoute, Router, parse_mesh_uri, redact_uri};
 use crate::settings::VpnSettings;
-use crate::snapshot::{collect_underlay_excluded_ips, diagnostics_text, snapshot_json};
+use crate::snapshot::{
+    HubSnapshotExtras, collect_underlay_excluded_ips, diagnostics_text, snapshot_json,
+    snapshot_json_with_hub_extras,
+};
 use crate::workers::{
     ActiveQueues, HotCounters, VpnEventRecord, format_utc_hms, spawn_mesh_event_task,
     spawn_peer_event_task, spawn_relay_dns_task, spawn_rx_dispatch_task, spawn_status_poll_task,
@@ -158,6 +161,13 @@ pub(crate) struct EngineState {
 
 impl EngineState {
     pub(crate) fn new(config: &VpnConfig) -> Self {
+        Self::new_with_known_node_id(config, None)
+    }
+
+    pub(crate) fn new_with_known_node_id(
+        config: &VpnConfig,
+        known_node_id: Option<NodeId>,
+    ) -> Self {
         let existing_identity =
             DurableStore::read_only_identity(&config.state_dir, config.seed_dir.as_deref())
                 .ok()
@@ -168,7 +178,10 @@ impl EngineState {
             None => {
                 let (ignore_v4, ignore_v6) = match &existing_identity {
                     Some(pk) => candidate_local_ips(&pk.node_id(), &config.settings),
-                    None => (Vec::new(), Vec::new()),
+                    None => match known_node_id.filter(|n| *n != NodeId::ZERO) {
+                        Some(nid) => candidate_local_ips(&nid, &config.settings),
+                        None => (Vec::new(), Vec::new()),
+                    },
                 };
                 let mut occupied =
                     probe_host_occupied_ranges(&ignore_v4, &ignore_v6, &config.settings);
@@ -181,9 +194,12 @@ impl EngineState {
         };
 
         let placeholder_name = config.node_name.as_deref().unwrap_or("local-node");
-        let local = match existing_identity {
-            Some(pk) => LocalIdentity::from_node_id_with_plan(
-                pk.node_id(),
+        let resolved_node_id = existing_identity
+            .map(|pk| pk.node_id())
+            .or_else(|| known_node_id.filter(|n| *n != NodeId::ZERO));
+        let local = match resolved_node_id {
+            Some(nid) => LocalIdentity::from_node_id_with_plan(
+                nid,
                 config.node_name.as_deref(),
                 config.listen_addr,
                 &address_space,
@@ -445,6 +461,23 @@ struct RunningSession {
     worker_tasks: Vec<JoinHandle<()>>,
 }
 
+/// Compact per-identity telemetry snapshot used by `MultiIdentityHub` when aggregating
+/// single-`utun` addresses, underlay exclusions, and `identities_json()`.
+#[derive(Debug, Clone)]
+pub(crate) struct HubIdentityMetrics {
+    pub(crate) running: bool,
+    pub(crate) cgnat_ipv4_enabled: bool,
+    pub(crate) split_dns_enabled: bool,
+    pub(crate) exit_server: bool,
+    pub(crate) local: LocalIdentity,
+    pub(crate) peers_online: u64,
+    pub(crate) peers_total: u64,
+    pub(crate) rx_mbps: f64,
+    pub(crate) tx_mbps: f64,
+    pub(crate) dns_bindings_count: u64,
+    pub(crate) underlay_excluded_ips: Vec<String>,
+}
+
 /// Owned, thread-safe VPN engine encapsulating `ncmesh::MeshService` and L3 routing.
 pub struct VpnEngine {
     config: VpnConfig,
@@ -456,6 +489,7 @@ pub struct VpnEngine {
     persist_lock: Arc<Mutex<()>>,
     lifecycle_lock: tokio::sync::Mutex<()>,
     session: Mutex<Option<RunningSession>>,
+    runtime_handle: tokio::runtime::Handle,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -468,6 +502,7 @@ impl VpnEngine {
             .enable_all()
             .build()
             .map_err(VpnError::Io)?;
+        let runtime_handle = runtime.handle().clone();
         let state = EngineState::new(&config);
         Ok(Self {
             config,
@@ -479,8 +514,32 @@ impl VpnEngine {
             persist_lock: Arc::new(Mutex::new(())),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             session: Mutex::new(None),
+            runtime_handle,
             runtime: Some(runtime),
         })
+    }
+
+    /// Creates a new stopped [`VpnEngine`] sharing an external Tokio runtime (used by `MultiIdentityHub`
+    /// so running multiple simultaneous identities spawns zero extra runtime thread pools).
+    pub(crate) fn new_with_shared_runtime(
+        config: VpnConfig,
+        runtime_handle: tokio::runtime::Handle,
+        known_node_id: Option<NodeId>,
+    ) -> Self {
+        let state = EngineState::new_with_known_node_id(&config, known_node_id);
+        Self {
+            config,
+            state: Arc::new(RwLock::new(state)),
+            counters: Arc::new(HotCounters::default()),
+            inbound_cb: Arc::new(Mutex::new(None)),
+            active_queues: Arc::new(RwLock::new(None)),
+            dns_refresh_notify: Arc::new(Notify::new()),
+            persist_lock: Arc::new(Mutex::new(())),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
+            session: Mutex::new(None),
+            runtime_handle,
+            runtime: None,
+        }
     }
 
     /// Serializes and atomically persists non-secret desktop metadata (`0600` temp -> fsync -> rename).
@@ -539,11 +598,7 @@ impl VpnEngine {
 
     /// Synchronous wrapper for FFI / non-async callers.
     pub fn start_blocking(&self) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.start_async())
+        self.runtime_handle.block_on(self.start_async())
     }
 
     /// Starts the underlying `MeshService::start_observed` and bounded packet tasks.
@@ -563,11 +618,7 @@ impl VpnEngine {
 
     /// Synchronous wrapper for FFI / non-async callers.
     pub fn stop_blocking(&self) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.stop_async())
+        self.runtime_handle.block_on(self.stop_async())
     }
 
     /// Gracefully stops the engine (idempotent) and awaits worker termination.
@@ -877,6 +928,48 @@ impl VpnEngine {
     /// - Routes overlay IPv6, CGNAT IPv4, or Exit-Node packets into the bounded TX queue
     ///   (dropping at the edge with `VpnError::Busy` when full).
     pub fn inject_outbound_packet(&self, packet: &[u8]) -> Result<(), VpnError> {
+        self.inject_outbound_packet_inner(packet, true)
+    }
+
+    /// Hub-internal outbound L3 injection with local split-DNS skipped (already handled
+    /// centrally across all active identities by `MultiIdentityHub`).
+    pub(crate) fn inject_outbound_packet_no_dns(&self, packet: &[u8]) -> Result<(), VpnError> {
+        self.inject_outbound_packet_inner(packet, false)
+    }
+
+    /// Enqueues a hub-synthesized `*.mesh` split-DNS reply onto this engine's bounded RX
+    /// dispatch queue and increments `dns_queries_answered`.
+    pub(crate) fn enqueue_synthetic_dns_reply(
+        &self,
+        dns_reply: Vec<u8>,
+        af: u8,
+    ) -> Result<(), VpnError> {
+        let rx_tx = {
+            let q = self
+                .active_queues
+                .read()
+                .map_err(|_| VpnError::Internal("queue lock poisoned"))?;
+            let Some(active) = q.as_ref() else {
+                return Err(VpnError::NotStarted);
+            };
+            active.rx_tx.clone()
+        };
+        self.counters
+            .dns_queries_answered
+            .fetch_add(1, Ordering::Relaxed);
+        rx_tx.try_send((dns_reply, af)).map_err(|_| {
+            self.counters
+                .rx_queue_drops_total
+                .fetch_add(1, Ordering::Relaxed);
+            VpnError::Busy
+        })
+    }
+
+    fn inject_outbound_packet_inner(
+        &self,
+        packet: &[u8],
+        enable_split_dns: bool,
+    ) -> Result<(), VpnError> {
         let parsed = parse_ip_packet(packet, &self.config.settings)
             .map_err(|_| VpnError::InvalidArgument("invalid IP packet"))?;
 
@@ -916,8 +1009,9 @@ impl VpnEngine {
             };
             // Skip local *.mesh DNS interception for external return packets forwarded on an
             // exit server so remote replies destined for a client peer are never hijacked.
-            let allow_split_dns =
-                st.split_dns_enabled && (!st.router.exit_server() || is_local_src);
+            let allow_split_dns = enable_split_dns
+                && st.split_dns_enabled
+                && (!st.router.exit_server() || is_local_src);
             if allow_split_dns
                 && let SplitDnsOutcome::Reply {
                     packet: dns_reply,
@@ -1024,11 +1118,8 @@ impl VpnEngine {
     }
 
     pub fn set_relay_only_blocking(&self, relay_only: bool) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.set_relay_only_async(relay_only))
+        self.runtime_handle
+            .block_on(self.set_relay_only_async(relay_only))
     }
 
     pub async fn set_relay_only_async(&self, relay_only: bool) -> Result<(), VpnError> {
@@ -1318,11 +1409,7 @@ impl VpnEngine {
     }
 
     pub fn remove_peer_blocking(&self, ident: &str) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.remove_peer_async(ident))
+        self.runtime_handle.block_on(self.remove_peer_async(ident))
     }
 
     /// Unpairs/removes a peer, deletes ONLY `<state_dir>/peers/<node_id>.contact` and `.meta`
@@ -1402,11 +1489,7 @@ impl VpnEngine {
     }
 
     pub fn ping_peer_blocking(&self, ident: &str) -> Result<u64, VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.ping_peer_async(ident))
+        self.runtime_handle.block_on(self.ping_peer_async(ident))
     }
 
     /// Sends an authenticated diagnostic E2E ping frame to a connected peer and records
@@ -1475,11 +1558,7 @@ impl VpnEngine {
     }
 
     pub fn pair_uri_blocking(&self, uri: &str) -> Result<NodeId, VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.pair_uri_async(uri))
+        self.runtime_handle.block_on(self.pair_uri_async(uri))
     }
 
     /// Pairs/connects to a peer using an `ncmesh://` URI (supports 0.1.5 permanent private shares).
@@ -1533,11 +1612,11 @@ impl VpnEngine {
         include_relays: bool,
         include_direct: bool,
     ) -> Result<String, VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.share_uri_async(permanent_private, include_relays, include_direct))
+        self.runtime_handle.block_on(self.share_uri_async(
+            permanent_private,
+            include_relays,
+            include_direct,
+        ))
     }
 
     pub async fn share_uri_async(
@@ -1578,11 +1657,8 @@ impl VpnEngine {
     }
 
     pub fn add_relay_blocking(&self, endpoint: &str, is_tcp: bool) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.add_relay_async(endpoint, is_tcp))
+        self.runtime_handle
+            .block_on(self.add_relay_async(endpoint, is_tcp))
     }
 
     pub async fn add_relay_async(&self, endpoint: &str, is_tcp: bool) -> Result<(), VpnError> {
@@ -1695,11 +1771,8 @@ impl VpnEngine {
     }
 
     pub fn remove_relay_blocking(&self, endpoint: &str, is_tcp: bool) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.remove_relay_async(endpoint, is_tcp))
+        self.runtime_handle
+            .block_on(self.remove_relay_async(endpoint, is_tcp))
     }
 
     pub async fn remove_relay_async(&self, endpoint: &str, is_tcp: bool) -> Result<(), VpnError> {
@@ -1757,11 +1830,8 @@ impl VpnEngine {
     }
 
     pub fn restore_default_relays_blocking(&self) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.restore_default_relays_async())
+        self.runtime_handle
+            .block_on(self.restore_default_relays_async())
     }
 
     /// Clears suppressed default-relay removals, re-adds `DEFAULT_RELAY_HOSTS` &
@@ -1860,11 +1930,7 @@ impl VpnEngine {
     }
 
     pub fn reprobe_peer_blocking(&self, ident: &str) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.reprobe_peer_async(ident))
+        self.runtime_handle.block_on(self.reprobe_peer_async(ident))
     }
 
     pub async fn reprobe_peer_async(&self, ident: &str) -> Result<(), VpnError> {
@@ -1917,11 +1983,7 @@ impl VpnEngine {
     }
 
     pub fn notify_wake_blocking(&self) -> Result<(), VpnError> {
-        let rt = self
-            .runtime
-            .as_ref()
-            .ok_or(VpnError::Internal("no runtime"))?;
-        rt.block_on(self.notify_wake_async())
+        self.runtime_handle.block_on(self.notify_wake_async())
     }
 
     /// Handles host OS sleep/wake or network path change.
@@ -2056,6 +2118,103 @@ impl VpnEngine {
         snapshot_json(&st, &self.counters, &self.config.settings)
     }
 
+    /// Builds the full JSON snapshot string with hub-level aggregated single-`utun` metadata.
+    pub(crate) fn snapshot_json_with_hub_extras(&self, extras: &HubSnapshotExtras) -> String {
+        let Ok(st) = self.state.read() else {
+            return "{}".to_string();
+        };
+        snapshot_json_with_hub_extras(&st, &self.counters, &self.config.settings, Some(extras))
+    }
+
+    /// Returns whether this engine currently has an active running mesh session.
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.read().ok().is_some_and(|s| s.running)
+    }
+
+    /// Returns a compact telemetry & addressing view for `MultiIdentityHub` aggregation.
+    pub(crate) fn hub_identity_metrics(&self) -> Option<HubIdentityMetrics> {
+        let st = self.state.read().ok()?;
+        let peers_online = st.router.peers_ordered().filter(|p| p.connected).count() as u64;
+        let peers_total = st.router.peer_count() as u64;
+        let dns_bindings_count = st.router.dns_binding_count() as u64;
+        Some(HubIdentityMetrics {
+            running: st.running,
+            cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
+            split_dns_enabled: st.split_dns_enabled,
+            exit_server: st.router.exit_server(),
+            local: st.router.local().clone(),
+            peers_online,
+            peers_total,
+            rx_mbps: st.total_rx_mbps,
+            tx_mbps: st.total_tx_mbps,
+            dns_bindings_count,
+            underlay_excluded_ips: collect_underlay_excluded_ips(&st),
+        })
+    }
+
+    /// Resolves outbound routing for `(src_ip, dst_ip)` against this identity's routing table.
+    pub(crate) fn resolve_outbound_route(&self, src_ip: IpAddr, dst_ip: IpAddr) -> OutboundRoute {
+        self.state
+            .read()
+            .ok()
+            .map(|st| {
+                st.router
+                    .resolve_outbound_with_src(src_ip, dst_ip, st.cgnat_ipv4_enabled)
+            })
+            .unwrap_or(OutboundRoute::Drop)
+    }
+
+    /// Resolves an exact explicit custom `*.mesh` DNS binding inside this identity.
+    pub(crate) fn lookup_dns_exact_alias(&self, label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|st| st.router.resolve_dns_exact_alias(label))
+    }
+
+    /// Resolves a `*.mesh` hostname (custom alias, local node, peer name, or short_id)
+    /// inside this identity.
+    pub(crate) fn resolve_dns_in_identity(&self, host_label: &str) -> Option<(Ipv6Addr, Ipv4Addr)> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|st| st.router.resolve_dns(host_label))
+    }
+
+    /// Updates local identity from a newly generated master `NodeId` while stopped.
+    pub(crate) fn refresh_local_node_id_if_stopped(&self, node_id: NodeId) {
+        if node_id == NodeId::ZERO {
+            return;
+        }
+        if let Ok(mut st) = self.state.write()
+            && !st.running
+            && st.router.local().node_id != node_id
+        {
+            let plan = st.router.address_space().clone();
+            let local = LocalIdentity::from_node_id_with_plan(
+                node_id,
+                self.config.node_name.as_deref(),
+                self.config.listen_addr,
+                &plan,
+                &self.config.settings,
+            );
+            st.router.set_local(local);
+        }
+    }
+
+    /// Appends a hub-level security/routing event onto this identity's bounded event ring.
+    pub(crate) fn push_hub_event(
+        &self,
+        kind: &'static str,
+        tone: &'static str,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        if let Ok(mut st) = self.state.write() {
+            st.push_event(kind, tone, title, detail, &self.config.settings);
+        }
+    }
+
     /// Builds a redacted diagnostics text bundle safe for sharing in bug reports.
     ///
     /// Never includes `.crypto_seed`, private contact pins, or `?query` secrets.
@@ -2079,6 +2238,16 @@ impl Drop for VpnEngine {
             if let Some(rt) = self.runtime.take() {
                 rt.block_on(self.stop_service_internal(false));
                 drop(rt);
+            } else {
+                // Hub-managed engine dropped outside a Tokio runtime: abort any leftover tasks cleanly.
+                if let Ok(mut guard) = self.session.lock()
+                    && let Some(sess) = guard.take()
+                {
+                    for t in sess.worker_tasks {
+                        t.abort();
+                    }
+                    sess.service_task.abort();
+                }
             }
         } else {
             if let Ok(mut guard) = self.session.lock()

@@ -905,6 +905,27 @@ impl<'a> IdentityKeyringSettings<'a> {
     }
 }
 
+/// Scoped view over simultaneous multi-identity single-`utun` hub parameters and bounds.
+#[derive(Debug, Clone, Copy)]
+pub struct HubSettings<'a>(&'a VpnSettings);
+
+impl<'a> HubSettings<'a> {
+    /// Maximum tracked reverse-NAT flows for default-source -> sibling-identity translation.
+    pub const fn max_nat_flows(&self) -> usize {
+        self.0.max_hub_nat_flows
+    }
+
+    /// Idle TTL after which a reverse-NAT flow entry expires and may be evicted.
+    pub const fn nat_flow_ttl(&self) -> Duration {
+        self.0.hub_nat_flow_ttl
+    }
+
+    /// Initial buffer capacity hint for `identities_json` output.
+    pub const fn identities_json_initial_capacity(&self) -> usize {
+        1024
+    }
+}
+
 /// Root settings aggregate for `ncmesh-vpn-core`.
 #[derive(Debug, Clone)]
 pub struct VpnSettings {
@@ -945,6 +966,8 @@ pub struct VpnSettings {
     max_identities: usize,
     max_identity_registry_bytes: usize,
     max_identity_registry_lines: usize,
+    max_hub_nat_flows: usize,
+    hub_nat_flow_ttl: Duration,
 }
 
 impl Default for VpnSettings {
@@ -989,6 +1012,8 @@ impl Default for VpnSettings {
             max_identities: 32,
             max_identity_registry_bytes: 128 * 1024,
             max_identity_registry_lines: 512,
+            max_hub_nat_flows: 2048,
+            hub_nat_flow_ttl: Duration::from_secs(120),
         }
     }
 }
@@ -1040,6 +1065,22 @@ impl VpnSettings {
 
     pub fn identity_keyring(&self) -> IdentityKeyringSettings<'_> {
         IdentityKeyringSettings(self)
+    }
+
+    pub fn hub(&self) -> HubSettings<'_> {
+        HubSettings(self)
+    }
+
+    /// Builder override for max reverse-NAT flows in `MultiIdentityHub` (useful in tests).
+    pub fn with_max_hub_nat_flows(mut self, cap: usize) -> Self {
+        self.max_hub_nat_flows = cap.max(1);
+        self
+    }
+
+    /// Builder override for reverse-NAT flow TTL in `MultiIdentityHub` (useful in tests).
+    pub fn with_hub_nat_flow_ttl(mut self, ttl: Duration) -> Self {
+        self.hub_nat_flow_ttl = ttl.max(Duration::from_millis(10));
+        self
     }
 
     /// Builder override for max explicit `*.mesh` DNS name bindings (useful in tests).

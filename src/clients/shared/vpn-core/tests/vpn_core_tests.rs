@@ -7,11 +7,11 @@ use ncmesh::{MeshAddress, NodeId, SigningSeed};
 use ncmesh_vpn_core::ffi::*;
 use ncmesh_vpn_core::{
     AddressSpacePlan, AntiSpoofVerdict, IdentityKind, IdentityRegistry, IpVersion, Ipv4Cidr,
-    Ipv6Cidr, KeyringError, LocalIdentity, OutboundRoute, PacketError, Router, SplitDnsOutcome,
-    UriPreview, VpnConfig, VpnEngine, VpnError, VpnSettings, build_ipv4_udp_packet,
-    build_ipv6_udp_packet, deterministic_cgnat_ipv4, export_identity_backup, is_valid_exit_ip,
-    maybe_answer_mesh_dns, parse_ip_packet, redact_uri, validate_dns_binding_label,
-    validate_inbound_destination, validate_inbound_source,
+    Ipv6Cidr, KeyringError, LocalIdentity, MultiIdentityHub, OutboundRoute, PacketError, Router,
+    SplitDnsOutcome, UriPreview, VpnConfig, VpnEngine, VpnError, VpnSettings,
+    build_ipv4_udp_packet, build_ipv6_udp_packet, deterministic_cgnat_ipv4, export_identity_backup,
+    is_valid_exit_ip, maybe_answer_mesh_dns, parse_ip_packet, redact_uri,
+    validate_dns_binding_label, validate_inbound_destination, validate_inbound_source,
 };
 use tempfile::tempdir;
 
@@ -4246,4 +4246,695 @@ async fn identity_keyring_single_master_multi_engine_loopback_and_backup_import(
 
     // Ephemeral temp dir is completely removed when IdentityRegistry drops.
     assert!(!ephem_dir.exists());
+}
+
+#[tokio::test]
+async fn multi_identity_hub_simultaneous_sessions_nat_direct_dns_and_stop_isolation() {
+    let settings = VpnSettings::default()
+        .with_status_poll_interval(Duration::from_millis(50))
+        .with_max_hub_nat_flows(64)
+        .with_hub_nat_flow_ttl(Duration::from_secs(60));
+
+    let hub_dir = tempdir().unwrap();
+    let peer_a_dir = tempdir().unwrap();
+    let peer_b_dir = tempdir().unwrap();
+
+    let mut hub_cfg = VpnConfig::new(hub_dir.path(), "127.0.0.1:0".parse().unwrap());
+    hub_cfg.node_name = Some("laptop".into());
+    hub_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    hub_cfg.settings = settings.clone();
+
+    let mut cfg_a = VpnConfig::new(peer_a_dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("peer-a".into());
+    cfg_a.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_a.settings = settings.clone();
+
+    let mut cfg_b = VpnConfig::new(peer_b_dir.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("peer-b".into());
+    cfg_b.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_b.settings = settings.clone();
+
+    let hub = MultiIdentityHub::new(hub_cfg).unwrap();
+    let peer_a = VpnEngine::new(cfg_a).unwrap();
+    let peer_b = VpnEngine::new(cfg_b).unwrap();
+
+    // Capture inbound packets on the hub's single utun callback and on both remote peers.
+    let (hub_in_tx, mut hub_in_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    hub.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = hub_in_tx.send((pkt.to_vec(), af));
+    })));
+    let (pa_in_tx, mut pa_in_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    peer_a.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = pa_in_tx.send((pkt.to_vec(), af));
+    })));
+    let (pb_in_tx, mut pb_in_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    peer_b.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = pb_in_tx.send((pkt.to_vec(), af));
+    })));
+
+    // Start remote peers + hub's "default" AND derived "work" simultaneously!
+    peer_a.start_async().await.unwrap();
+    peer_b.start_async().await.unwrap();
+    hub.start_async().await.unwrap();
+    let work_rec = hub
+        .create_identity_async("work", false, true)
+        .await
+        .unwrap();
+
+    let id_default = hub.local_identity_for("default").unwrap();
+    let id_work = hub.local_identity_for("work").unwrap();
+    let id_pa = peer_a.local_identity().unwrap();
+    let id_pb = peer_b.local_identity().unwrap();
+
+    assert_eq!(id_work.node_id, work_rec.node_id);
+    assert_ne!(id_default.node_id, id_work.node_id);
+    assert_ne!(id_default.overlay_ipv6, id_work.overlay_ipv6);
+
+    // Pair peer_a ONLY with "default", and peer_b ONLY with "work".
+    let uri_pa = peer_a.share_uri_async(true, false, true).await.unwrap();
+    let uri_pb = peer_b.share_uri_async(true, false, true).await.unwrap();
+    hub.pair_uri_for_async("default", &uri_pa).await.unwrap();
+    hub.pair_uri_for_async("work", &uri_pb).await.unwrap();
+
+    // Wait for BOTH simultaneous encrypted PQ sessions to come online.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let def_ok = hub
+            .snapshot_json_for("default")
+            .unwrap()
+            .contains("\"peers_online\":1");
+        let work_ok = hub
+            .snapshot_json_for("work")
+            .unwrap()
+            .contains("\"peers_online\":1");
+        let pa_ok = peer_a.snapshot_json().contains("\"peers_online\":1");
+        let pb_ok = peer_b.snapshot_json().contains("\"peers_online\":1");
+        if def_ok && work_ok && pa_ok && pb_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "simultaneous multi-identity pairing timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify identities_json() & snapshot_json() list "default" first in active_local_ipv6/ipv4_addrs.
+    let ids_json = hub.identities_json();
+    let expected_v6_pair = format!(
+        "\"active_local_ipv6_addrs\":[\"{}\",\"{}\"]",
+        id_default.overlay_ipv6, id_work.overlay_ipv6
+    );
+    let expected_v4_pair = format!(
+        "\"active_local_ipv4_addrs\":[\"{}\",\"{}\"]",
+        id_default.cgnat_ipv4, id_work.cgnat_ipv4
+    );
+    assert!(ids_json.contains(&expected_v6_pair), "{ids_json}");
+    assert!(ids_json.contains(&expected_v4_pair), "{ids_json}");
+    assert!(
+        hub.snapshot_json().contains(&expected_v6_pair),
+        "{}",
+        hub.snapshot_json()
+    );
+
+    // 1. Default-source auto-translation (IPv6):
+    //    OS stamps utun addresses[0] (`default.overlay_ipv6`) targeting `peer_b` (on `work`).
+    let pkt_nat_v6 = build_ipv6_udp_packet(
+        id_default.overlay_ipv6,
+        id_pb.overlay_ipv6,
+        42001,
+        8080,
+        b"nat-v6-hello",
+    );
+    hub.inject_outbound_packet(&pkt_nat_v6).unwrap();
+
+    let (got_pb_v6, af_pb6) = tokio::time::timeout(Duration::from_secs(3), pb_in_rx.recv())
+        .await
+        .expect("peer_b did not receive auto-translated IPv6 packet")
+        .unwrap();
+    assert_eq!(af_pb6, 6);
+    verify_ipv6_udp_checksum(&got_pb_v6);
+    let parsed_pb6 = parse_ip_packet(&got_pb_v6, &settings).unwrap();
+    assert_eq!(
+        parsed_pb6.src_ip,
+        IpAddr::V6(id_work.overlay_ipv6),
+        "peer_b must receive packet translated to work's IPv6"
+    );
+    assert_eq!(parsed_pb6.dst_ip, IpAddr::V6(id_pb.overlay_ipv6));
+    assert_eq!(&got_pb_v6[48..], b"nat-v6-hello");
+
+    //    peer_b replies to `work.overlay_ipv6` -> hub restores `dst_ip = default.overlay_ipv6`!
+    let reply_pb_v6 = build_ipv6_udp_packet(
+        id_pb.overlay_ipv6,
+        id_work.overlay_ipv6,
+        8080,
+        42001,
+        b"nat-v6-reply",
+    );
+    peer_b.inject_outbound_packet(&reply_pb_v6).unwrap();
+
+    let (got_hub_v6, af_h6) = tokio::time::timeout(Duration::from_secs(3), hub_in_rx.recv())
+        .await
+        .expect("hub did not receive reverse-NAT IPv6 reply")
+        .unwrap();
+    assert_eq!(af_h6, 6);
+    verify_ipv6_udp_checksum(&got_hub_v6);
+    let parsed_h6 = parse_ip_packet(&got_hub_v6, &settings).unwrap();
+    assert_eq!(parsed_h6.src_ip, IpAddr::V6(id_pb.overlay_ipv6));
+    assert_eq!(
+        parsed_h6.dst_ip,
+        IpAddr::V6(id_default.overlay_ipv6),
+        "reverse NAT must restore dst_ip back to default's IPv6"
+    );
+    assert_eq!(&got_hub_v6[48..], b"nat-v6-reply");
+
+    // 2. Default-source auto-translation (IPv4 CGNAT):
+    let pkt_nat_v4 = build_ipv4_udp_packet(
+        id_default.cgnat_ipv4,
+        id_pb.cgnat_ipv4,
+        42002,
+        9090,
+        b"nat-v4-hello",
+    );
+    hub.inject_outbound_packet(&pkt_nat_v4).unwrap();
+
+    let (got_pb_v4, af_pb4) = tokio::time::timeout(Duration::from_secs(3), pb_in_rx.recv())
+        .await
+        .expect("peer_b did not receive auto-translated IPv4 packet")
+        .unwrap();
+    assert_eq!(af_pb4, 4);
+    verify_ipv4_udp_checksums(&got_pb_v4);
+    let parsed_pb4 = parse_ip_packet(&got_pb_v4, &settings).unwrap();
+    assert_eq!(parsed_pb4.src_ip, IpAddr::V4(id_work.cgnat_ipv4));
+    assert_eq!(parsed_pb4.dst_ip, IpAddr::V4(id_pb.cgnat_ipv4));
+    assert_eq!(&got_pb_v4[28..], b"nat-v4-hello");
+
+    let reply_pb_v4 = build_ipv4_udp_packet(
+        id_pb.cgnat_ipv4,
+        id_work.cgnat_ipv4,
+        9090,
+        42002,
+        b"nat-v4-reply",
+    );
+    peer_b.inject_outbound_packet(&reply_pb_v4).unwrap();
+
+    let (got_hub_v4, af_h4) = tokio::time::timeout(Duration::from_secs(3), hub_in_rx.recv())
+        .await
+        .expect("hub did not receive reverse-NAT IPv4 reply")
+        .unwrap();
+    assert_eq!(af_h4, 4);
+    verify_ipv4_udp_checksums(&got_hub_v4);
+    let parsed_h4 = parse_ip_packet(&got_hub_v4, &settings).unwrap();
+    assert_eq!(parsed_h4.src_ip, IpAddr::V4(id_pb.cgnat_ipv4));
+    assert_eq!(parsed_h4.dst_ip, IpAddr::V4(id_default.cgnat_ipv4));
+    assert_eq!(&got_hub_v4[28..], b"nat-v4-reply");
+
+    // 3. Direct source match (`src_ip == work.overlay_ipv6`): zero translation on outbound AND inbound!
+    let pkt_direct_work = build_ipv6_udp_packet(
+        id_work.overlay_ipv6,
+        id_pb.overlay_ipv6,
+        43001,
+        7070,
+        b"direct-work-msg",
+    );
+    hub.inject_outbound_packet(&pkt_direct_work).unwrap();
+    let (got_dw, _) = tokio::time::timeout(Duration::from_secs(3), pb_in_rx.recv())
+        .await
+        .expect("peer_b did not receive direct-source work packet")
+        .unwrap();
+    assert_eq!(got_dw, pkt_direct_work);
+
+    let reply_dw = build_ipv6_udp_packet(
+        id_pb.overlay_ipv6,
+        id_work.overlay_ipv6,
+        7070,
+        43001,
+        b"direct-work-ack",
+    );
+    peer_b.inject_outbound_packet(&reply_dw).unwrap();
+    let (got_hub_dw, _) = tokio::time::timeout(Duration::from_secs(3), hub_in_rx.recv())
+        .await
+        .expect("hub did not receive direct-source work reply")
+        .unwrap();
+    assert_eq!(
+        got_hub_dw, reply_dw,
+        "direct-source reply must arrive untouched with dst_ip == work.overlay_ipv6"
+    );
+
+    // 4. Direct source match on `default` -> `peer_a` simultaneously!
+    let pkt_def_a = build_ipv6_udp_packet(
+        id_default.overlay_ipv6,
+        id_pa.overlay_ipv6,
+        44001,
+        6060,
+        b"direct-default-msg",
+    );
+    hub.inject_outbound_packet(&pkt_def_a).unwrap();
+    let (got_pa, _) = tokio::time::timeout(Duration::from_secs(3), pa_in_rx.recv())
+        .await
+        .expect("peer_a did not receive default packet")
+        .unwrap();
+    assert_eq!(got_pa, pkt_def_a);
+
+    // 5. Unified Split-DNS across active identities:
+    //    - `<peer>.<identity>.mesh` (`peer-b.work.mesh` and `peer-a.default.mesh`)
+    //    - `<alias>.mesh` bound on `work` (`billing.mesh`)
+    //    - unique `<peer>.mesh` (`peer-b.mesh`)
+    //    - `<unknown>.<identity>.mesh` (`missing.work.mesh`) -> NXDOMAIN (RCODE=3), NOT `work`'s IP!
+    hub.bind_dns_name_for("work", "billing", "peer-b").unwrap();
+    let dns_v6 = hub.address_space().ipv6_dns_server;
+
+    for (txid, fqdn, expected_v6) in [
+        (0x1001, "peer-b.work.mesh", Some(id_pb.overlay_ipv6)),
+        (0x1002, "peer-a.default.mesh", Some(id_pa.overlay_ipv6)),
+        (0x1003, "billing.mesh", Some(id_pb.overlay_ipv6)),
+        (0x1004, "peer-b.mesh", Some(id_pb.overlay_ipv6)),
+        (0x1005, "missing.work.mesh", None),
+    ] {
+        let q = build_dns_query(txid, fqdn, 28);
+        let q_pkt = build_ipv6_udp_packet(id_default.overlay_ipv6, dns_v6, 55000 + txid, 53, &q);
+        hub.inject_outbound_packet(&q_pkt).unwrap();
+        let (rep, af) = tokio::time::timeout(Duration::from_secs(3), hub_in_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("DNS reply timed out for {fqdn}"))
+            .unwrap();
+        assert_eq!(af, 6);
+        let dns_body = &rep[48..];
+        let rcode = u16::from_be_bytes([dns_body[2], dns_body[3]]) & 0x000f;
+        let ancount = u16::from_be_bytes([dns_body[6], dns_body[7]]);
+        match expected_v6 {
+            Some(want_v6) => {
+                assert_eq!(rcode, 0, "expected NOERROR for {fqdn}");
+                assert_eq!(ancount, 1, "expected 1 AAAA answer for {fqdn}");
+                assert_eq!(&rep[rep.len() - 16..], &want_v6.octets());
+            }
+            None => {
+                assert_eq!(rcode, 3, "expected NXDOMAIN for {fqdn}");
+                assert_eq!(ancount, 0, "expected 0 answers for {fqdn}");
+            }
+        }
+    }
+
+    // 6. Stopping ONLY "work" leaves "default" running, removes "work" from active_local_ipv6_addrs,
+    //    and securely wipes "work"'s transient hydrated .crypto_seed!
+    hub.stop_identity_async("work").await.unwrap();
+    let after_stop = hub.identities_json();
+    assert!(
+        after_stop.contains(&format!(
+            "\"active_local_ipv6_addrs\":[\"{}\"]",
+            id_default.overlay_ipv6
+        )),
+        "{after_stop}"
+    );
+    assert!(
+        !work_rec.seed_dir.join(".crypto_seed").exists(),
+        "stopping work must securely wipe its transient hydrated .crypto_seed"
+    );
+    assert!(hub_dir.path().join(".crypto_seed").exists());
+
+    hub.stop_all_async().await.unwrap();
+    peer_a.stop_async().await.unwrap();
+    peer_b.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_identity_hub_drops_ambiguous_peer_without_leaking_and_disambiguates_dns() {
+    let settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+    let hub_dir = tempdir().unwrap();
+    let shared_peer_dir = tempdir().unwrap();
+
+    let mut hub_cfg = VpnConfig::new(hub_dir.path(), "127.0.0.1:0".parse().unwrap());
+    hub_cfg.node_name = Some("host".into());
+    hub_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    hub_cfg.settings = settings.clone();
+
+    let mut peer_cfg = VpnConfig::new(shared_peer_dir.path(), "127.0.0.1:0".parse().unwrap());
+    peer_cfg.node_name = Some("db".into());
+    peer_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    peer_cfg.settings = settings.clone();
+
+    let hub = MultiIdentityHub::new(hub_cfg).unwrap();
+    let shared_peer = VpnEngine::new(peer_cfg).unwrap();
+
+    let (hub_in_tx, mut hub_in_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    hub.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = hub_in_tx.send((pkt.to_vec(), af));
+    })));
+    let (sp_in_tx, mut sp_in_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, u8)>();
+    shared_peer.set_inbound_callback(Some(Arc::new(move |pkt, af| {
+        let _ = sp_in_tx.send((pkt.to_vec(), af));
+    })));
+
+    shared_peer.start_async().await.unwrap();
+    hub.start_async().await.unwrap();
+    hub.create_identity_async("work", false, true)
+        .await
+        .unwrap();
+    hub.create_identity_async("personal", false, true)
+        .await
+        .unwrap();
+
+    let uri_shared = shared_peer
+        .share_uri_async(true, false, true)
+        .await
+        .unwrap();
+    hub.pair_uri_for_async("work", &uri_shared).await.unwrap();
+    hub.pair_uri_for_async("personal", &uri_shared)
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if hub
+            .snapshot_json_for("work")
+            .unwrap()
+            .contains("\"peers_online\":1")
+            && hub
+                .snapshot_json_for("personal")
+                .unwrap()
+                .contains("\"peers_online\":1")
+            && shared_peer.snapshot_json().contains("\"peers_online\":2")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "shared peer pairing timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let id_default = hub.local_identity_for("default").unwrap();
+    let id_work = hub.local_identity_for("work").unwrap();
+    let id_shared = shared_peer.local_identity().unwrap();
+
+    // 1. Outbound from `default`'s IP to `shared_peer` (paired on BOTH `work` & `personal`)
+    //    MUST be dropped cleanly and logged — NEVER leaked under either identity!
+    let ambiguous_pkt = build_ipv6_udp_packet(
+        id_default.overlay_ipv6,
+        id_shared.overlay_ipv6,
+        45001,
+        5432,
+        b"must-drop-ambiguous",
+    );
+    hub.inject_outbound_packet(&ambiguous_pkt).unwrap();
+
+    // 2. Immediately follow with an explicit `src_ip == work.overlay_ipv6` sentinel packet:
+    //    `shared_peer` MUST receive ONLY the explicit work sentinel!
+    let explicit_work_pkt = build_ipv6_udp_packet(
+        id_work.overlay_ipv6,
+        id_shared.overlay_ipv6,
+        45002,
+        5432,
+        b"explicit-work-sentinel",
+    );
+    hub.inject_outbound_packet(&explicit_work_pkt).unwrap();
+
+    let (got, _) = tokio::time::timeout(Duration::from_secs(3), sp_in_rx.recv())
+        .await
+        .expect("shared_peer did not receive explicit work sentinel")
+        .unwrap();
+    assert_eq!(
+        got, explicit_work_pkt,
+        "ambiguous packet must have been dropped; only explicit work packet may arrive"
+    );
+    assert!(
+        hub.snapshot_json_for("default")
+            .unwrap()
+            .contains("Dropped ambiguous multi-identity packet"),
+        "default event log must record ambiguous drop: {}",
+        hub.snapshot_json_for("default").unwrap()
+    );
+
+    // 3. DNS disambiguation: `db.mesh` is ambiguous across `work` and `personal` -> NXDOMAIN,
+    //    while `db.work.mesh` and `db.personal.mesh` resolve cleanly!
+    let dns_v6 = hub.address_space().ipv6_dns_server;
+    for (txid, fqdn, expect_found) in [
+        (0x2001, "db.mesh", false),
+        (0x2002, "db.work.mesh", true),
+        (0x2003, "db.personal.mesh", true),
+    ] {
+        let q = build_dns_query(txid, fqdn, 28);
+        let q_pkt = build_ipv6_udp_packet(id_default.overlay_ipv6, dns_v6, 56000 + txid, 53, &q);
+        hub.inject_outbound_packet(&q_pkt).unwrap();
+        let (rep, _) = tokio::time::timeout(Duration::from_secs(3), hub_in_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("DNS reply timed out for {fqdn}"))
+            .unwrap();
+        let dns_body = &rep[48..];
+        let rcode = u16::from_be_bytes([dns_body[2], dns_body[3]]) & 0x000f;
+        if expect_found {
+            assert_eq!(rcode, 0, "expected NOERROR for {fqdn}");
+            assert_eq!(&rep[rep.len() - 16..], &id_shared.overlay_ipv6.octets());
+        } else {
+            assert_eq!(rcode, 3, "expected NXDOMAIN for ambiguous {fqdn}");
+        }
+    }
+
+    hub.stop_all_async().await.unwrap();
+    shared_peer.stop_async().await.unwrap();
+}
+
+#[test]
+fn ffi_multi_identity_lifecycle_separate_seed_dir_dns_and_backup_roundtrip() {
+    let state_dir = tempdir().unwrap();
+    let seed_dir = tempdir().unwrap();
+
+    let state_c = CString::new(state_dir.path().to_str().unwrap()).unwrap();
+    let seed_c = CString::new(seed_dir.path().to_str().unwrap()).unwrap();
+    let node_c = CString::new("mac-studio").unwrap();
+    let listen_c = CString::new("127.0.0.1:0").unwrap();
+
+    let handle = unsafe {
+        ncmesh_vpn_create(
+            state_c.as_ptr(),
+            seed_c.as_ptr(),
+            node_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+        )
+    };
+    assert!(!handle.is_null());
+
+    // Start "default" via legacy C ABI.
+    assert_eq!(unsafe { ncmesh_vpn_start(handle) }, NCMESH_VPN_OK);
+
+    // Create persistent "work" and ephemeral "scratch", both auto-started simultaneously!
+    let work_c = CString::new("work").unwrap();
+    let scratch_c = CString::new("scratch").unwrap();
+    let default_c = CString::new("default").unwrap();
+    let restored_c = CString::new("restored").unwrap();
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_create(handle, work_c.as_ptr(), false, true) },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_create(handle, scratch_c.as_ptr(), true, true) },
+        NCMESH_VPN_OK
+    );
+    // Duplicate creation rejected.
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_create(handle, work_c.as_ptr(), false, false) },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+    // Single master key stays strictly in `seed_dir`, NEVER duplicated into `state_dir`!
+    assert!(seed_dir.path().join(".crypto_seed").exists());
+    assert!(!state_dir.path().join(".crypto_seed").exists());
+
+    // Inspect identities_json(): all 3 running simultaneously.
+    let ids_ptr = unsafe { ncmesh_vpn_identities_json(handle) };
+    assert!(!ids_ptr.is_null());
+    let ids_json = unsafe { CStr::from_ptr(ids_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(ids_ptr) };
+    for expected in [
+        "\"id\":\"default\",\"kind\":\"default\",\"generation\":0,\"ephemeral\":false,\"running\":true",
+        "\"id\":\"work\",\"kind\":\"derived\",\"generation\":1,\"ephemeral\":false,\"running\":true",
+        "\"id\":\"scratch\",\"kind\":\"derived\",\"generation\":2,\"ephemeral\":true,\"running\":true",
+    ] {
+        assert!(
+            ids_json.contains(expected),
+            "missing `{expected}` in {ids_json}"
+        );
+    }
+
+    // Per-identity share URI (both public and permanent private), snapshot, diagnostics, relay, DNS binding, and wake.
+    let work_pub_uri_ptr =
+        unsafe { ncmesh_vpn_identity_share_uri(handle, work_c.as_ptr(), false, false, true) };
+    assert!(!work_pub_uri_ptr.is_null());
+    let work_pub_uri = unsafe { CStr::from_ptr(work_pub_uri_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(work_pub_uri_ptr) };
+    assert!(work_pub_uri.starts_with("ncmesh://"), "{work_pub_uri}");
+
+    let work_uri_ptr =
+        unsafe { ncmesh_vpn_identity_share_uri(handle, work_c.as_ptr(), true, false, true) };
+    assert!(!work_uri_ptr.is_null());
+    let work_uri = unsafe { CStr::from_ptr(work_uri_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(work_uri_ptr) };
+    assert!(work_uri.starts_with("ncmesh://"), "{work_uri}");
+
+    // Pair "work"'s URI onto "default" and bind a custom DNS alias on "default".
+    let work_uri_c = CString::new(work_uri).unwrap();
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_pair_uri(handle, std::ptr::null(), work_uri_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+    let alias_c = CString::new("work-box").unwrap();
+    let target_c = CString::new("work").unwrap();
+    assert_eq!(
+        unsafe {
+            ncmesh_vpn_identity_bind_dns_name(
+                handle,
+                default_c.as_ptr(),
+                alias_c.as_ptr(),
+                target_c.as_ptr(),
+            )
+        },
+        NCMESH_VPN_OK
+    );
+    let def_snap_ptr = unsafe { ncmesh_vpn_identity_snapshot_json(handle, default_c.as_ptr()) };
+    let def_snap = unsafe { CStr::from_ptr(def_snap_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(def_snap_ptr) };
+    assert!(def_snap.contains("\"label\":\"work-box\""), "{def_snap}");
+    assert!(
+        def_snap.contains("\"active_local_ipv6_addrs\":["),
+        "{def_snap}"
+    );
+    assert_eq!(
+        unsafe {
+            ncmesh_vpn_identity_unbind_dns_name(handle, default_c.as_ptr(), alias_c.as_ptr())
+        },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(unsafe { ncmesh_vpn_notify_wake(handle) }, NCMESH_VPN_OK);
+
+    // Export "work" via hub FFI and import into a new slot "restored" wrapped under the SAME master key!
+    let pass_c = CString::new("ffi-multi-id-passphrase").unwrap();
+    let exp_ptr =
+        unsafe { ncmesh_vpn_identity_export_backup_json(handle, work_c.as_ptr(), pass_c.as_ptr()) };
+    assert!(!exp_ptr.is_null());
+    let exp_json = unsafe { CStr::from_ptr(exp_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(exp_ptr) };
+    assert!(exp_json.contains("\"ok\":true"), "{exp_json}");
+
+    let marker = "\"armored\":\"";
+    let start = exp_json.find(marker).unwrap() + marker.len();
+    let end = exp_json[start..].find("\",\"error\"").unwrap() + start;
+    let armored = exp_json[start..end].replace("\\n", "\n");
+    let armored_c = CString::new(armored).unwrap();
+
+    // Extract work's node_id to verify "restored" gets the exact same NodeId.
+    let nid_marker = "\"node_id\":\"";
+    let nid_start = exp_json.find(nid_marker).unwrap() + nid_marker.len();
+    let nid_end = exp_json[nid_start..].find('"').unwrap() + nid_start;
+    let work_node_id = exp_json[nid_start..nid_end].to_string();
+
+    // Importing into a running ephemeral identity ("scratch") MUST fail cleanly AND leave "scratch" running!
+    let ephem_imp_ptr = unsafe {
+        ncmesh_vpn_identity_import_backup_json(
+            handle,
+            scratch_c.as_ptr(),
+            armored_c.as_ptr(),
+            pass_c.as_ptr(),
+        )
+    };
+    assert!(!ephem_imp_ptr.is_null());
+    let ephem_imp_json = unsafe { CStr::from_ptr(ephem_imp_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(ephem_imp_ptr) };
+    assert!(ephem_imp_json.contains("\"ok\":false"), "{ephem_imp_json}");
+    let ids_after_ephem_err_ptr = unsafe { ncmesh_vpn_identities_json(handle) };
+    let ids_after_ephem_err = unsafe { CStr::from_ptr(ids_after_ephem_err_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(ids_after_ephem_err_ptr) };
+    assert!(
+        ids_after_ephem_err.contains(
+            "\"id\":\"scratch\",\"kind\":\"derived\",\"generation\":2,\"ephemeral\":true,\"running\":true"
+        ),
+        "failed import into ephemeral slot must leave scratch running: {ids_after_ephem_err}"
+    );
+
+    let imp_ptr = unsafe {
+        ncmesh_vpn_identity_import_backup_json(
+            handle,
+            restored_c.as_ptr(),
+            armored_c.as_ptr(),
+            pass_c.as_ptr(),
+        )
+    };
+    assert!(!imp_ptr.is_null());
+    let imp_json = unsafe { CStr::from_ptr(imp_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(imp_ptr) };
+    assert!(imp_json.contains("\"ok\":true"), "{imp_json}");
+    assert!(
+        imp_json.contains(&format!("\"node_id\":\"{work_node_id}\"")),
+        "{imp_json}"
+    );
+    assert!(
+        state_dir
+            .path()
+            .join("identities/restored/.wrapped_seed")
+            .exists()
+    );
+    // Start "restored" and verify it runs with the imported NodeId.
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_start(handle, restored_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+
+    // Refuses deleting "default".
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_delete(handle, default_c.as_ptr()) },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+
+    // Stop ONLY "work" -> "default", "scratch", and "restored" remain running!
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_stop(handle, work_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+    let ids_after_stop_ptr = unsafe { ncmesh_vpn_identities_json(handle) };
+    let ids_after_stop = unsafe { CStr::from_ptr(ids_after_stop_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(ids_after_stop_ptr) };
+    assert!(
+        ids_after_stop.contains("\"id\":\"work\",\"kind\":\"derived\",\"generation\":1,\"ephemeral\":false,\"running\":false"),
+        "{ids_after_stop}"
+    );
+    assert!(
+        ids_after_stop.contains("\"id\":\"restored\",\"kind\":\"imported\",\"generation\":0,\"ephemeral\":false,\"running\":true"),
+        "{ids_after_stop}"
+    );
+
+    // Delete "work" & "scratch" cleanly.
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_delete(handle, work_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_delete(handle, scratch_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+
+    assert_eq!(unsafe { ncmesh_vpn_stop(handle) }, NCMESH_VPN_OK);
+    // Zero plaintext child .crypto_seed remains at rest after stop!
+    assert!(
+        !state_dir
+            .path()
+            .join("identities/restored/seed/.crypto_seed")
+            .exists()
+    );
+    unsafe { ncmesh_vpn_destroy(handle) };
 }

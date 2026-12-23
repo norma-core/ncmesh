@@ -202,7 +202,7 @@ struct TunnelSecurityView: View {
                     .padding(.bottom, 10)
                 HairlineDivider(subtle: true)
 
-                specRow(label: "Identity Seed", value: store.posture.identitySeedPosture, isMonospaced: true)
+                specRow(label: "Identity Seed", value: identitySeedPostureLabel, isMonospaced: true)
                 HairlineDivider(subtle: true)
 
                 specRow(
@@ -325,6 +325,16 @@ struct TunnelSecurityView: View {
 
     // MARK: - Identity Backup & Portability
 
+    private var isKeychainMasterKeyActive: Bool {
+        store.engineMode == .liveLocal && store.isKeychainSeedProtected
+    }
+
+    private var identitySeedPostureLabel: String {
+        isKeychainMasterKeyActive
+            ? "Keychain Master Key (ThisDeviceOnly)"
+            : store.posture.identitySeedPosture
+    }
+
     private var identityBackupSection: some View {
         VStack(alignment: .leading, spacing: DS.space12) {
             HairlineDivider(subtle: true)
@@ -333,7 +343,7 @@ struct TunnelSecurityView: View {
             HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
                 VStack(alignment: .leading, spacing: 4) {
                     EyebrowLabel("Identity Backup & Portability")
-                    Text("Encrypted .ncmesh-id files bundle your 32-byte root seed, paired peers, and anti-replay counters for macOS, Linux, FreeBSD, and Windows.")
+                    Text("Encrypted .ncmesh-id files bundle your 32-byte root seed, paired peers, and anti-replay counters for macOS, Linux, FreeBSD, and Windows. All derived and imported local identities share a single master key.")
                         .font(DS.Typography.meta)
                         .foregroundStyle(DS.Colors.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -342,12 +352,40 @@ struct TunnelSecurityView: View {
                 Spacer(minLength: DS.space12)
 
                 SemanticPill(
-                    text: store.posture.identitySeedPosture,
-                    tone: store.isKeychainSeedProtected ? .ok : .neutral,
+                    text: identitySeedPostureLabel,
+                    tone: isKeychainMasterKeyActive ? .ok : .neutral,
                     showDot: true,
                     horizontalPadding: 9,
                     verticalPadding: 3
                 )
+            }
+
+            HStack(spacing: DS.space8) {
+                Text("Target identity:")
+                    .font(DS.Typography.meta)
+                    .foregroundStyle(DS.Colors.secondaryText)
+
+                SemanticPill(
+                    text: store.focusedIdentityId,
+                    tone: store.focusedIdentityId == "default" ? .ok : .primary,
+                    isMonospaced: true,
+                    showDot: true,
+                    horizontalPadding: 8,
+                    verticalPadding: 2
+                )
+
+                Text("ID \(store.localIdentity.shortId)")
+                    .font(DS.Typography.metaMono)
+                    .foregroundStyle(DS.Colors.secondaryText)
+
+                Spacer(minLength: DS.space8)
+
+                if store.identities.count > 1 {
+                    Button("Switch Identity…") {
+                        store.selectedTab = .identities
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                }
             }
 
             HStack(spacing: DS.space12) {
@@ -369,10 +407,6 @@ struct TunnelSecurityView: View {
                 }
 
                 Spacer()
-
-                Text("ID \(store.localIdentity.shortId)")
-                    .font(DS.Typography.metaMono)
-                    .foregroundStyle(DS.Colors.secondaryText)
             }
 
             if let status = store.lastIdentityBackupStatus, !status.isEmpty {
@@ -412,17 +446,21 @@ struct TunnelSecurityView: View {
         return VStack(alignment: .leading, spacing: DS.space16) {
             VStack(alignment: .leading, spacing: 6) {
                 EyebrowLabel(isExport ? "Cross-OS Encrypted Backup" : "Restore Identity Backup")
-                Text(isExport ? "Export Encrypted Identity" : "Import Encrypted Identity")
-                    .font(DS.Typography.sectionTitle)
-                    .foregroundStyle(DS.Colors.primaryText)
+                Text(
+                    isExport
+                        ? "Export Encrypted Identity (\(store.focusedIdentityId))"
+                        : "Import Encrypted Identity (\(store.focusedIdentityId))"
+                )
+                .font(DS.Typography.sectionTitle)
+                .foregroundStyle(DS.Colors.primaryText)
 
                 if isExport {
-                    Text("Choose a strong passphrase (at least \(minLen) characters). Touch ID or your macOS password will be requested before sealing.")
+                    Text("Exporting identity '\(store.focusedIdentityId)' (\(store.localIdentity.shortId)). Choose a strong passphrase (at least \(minLen) characters). Touch ID or your macOS password will be requested before sealing.")
                         .font(DS.Typography.uiBody)
                         .foregroundStyle(DS.Colors.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Enter the passphrase for \(pendingImportFilename.isEmpty ? "the selected backup" : pendingImportFilename). This replaces the current identity and reloads the mesh engine.")
+                    Text("Enter the passphrase for \(pendingImportFilename.isEmpty ? "the selected backup" : pendingImportFilename). This replaces identity '\(store.focusedIdentityId)' and reloads its tunnel state.")
                         .font(DS.Typography.uiBody)
                         .foregroundStyle(DS.Colors.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
@@ -525,14 +563,17 @@ struct TunnelSecurityView: View {
             do {
                 switch mode {
                 case .exportBackup:
-                    let payload = try await store.exportIdentityBackup(passphrase: passphrase)
+                    let targetId = store.focusedIdentityId
+                    let payload = try await store.exportIdentityBackup(identityId: targetId, passphrase: passphrase)
                     guard let armored = payload.armored else {
                         sheetErrorMessage = "Backup export returned empty payload."
                         return
                     }
                     let savePanel = NSSavePanel()
-                    savePanel.title = "Save Encrypted ncmesh Identity Backup"
-                    savePanel.nameFieldStringValue = store.settings.identitySecurity.defaultBackupFilename
+                    savePanel.title = "Save Encrypted ncmesh Identity Backup (\(targetId))"
+                    savePanel.nameFieldStringValue = targetId == "default"
+                        ? store.settings.identitySecurity.defaultBackupFilename
+                        : "ncmesh-identity-\(targetId).\(store.settings.identitySecurity.backupFileExtension)"
                     savePanel.canCreateDirectories = true
                     if let customType = UTType(filenameExtension: store.settings.identitySecurity.backupFileExtension) {
                         savePanel.allowedContentTypes = [customType]
@@ -542,12 +583,13 @@ struct TunnelSecurityView: View {
                         return
                     }
                     try VpnStore.writePrivateBackupFile(armored, to: destination, settings: store.settings)
-                    store.lastIdentityBackupStatus = "Saved encrypted backup (0600) to \(destination.lastPathComponent)."
+                    store.lastIdentityBackupStatus = "Saved encrypted backup for '\(targetId)' (0600) to \(destination.lastPathComponent)."
                     dismissBackupSheet()
 
                 case .importBackup:
+                    let targetId = store.focusedIdentityId
                     let armored = pendingImportArmored
-                    _ = try await store.importIdentityBackup(armoredBackup: armored, passphrase: passphrase)
+                    _ = try await store.importIdentityBackup(identityId: targetId, armoredBackup: armored, passphrase: passphrase)
                     dismissBackupSheet()
                 }
             } catch IdentityBackupError.authenticationCancelled {

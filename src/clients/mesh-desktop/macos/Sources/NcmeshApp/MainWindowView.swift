@@ -19,6 +19,22 @@ struct MainWindowView: View {
         .navigationSubtitle(store.localIdentity.hostname)
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
+                if store.focusedIdentityId != "default" {
+                    Button {
+                        store.selectedTab = .identities
+                    } label: {
+                        SemanticPill(
+                            text: "Identity: \(store.focusedIdentityId)",
+                            tone: .primary,
+                            isMonospaced: true,
+                            showDot: true,
+                            horizontalPadding: 10,
+                            verticalPadding: 4
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Inspecting non-default identity '\(store.focusedIdentityId)' — click to manage identities")
+                }
                 modeAndScenarioMenu
                 connectDisconnectButton
                 SemanticPill(
@@ -50,6 +66,7 @@ struct MainWindowView: View {
                     sidebarButton(tab: .peers, badgeCount: store.peers.count)
                     sidebarButton(tab: .relays, badgeCount: store.relays.count)
                     sidebarButton(tab: .pair, badgeCount: nil)
+                    sidebarButton(tab: .identities, badgeCount: store.runningIdentitiesCount)
 
                     EyebrowLabel("System")
                         .padding(.horizontal, DS.space12)
@@ -58,6 +75,9 @@ struct MainWindowView: View {
 
                     sidebarButton(tab: .events, badgeCount: store.events.count)
                     sidebarButton(tab: .settings, badgeCount: nil)
+
+                    activeIdentitiesSidebarStrip
+                        .padding(.top, DS.space20)
                 }
                 .padding(DS.space16)
             }
@@ -134,6 +154,66 @@ struct MainWindowView: View {
         .buttonStyle(.plain)
         .hairlineRowHighlight(isSelected: false)
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var activeIdentitiesSidebarStrip: some View {
+        let running = store.identities.filter(\.running)
+        if !running.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: DS.space8) {
+                    EyebrowLabel("Active Identities")
+                    Spacer(minLength: 4)
+                    Text("\(running.count)")
+                        .font(DS.Typography.metaMono)
+                        .monospacedDigit()
+                        .foregroundStyle(DS.Colors.secondaryText)
+                }
+                .padding(.horizontal, DS.space12)
+                .padding(.bottom, 2)
+
+                ForEach(running) { identity in
+                    let isFocused = store.focusedIdentityId == identity.id
+                    Button {
+                        store.selectFocusedIdentity(identity.id)
+                    } label: {
+                        HStack(spacing: DS.space8) {
+                            StatusDotView(tone: .ok, size: 6)
+
+                            Text(identity.id)
+                                .font(isFocused ? DS.Typography.metaSemibold : DS.Typography.metaMedium)
+                                .foregroundStyle(DS.Colors.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer(minLength: 4)
+
+                            if isFocused {
+                                Text("Focused")
+                                    .font(DS.Typography.metaMono)
+                                    .foregroundStyle(DS.Colors.accent)
+                            } else if !identity.shortId.isEmpty {
+                                Text(identity.shortId)
+                                    .font(DS.Typography.metaMono)
+                                    .monospacedDigit()
+                                    .foregroundStyle(DS.Colors.secondaryText)
+                            }
+                        }
+                        .padding(.horizontal, DS.space12)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous)
+                                .fill(isFocused ? DS.Colors.rowSelected : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .hairlineRowHighlight(isSelected: isFocused)
+                    .clipShape(RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous))
+                    .help("Inspect peers, relays, share URI, and DNS bindings for '\(identity.id)'")
+                }
+            }
+        }
     }
 
     // MARK: - Toolbar Controls
@@ -271,6 +351,8 @@ struct MainWindowView: View {
                         RelaysView(store: store)
                     case .pair:
                         PairShareView(store: store)
+                    case .identities:
+                        IdentitiesView(store: store)
                     case .events:
                         LiveEventsView(store: store)
                     case .settings:

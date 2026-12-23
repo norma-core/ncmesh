@@ -142,6 +142,8 @@ public final class VpnStore {
     // MARK: - Domain Collections & Identity
 
     public var localIdentity: LocalIdentity
+    public var identities: [LocalIdentitySummary] = []
+    public var focusedIdentityId: String = "default"
     public var posture: TunnelPosture
     public var capacity: RelayCapacityMetrics
     public var onboarding: ExtensionOnboardingState
@@ -309,6 +311,18 @@ public final class VpnStore {
     }
 
     // MARK: - Computed Properties for SwiftUI
+
+    public var runningIdentitiesCount: Int {
+        identities.filter(\.running).count
+    }
+
+    public var focusedIdentitySummary: LocalIdentitySummary? {
+        identities.first(where: { $0.id == focusedIdentityId }) ?? identities.first
+    }
+
+    private var extensionIdentityIdParam: String? {
+        focusedIdentityId == "default" ? nil : focusedIdentityId
+    }
 
     /// Non-optional binding helper for SwiftUI `Picker` (`""` means Off).
     public var exitNodeSelection: String {
@@ -728,10 +742,45 @@ public final class VpnStore {
                 perPeerTcpCap: settings.capacity.perPeerLearnedTcpCap
             )
             localIdentity = PreviewScenarioEngine.defaultIdentity()
+            focusedIdentityId = "default"
             peers = PreviewScenarioEngine.defaultPeers()
             dnsBindings = []
             relays = PreviewScenarioEngine.defaultRelays()
             events = PreviewScenarioEngine.defaultEvents()
+            identities = [
+                LocalIdentitySummary(
+                    id: "default",
+                    kind: "default",
+                    generation: 0,
+                    ephemeral: false,
+                    running: true,
+                    nodeId: localIdentity.nodeIdHex,
+                    shortId: localIdentity.shortId,
+                    overlayIpv6: localIdentity.ipv6,
+                    cgnatIpv4: localIdentity.ipv4,
+                    peersOnline: UInt64(peers.filter(\.isOnline).count),
+                    peersTotal: UInt64(peers.count),
+                    rxMbps: downMbps,
+                    txMbps: upMbps,
+                    dnsBindingsCount: UInt64(dnsBindings.count)
+                ),
+                LocalIdentitySummary(
+                    id: "work",
+                    kind: "derived",
+                    generation: 1,
+                    ephemeral: false,
+                    running: true,
+                    nodeId: String(repeating: "7a", count: 48),
+                    shortId: "7a7a7a7a",
+                    overlayIpv6: "fd00:7a7a::1",
+                    cgnatIpv4: "100.64.7.1",
+                    peersOnline: 1,
+                    peersTotal: 1,
+                    rxMbps: 1.4,
+                    txMbps: 0.6,
+                    dnsBindingsCount: 0
+                )
+            ]
             selectedPeerId = peers.first(where: { $0.id == "prod-eu-1" })?.id ?? peers.first?.id
             if importUriText.isEmpty {
                 importUriText = "ncmesh://priv_e4c9a10b3f72...@mesh.normacore.dev:443?tcp=mesh.normacore.dev:443#build-box"
@@ -879,6 +928,8 @@ public final class VpnStore {
         liveShareUriCache = nil
         lastLiveShareOptions = nil
         localIdentity = Self.emptyLocalIdentity()
+        identities = []
+        focusedIdentityId = "default"
         peers = []
         dnsBindings = []
         relays = []
@@ -1018,21 +1069,23 @@ public final class VpnStore {
             }
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "setRelayOnly",
                 refreshShareUri: true,
                 rollback: { [weak self] in self?.relayOnly = previous }
             ) { engine in
-                try await engine.setRelayOnly(enabled)
+                try await engine.setRelayOnly(enabled, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "setRelayOnly",
                 refreshShareUri: true,
                 rollback: { [weak self] in self?.relayOnly = previous }
             ) { controller in
-                try await controller.setRelayOnly(enabled)
+                try await controller.setRelayOnly(enabled, identityId: targetIdentity)
             }
         }
     }
@@ -1062,20 +1115,22 @@ public final class VpnStore {
 
         case .liveLocal:
             let target = normalized.map { resolvePeer($0)?.nodeIdHex ?? $0 }
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "setExitNode",
                 rollback: { [weak self] in self?.exitNodeId = previous }
             ) { engine in
-                try await engine.setExitNode(target)
+                try await engine.setExitNode(target, identityId: targetIdentity)
             }
 
         case .systemExtension:
             let target = normalized.map { resolvePeer($0)?.nodeIdHex ?? $0 }
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "setExitNode",
                 rollback: { [weak self] in self?.exitNodeId = previous }
             ) { controller in
-                try await controller.setExitNode(target)
+                try await controller.setExitNode(target, identityId: targetIdentity)
             }
         }
     }
@@ -1093,19 +1148,21 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "setSplitDns",
                 rollback: { [weak self] in self?.splitDnsEnabled = previous }
             ) { engine in
-                try await engine.setSplitDns(enabled)
+                try await engine.setSplitDns(enabled, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "setSplitDns",
                 rollback: { [weak self] in self?.splitDnsEnabled = previous }
             ) { controller in
-                try await controller.setSplitDns(enabled)
+                try await controller.setSplitDns(enabled, identityId: targetIdentity)
             }
         }
     }
@@ -1128,19 +1185,21 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "setCgnatIpv4",
                 rollback: { [weak self] in self?.ipv4CgnatEnabled = previous }
             ) { engine in
-                try await engine.setCgnatIpv4(enabled)
+                try await engine.setCgnatIpv4(enabled, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "setCgnatIpv4",
                 rollback: { [weak self] in self?.ipv4CgnatEnabled = previous }
             ) { controller in
-                try await controller.setCgnatIpv4(enabled)
+                try await controller.setCgnatIpv4(enabled, identityId: targetIdentity)
             }
         }
     }
@@ -1173,6 +1232,246 @@ public final class VpnStore {
 
     public func selectHop(_ index: Int?) {
         selectedHopIndex = (index != nil && selectedHopIndex == index) ? nil : index
+    }
+
+    // MARK: - Simultaneous Multi-Identity Actions
+
+    /// Focuses Peers / Relays / Pair & Share / DNS / Live Events on `id` WITHOUT stopping any
+    /// other simultaneously running identity.
+    public func selectFocusedIdentity(_ id: String) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = trimmed.isEmpty ? "default" : trimmed
+        let changed = (focusedIdentityId != target)
+        focusedIdentityId = target
+        if changed {
+            liveShareUriCache = nil
+            liveDiagnosticsCache = nil
+            lastLiveShareOptions = nil
+            selectedPeerId = nil
+            selectedHopIndex = nil
+        }
+
+        switch engineMode {
+        case .preview:
+            if let summary = identities.first(where: { $0.id == target }) {
+                var nextIdentity = LocalIdentity(
+                    hostname: "\(summary.id).mesh",
+                    shortId: summary.shortId,
+                    nodeIdHex: summary.nodeId,
+                    ipv6: summary.overlayIpv6,
+                    ipv4: summary.cgnatIpv4,
+                    defaultShareUri: ""
+                )
+                nextIdentity.defaultShareUri = PreviewScenarioEngine.buildShareUri(
+                    identity: nextIdentity,
+                    relays: relays,
+                    options: shareOptions,
+                    relayOnly: relayOnly
+                )
+                localIdentity = nextIdentity
+            }
+
+        case .liveLocal:
+            enqueueOperation { [weak self] in
+                await self?.pollLiveBackendSnapshotAsync(forceShareUri: true)
+            }
+
+        case .systemExtension:
+            enqueueOperation { [weak self] in
+                await self?.pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: false)
+            }
+        }
+    }
+
+    /// Creates a new local identity derived deterministically from the single master key
+    /// (zero extra Keychain entries) and optionally starts it simultaneously alongside siblings.
+    public func createLocalIdentity(name: String, ephemeral: Bool, autoStart: Bool) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanName.isEmpty, cleanName != "default" else {
+            lastEngineError = "Enter a valid identity name (lowercase letters, digits, hyphens, or underscores; not 'default')."
+            return
+        }
+
+        switch engineMode {
+        case .preview:
+            guard !identities.contains(where: { $0.id == cleanName }) else {
+                lastEngineError = "An identity named '\(cleanName)' already exists."
+                return
+            }
+            let nextGen = (identities.map(\.generation).max() ?? 0) + 1
+            let hexByte = String(format: "%02x", Int((nextGen + 0x20) & 0xFF))
+            let newItem = LocalIdentitySummary(
+                id: cleanName,
+                kind: "derived",
+                generation: nextGen,
+                ephemeral: ephemeral,
+                running: autoStart,
+                nodeId: String(repeating: hexByte, count: 48),
+                shortId: String(repeating: hexByte, count: 4),
+                overlayIpv6: "fd00:\(hexByte)\(hexByte)::1",
+                cgnatIpv4: "100.64.\(min(254, Int(nextGen) + 10)).1",
+                peersOnline: 0,
+                peersTotal: 0,
+                rxMbps: 0.0,
+                txMbps: 0.0,
+                dnsBindingsCount: 0
+            )
+            identities.append(newItem)
+            lastEngineError = nil
+            logEvent(
+                kind: .security,
+                title: "Created local identity '\(cleanName)'",
+                detail: "Derived from single master key (\(ephemeral ? "ephemeral" : "persistent"), \(autoStart ? "started" : "stopped")).",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "createLocalIdentity",
+                onSuccess: { [weak self] in
+                    self?.logEvent(
+                        kind: .security,
+                        title: "Created local identity '\(cleanName)'",
+                        detail: "Derived from single master key (\(ephemeral ? "ephemeral" : "persistent"), \(autoStart ? "active" : "stopped")).",
+                        tone: .ok
+                    )
+                }
+            ) { engine in
+                try await engine.createIdentity(id: cleanName, ephemeral: ephemeral, autoStart: autoStart)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "createLocalIdentity",
+                onSuccess: { [weak self] in
+                    self?.logEvent(
+                        kind: .security,
+                        title: "Created local identity '\(cleanName)'",
+                        detail: "Derived from single master key (\(ephemeral ? "ephemeral" : "persistent"), \(autoStart ? "active" : "stopped")).",
+                        tone: .ok
+                    )
+                }
+            ) { controller in
+                try await controller.createIdentity(id: cleanName, ephemeral: ephemeral, autoStart: autoStart)
+            }
+        }
+    }
+
+    /// Starts `id` simultaneously alongside all other currently running identities.
+    public func startLocalIdentity(_ id: String) {
+        let target = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+
+        switch engineMode {
+        case .preview:
+            guard let idx = identities.firstIndex(where: { $0.id == target }) else { return }
+            let cur = identities[idx]
+            identities[idx] = LocalIdentitySummary(
+                id: cur.id,
+                kind: cur.kind,
+                generation: cur.generation,
+                ephemeral: cur.ephemeral,
+                running: true,
+                nodeId: cur.nodeId,
+                shortId: cur.shortId,
+                overlayIpv6: cur.overlayIpv6,
+                cgnatIpv4: cur.cgnatIpv4,
+                peersOnline: cur.peersOnline,
+                peersTotal: cur.peersTotal,
+                rxMbps: cur.rxMbps,
+                txMbps: cur.txMbps,
+                dnsBindingsCount: cur.dnsBindingsCount
+            )
+            logEvent(kind: .route, title: "Started identity '\(target)'", detail: "Active simultaneously on single utun.", tone: .ok)
+
+        case .liveLocal:
+            let refreshShare = (target == focusedIdentityId)
+            enqueueLiveMutation(op: "startLocalIdentity", refreshShareUri: refreshShare) { engine in
+                try await engine.startIdentity(id: target)
+            }
+
+        case .systemExtension:
+            let refreshShare = (target == focusedIdentityId)
+            enqueueExtensionMutation(op: "startLocalIdentity", refreshShareUri: refreshShare) { controller in
+                try await controller.startIdentity(id: target)
+            }
+        }
+    }
+
+    /// Stops ONLY `id` without disturbing sibling running identities.
+    public func stopLocalIdentity(_ id: String) {
+        let target = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+
+        switch engineMode {
+        case .preview:
+            guard let idx = identities.firstIndex(where: { $0.id == target }) else { return }
+            let cur = identities[idx]
+            identities[idx] = LocalIdentitySummary(
+                id: cur.id,
+                kind: cur.kind,
+                generation: cur.generation,
+                ephemeral: cur.ephemeral,
+                running: false,
+                nodeId: cur.nodeId,
+                shortId: cur.shortId,
+                overlayIpv6: cur.overlayIpv6,
+                cgnatIpv4: cur.cgnatIpv4,
+                peersOnline: 0,
+                peersTotal: cur.peersTotal,
+                rxMbps: 0.0,
+                txMbps: 0.0,
+                dnsBindingsCount: cur.dnsBindingsCount
+            )
+            logEvent(kind: .route, title: "Stopped identity '\(target)'", detail: "Sibling identities remain online.", tone: .warn)
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "stopLocalIdentity") { engine in
+                try await engine.stopIdentity(id: target)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "stopLocalIdentity") { controller in
+                try await controller.stopIdentity(id: target)
+            }
+        }
+    }
+
+    /// Permanently deletes a non-default identity (stopping it first if running).
+    public func deleteLocalIdentity(_ id: String) {
+        let target = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, target != "default" else {
+            lastEngineError = "The default master identity cannot be deleted."
+            return
+        }
+        let wasFocused = (focusedIdentityId == target)
+        if wasFocused {
+            focusedIdentityId = "default"
+            liveShareUriCache = nil
+            liveDiagnosticsCache = nil
+            lastLiveShareOptions = nil
+            selectedPeerId = nil
+            selectedHopIndex = nil
+        }
+
+        switch engineMode {
+        case .preview:
+            identities.removeAll { $0.id == target }
+            if wasFocused {
+                selectFocusedIdentity("default")
+            }
+            logEvent(kind: .security, title: "Deleted identity '\(target)'", detail: "Removed non-default local identity slot.", tone: .warn)
+
+        case .liveLocal:
+            enqueueLiveMutation(op: "deleteLocalIdentity", refreshShareUri: wasFocused) { engine in
+                try await engine.deleteIdentity(id: target)
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(op: "deleteLocalIdentity", refreshShareUri: wasFocused) { controller in
+                try await controller.deleteIdentity(id: target)
+            }
+        }
     }
 
     // MARK: - Peer Actions (Reprobe, Ping, Rename, Remove, Exit Permission)
@@ -1213,13 +1512,15 @@ public final class VpnStore {
             }
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "reprobePeer") { engine in
-                try await engine.reprobePeer(peerNodeIdHex: peer.nodeIdHex)
+                try await engine.reprobePeer(peerNodeIdHex: peer.nodeIdHex, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "reprobePeer") { controller in
-                try await controller.reprobePeer(peerId: peer.nodeIdHex)
+                try await controller.reprobePeer(peerId: peer.nodeIdHex, identityId: targetIdentity)
             }
         }
     }
@@ -1244,13 +1545,15 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "pingPeer") { engine in
-                try await engine.pingPeer(peerNodeIdHex: peer.nodeIdHex)
+                try await engine.pingPeer(peerNodeIdHex: peer.nodeIdHex, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "pingPeer") { controller in
-                try await controller.pingPeer(peerId: peer.nodeIdHex)
+                try await controller.pingPeer(peerId: peer.nodeIdHex, identityId: targetIdentity)
             }
         }
     }
@@ -1281,13 +1584,15 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "renamePeer") { engine in
-                try await engine.renamePeer(peerNodeIdHex: peer.nodeIdHex, newName: sanitized)
+                try await engine.renamePeer(peerNodeIdHex: peer.nodeIdHex, newName: sanitized, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "renamePeer") { controller in
-                try await controller.renamePeer(peerId: peer.nodeIdHex, newName: sanitized)
+                try await controller.renamePeer(peerId: peer.nodeIdHex, newName: sanitized, identityId: targetIdentity)
             }
         }
     }
@@ -1332,12 +1637,16 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "bindDnsName") { engine in
-                try await engine.bindDnsName(label: trimmedLabel, peerNodeIdHex: targetPeerId)
+                try await engine.bindDnsName(label: trimmedLabel, peerNodeIdHex: targetPeerId, identityId: targetIdentity)
             }
 
         case .systemExtension:
-            lastEngineError = "Custom *.mesh DNS bindings are currently managed in Local Mesh mode."
+            let targetIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(op: "bindDnsName") { controller in
+                try await controller.bindDnsName(label: trimmedLabel, peerId: targetPeerId, identityId: targetIdentity)
+            }
         }
     }
 
@@ -1362,12 +1671,16 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "unbindDnsName") { engine in
-                try await engine.unbindDnsName(label: trimmedLabel)
+                try await engine.unbindDnsName(label: trimmedLabel, identityId: targetIdentity)
             }
 
         case .systemExtension:
-            lastEngineError = "Custom *.mesh DNS bindings are currently managed in Local Mesh mode."
+            let targetIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(op: "unbindDnsName") { controller in
+                try await controller.unbindDnsName(label: trimmedLabel, identityId: targetIdentity)
+            }
         }
     }
 
@@ -1394,13 +1707,15 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "removePeer") { engine in
-                try await engine.removePeer(peerNodeIdHex: peer.nodeIdHex)
+                try await engine.removePeer(peerNodeIdHex: peer.nodeIdHex, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "removePeer") { controller in
-                try await controller.removePeer(peerId: peer.nodeIdHex)
+                try await controller.removePeer(peerId: peer.nodeIdHex, identityId: targetIdentity)
             }
         }
     }
@@ -1437,6 +1752,7 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "setPeerExitAllowed",
                 rollback: { [weak self] in
@@ -1447,10 +1763,15 @@ public final class VpnStore {
                     self.exitNodeId = previousExitNode
                 }
             ) { engine in
-                try await engine.setPeerExitAllowed(peerNodeIdHex: peer.nodeIdHex, allowed: nextAllowed)
+                try await engine.setPeerExitAllowed(
+                    peerNodeIdHex: peer.nodeIdHex,
+                    allowed: nextAllowed,
+                    identityId: targetIdentity
+                )
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "setPeerExitAllowed",
                 rollback: { [weak self] in
@@ -1461,7 +1782,11 @@ public final class VpnStore {
                     self.exitNodeId = previousExitNode
                 }
             ) { controller in
-                try await controller.setPeerExitAllowed(peerId: peer.nodeIdHex, allowed: nextAllowed)
+                try await controller.setPeerExitAllowed(
+                    peerId: peer.nodeIdHex,
+                    allowed: nextAllowed,
+                    identityId: targetIdentity
+                )
             }
         }
     }
@@ -1497,23 +1822,25 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(
                 op: "addRelay",
                 onSuccess: { [weak self] in
                     if fromInputField { self?.newRelayAddress = "" }
                 }
             ) { engine in
-                try await engine.addRelay(address: addr, proto: selectedProto)
+                try await engine.addRelay(address: addr, proto: selectedProto, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(
                 op: "addRelay",
                 onSuccess: { [weak self] in
                     if fromInputField { self?.newRelayAddress = "" }
                 }
             ) { controller in
-                try await controller.addRelay(address: addr, proto: selectedProto)
+                try await controller.addRelay(address: addr, proto: selectedProto, identityId: targetIdentity)
             }
         }
     }
@@ -1534,13 +1861,15 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "removeRelay") { engine in
-                try await engine.removeRelay(address: removed.address, proto: removed.proto)
+                try await engine.removeRelay(address: removed.address, proto: removed.proto, identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "removeRelay") { controller in
-                try await controller.removeRelay(address: removed.address, proto: removed.proto)
+                try await controller.removeRelay(address: removed.address, proto: removed.proto, identityId: targetIdentity)
             }
         }
     }
@@ -1571,13 +1900,15 @@ public final class VpnStore {
             )
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueLiveMutation(op: "restoreDefaultRelays") { engine in
-                try await engine.restoreDefaultRelays()
+                try await engine.restoreDefaultRelays(identityId: targetIdentity)
             }
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "restoreDefaultRelays") { controller in
-                try await controller.restoreDefaultRelays()
+                try await controller.restoreDefaultRelays(identityId: targetIdentity)
             }
         }
     }
@@ -1623,10 +1954,11 @@ public final class VpnStore {
             return true
 
         case .liveLocal:
+            let targetIdentity = focusedIdentityId
             enqueueOperation { [weak self] in
                 guard let self, self.engineMode == .liveLocal else { return }
                 do {
-                    try await self.liveEngine.pairUri(trimmed)
+                    try await self.liveEngine.pairUri(trimmed, identityId: targetIdentity)
                     self.lastEngineError = nil
                     if clearInputOnSuccess {
                         self.importUriText = ""
@@ -1647,10 +1979,11 @@ public final class VpnStore {
             return true
 
         case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
             enqueueOperation { [weak self] in
                 guard let self, self.engineMode == .systemExtension else { return }
                 do {
-                    try await self.tunnelController.pairUri(trimmed)
+                    try await self.tunnelController.pairUri(trimmed, identityId: targetIdentity)
                     self.lastEngineError = nil
                     if clearInputOnSuccess {
                         self.importUriText = ""
@@ -1706,9 +2039,12 @@ public final class VpnStore {
     }
 
     /// Authenticates via Touch ID / macOS login password and exports an encrypted cross-OS
-    /// `.ncmesh-id` backup bundling `.crypto_seed`, paired peer keys, anti-replay counters,
-    /// and desktop routing state.
-    public func exportIdentityBackup(passphrase: String) async throws -> IdentityBackupExportPayload {
+    /// `.ncmesh-id` backup for `identityId` (defaults to `focusedIdentityId`), bundling
+    /// `.crypto_seed`, paired peer keys, anti-replay counters, and desktop routing state.
+    public func exportIdentityBackup(
+        identityId: String? = nil,
+        passphrase: String
+    ) async throws -> IdentityBackupExportPayload {
         guard engineMode != .preview else {
             throw IdentityBackupError.unsupportedInPreview
         }
@@ -1727,6 +2063,9 @@ public final class VpnStore {
         if engineMode == .systemExtension && !(vpnEnabled && extensionConnectionStatus == .connected) {
             throw IdentityBackupError.extensionNotConnected
         }
+
+        let trimmedTarget = identityId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetId = (trimmedTarget?.isEmpty == false) ? trimmedTarget! : focusedIdentityId
 
         isIdentityBackupInFlight = true
         lastIdentityBackupError = nil
@@ -1747,12 +2086,15 @@ public final class VpnStore {
             let payload: IdentityBackupExportPayload
             switch engineMode {
             case .liveLocal:
-                let stateDir = settings.defaultStateDirectoryURL()
-                payload = try await Task.detached(priority: .userInitiated) {
-                    try VpnFFIBridge.exportIdentityBackup(stateDir: stateDir, seedDir: nil, passphrase: passphrase)
-                }.value
+                payload = try await liveEngine.exportIdentityBackup(
+                    identityId: targetId,
+                    passphrase: passphrase
+                )
             case .systemExtension:
-                payload = try await tunnelController.exportIdentityBackup(passphrase: passphrase)
+                payload = try await tunnelController.exportIdentityBackup(
+                    passphrase: passphrase,
+                    identityId: targetId == "default" ? nil : targetId
+                )
             case .preview:
                 throw IdentityBackupError.unsupportedInPreview
             }
@@ -1764,12 +2106,12 @@ public final class VpnStore {
             }
 
             let shortId = payload.shortId ?? localIdentity.shortId
-            let summary = "Exported encrypted identity \(shortId) (\(payload.peerFiles) peer state files)."
+            let summary = "Exported encrypted identity '\(targetId)' (\(shortId), \(payload.peerFiles) peer state files)."
             lastIdentityBackupStatus = summary
             logEvent(
                 kind: .security,
                 title: "Exported encrypted identity backup",
-                detail: "Identity \(shortId) sealed with PBKDF2-HMAC-SHA-384 + ChaCha20 + HMAC-SHA-384 (\(payload.peerFiles) peer files).",
+                detail: "Identity '\(targetId)' (\(shortId)) sealed with PBKDF2-HMAC-SHA-384 + ChaCha20 + HMAC-SHA-384 (\(payload.peerFiles) peer files).",
                 tone: .ok
             )
             return payload
@@ -1784,9 +2126,13 @@ public final class VpnStore {
     }
 
     /// Authenticates via Touch ID / macOS login password, verifies and restores an encrypted
-    /// cross-OS `.ncmesh-id` backup, syncs the restored seed into macOS Keychain (in Local Mesh
-    /// mode), and reloads the active mesh engine cleanly.
+    /// cross-OS `.ncmesh-id` backup into `identityId` (defaults to `focusedIdentityId`).
+    ///
+    /// **Single-master-key Keychain invariant:** Only restoring `"default"` syncs the master seed
+    /// into macOS Keychain; importing into a non-default identity slot wraps the imported seed
+    /// under the existing single master key without ever touching Keychain!
     public func importIdentityBackup(
+        identityId: String? = nil,
         armoredBackup: String,
         passphrase: String
     ) async throws -> IdentityBackupImportPayload {
@@ -1813,6 +2159,9 @@ public final class VpnStore {
             throw IdentityBackupError.extensionNotConnected
         }
 
+        let trimmedTarget = identityId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetId = (trimmedTarget?.isEmpty == false) ? trimmedTarget! : focusedIdentityId
+
         isIdentityBackupInFlight = true
         lastIdentityBackupError = nil
         defer { isIdentityBackupInFlight = false }
@@ -1832,49 +2181,37 @@ public final class VpnStore {
             let payload: IdentityBackupImportPayload
             switch engineMode {
             case .liveLocal:
-                let wasRunning = vpnEnabled
-                let stateDir = settings.defaultStateDirectoryURL()
-                // Wait for queued operations and release DurableStore .store.lock cleanly.
                 await waitForPendingOperations()
-                await liveEngine.shutdown()
-
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try VpnFFIBridge.importIdentityBackup(
-                        stateDir: stateDir,
-                        seedDir: nil,
-                        armoredBackup: trimmedBackup,
-                        passphrase: passphrase
-                    )
-                }.value
-
-                if result.ok {
-                    _ = syncLocalKeychainSeed(saveAfterStart: true)
-                    if wasRunning {
-                        try await liveEngine.start()
-                        isLiveEngineAvailable = true
-                        await pollLiveBackendSnapshotAsync(forceShareUri: true)
-                    }
-                    payload = result
-                } else {
-                    if wasRunning {
-                        try? await liveEngine.start()
-                        await pollLiveBackendSnapshotAsync(forceShareUri: false)
-                    }
+                let result = try await liveEngine.importIdentityBackup(
+                    identityId: targetId,
+                    armoredBackup: trimmedBackup,
+                    passphrase: passphrase
+                )
+                guard result.ok else {
                     let message = result.error ?? "Identity backup import failed."
                     lastIdentityBackupError = message
                     throw IdentityBackupError.operationFailed(message)
                 }
+                if targetId == "default" {
+                    // Only the single master ("default") seed ever touches macOS Keychain.
+                    _ = syncLocalKeychainSeed(saveAfterStart: true)
+                }
+                liveShareUriCache = nil
+                await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                payload = result
 
             case .systemExtension:
                 payload = try await tunnelController.importIdentityBackup(
                     armoredBackup: trimmedBackup,
-                    passphrase: passphrase
+                    passphrase: passphrase,
+                    identityId: targetId == "default" ? nil : targetId
                 )
                 guard payload.ok else {
                     let message = payload.error ?? "System Extension rejected identity backup import."
                     lastIdentityBackupError = message
                     throw IdentityBackupError.operationFailed(message)
                 }
+                liveShareUriCache = nil
                 await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
 
             case .preview:
@@ -1882,13 +2219,13 @@ public final class VpnStore {
             }
 
             let shortId = payload.shortId ?? localIdentity.shortId
-            let summary = "Restored identity \(shortId) (\(payload.peerFiles) peer state files)."
+            let summary = "Restored identity '\(targetId)' (\(shortId), \(payload.peerFiles) peer state files)."
             lastIdentityBackupStatus = summary
             lastEngineError = nil
             logEvent(
                 kind: .security,
                 title: "Restored encrypted identity backup",
-                detail: "Loaded identity \(shortId) (\(payload.peerFiles) peer files, \(payload.sameIdentity ? "same identity — monotonic counters preserved" : "switched identity")).",
+                detail: "Loaded identity '\(targetId)' (\(shortId), \(payload.peerFiles) peer files, \(payload.sameIdentity ? "same identity — monotonic counters preserved" : "switched identity")).",
                 tone: .ok
             )
             return payload
@@ -2202,12 +2539,22 @@ public final class VpnStore {
         guard engineMode == .liveLocal else { return }
         let needsShare = forceShareUri || liveShareUriCache == nil || lastLiveShareOptions != shareOptions
         let requestedOptions = shareOptions
+        let requestedIdentity = focusedIdentityId
         do {
             let bundle = try await liveEngine.fetchPollBundle(
+                identityId: requestedIdentity,
                 shareOptions: requestedOptions,
                 includeShareUri: needsShare
             )
             guard engineMode == .liveLocal else { return }
+            if let idsJson = bundle.identitiesJson,
+               let parsedIds = try? VpnSnapshotDecoder.decodeIdentities(idsJson),
+               !parsedIds.identities.isEmpty {
+                identities = parsedIds.identities
+                if !identities.contains(where: { $0.id == focusedIdentityId }) {
+                    focusedIdentityId = "default"
+                }
+            }
             if let share = bundle.shareUri {
                 liveShareUriCache = share
                 lastLiveShareOptions = requestedOptions
@@ -2245,16 +2592,28 @@ public final class VpnStore {
         guard engineMode == .systemExtension else { return }
         let needsShare = forceShareUri || liveShareUriCache == nil || lastLiveShareOptions != shareOptions
         let requestedOptions = shareOptions
+        let extIdentityId = extensionIdentityIdParam
         do {
-            let snapshotJson = try await tunnelController.requestSnapshotJson()
+            let snapshotJson = try await tunnelController.requestSnapshotJson(identityId: extIdentityId)
             guard engineMode == .systemExtension else { return }
             let snapshot = try VpnSnapshotDecoder.decode(snapshotJson)
-            if needsShare, let uri = try? await tunnelController.requestShareUri(options: requestedOptions) {
+            if let idPayload = try? await tunnelController.requestIdentities(),
+               engineMode == .systemExtension,
+               !idPayload.identities.isEmpty {
+                identities = idPayload.identities
+                if !identities.contains(where: { $0.id == focusedIdentityId }) {
+                    focusedIdentityId = "default"
+                }
+            }
+            if needsShare, let uri = try? await tunnelController.requestShareUri(
+                options: requestedOptions,
+                identityId: extIdentityId
+            ) {
                 guard engineMode == .systemExtension else { return }
                 liveShareUriCache = uri
                 lastLiveShareOptions = requestedOptions
             }
-            if let diag = try? await tunnelController.requestDiagnosticsText() {
+            if let diag = try? await tunnelController.requestDiagnosticsText(identityId: extIdentityId) {
                 guard engineMode == .systemExtension else { return }
                 liveDiagnosticsCache = diag
             }
@@ -2281,14 +2640,20 @@ public final class VpnStore {
         let requestedOptions = shareOptions
         switch engineMode {
         case .liveLocal:
-            if let uri = try? await liveEngine.shareUri(options: requestedOptions), engineMode == .liveLocal {
+            let targetIdentity = focusedIdentityId
+            if let uri = try? await liveEngine.shareUri(options: requestedOptions, identityId: targetIdentity),
+               engineMode == .liveLocal {
                 liveShareUriCache = uri
                 lastLiveShareOptions = requestedOptions
                 localIdentity.defaultShareUri = uri
             }
         case .systemExtension:
+            let extIdentityId = extensionIdentityIdParam
             do {
-                let uri = try await tunnelController.requestShareUri(options: requestedOptions)
+                let uri = try await tunnelController.requestShareUri(
+                    options: requestedOptions,
+                    identityId: extIdentityId
+                )
                 guard engineMode == .systemExtension else { return }
                 liveShareUriCache = uri
                 lastLiveShareOptions = requestedOptions
@@ -2404,8 +2769,9 @@ public final class VpnStore {
             || extensionConnectionStatus == .disconnecting
             || extensionConnectionStatus == .reasserting
         )
+        let hubRunning = identities.isEmpty ? mapped.running : identities.contains(where: \.running)
         if !extensionTransitioning {
-            vpnEnabled = mapped.running
+            vpnEnabled = hubRunning
         }
         relayOnly = mapped.relayOnly
         splitDnsEnabled = mapped.splitDnsEnabled
@@ -2567,6 +2933,10 @@ public final class VpnStore {
         case "removePeer": return "Could not unpair peer"
         case "pingPeer": return "Could not ping peer"
         case "notifyWake": return "Wake recovery failed"
+        case "createLocalIdentity": return "Could not create local identity"
+        case "startLocalIdentity": return "Could not start local identity"
+        case "stopLocalIdentity": return "Could not stop local identity"
+        case "deleteLocalIdentity": return "Could not delete local identity"
         default: return "VPN action failed"
         }
     }

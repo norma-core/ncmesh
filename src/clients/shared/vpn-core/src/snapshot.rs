@@ -52,8 +52,28 @@ pub(crate) fn collect_underlay_excluded_ips(state: &EngineState) -> Vec<String> 
     out
 }
 
+/// Hub-level aggregated single-`utun` metadata injected into `snapshot_json`
+/// so `PacketTunnelProvider` receives all active local addresses and unioned
+/// loop-guard exclusions in one snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct HubSnapshotExtras {
+    pub(crate) active_local_ipv6_addrs: Vec<String>,
+    pub(crate) active_local_ipv4_addrs: Vec<String>,
+    pub(crate) union_underlay_excluded_ips: Vec<String>,
+}
+
 /// Builds the full JSON snapshot string for Swift / UI consumption.
 pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnSettings) -> String {
+    snapshot_json_with_hub_extras(st, counters, cfg, None)
+}
+
+/// Builds the full JSON snapshot string with optional hub-level aggregated `utun` metadata.
+pub(crate) fn snapshot_json_with_hub_extras(
+    st: &EngineState,
+    counters: &HotCounters,
+    cfg: &VpnSettings,
+    hub_extras: Option<&HubSnapshotExtras>,
+) -> String {
     let tun = cfg.tunnel();
     let lim = cfg.limits();
     let tmr = cfg.timers();
@@ -101,7 +121,26 @@ pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnS
         None => dns_period,
     };
 
-    let underlay_excluded_ips = collect_underlay_excluded_ips(st);
+    let underlay_excluded_ips = match hub_extras {
+        Some(extras) => extras.union_underlay_excluded_ips.clone(),
+        None => collect_underlay_excluded_ips(st),
+    };
+    let loc_snapshot = st.router.local();
+    let active_local_ipv6_addrs: Vec<String> = match hub_extras {
+        Some(extras) => extras.active_local_ipv6_addrs.clone(),
+        None if st.running => vec![loc_snapshot.overlay_ipv6.to_string()],
+        None => Vec::new(),
+    };
+    let active_local_ipv4_addrs: Vec<String> = match hub_extras {
+        Some(extras) => extras.active_local_ipv4_addrs.clone(),
+        None if st.running
+            && st.cgnat_ipv4_enabled
+            && st.router.address_space().ipv4_prefix.is_some() =>
+        {
+            vec![loc_snapshot.cgnat_ipv4.to_string()]
+        }
+        None => Vec::new(),
+    };
 
     let mut w = JsonWriter::with_capacity(lim.snapshot_json_initial_capacity());
     w.begin_object();
@@ -165,6 +204,30 @@ pub(crate) fn snapshot_json(st: &EngineState, counters: &HotCounters, cfg: &VpnS
     w.key("underlay_excluded_ips");
     w.begin_array();
     for (idx, ip) in underlay_excluded_ips.iter().enumerate() {
+        if idx > 0 {
+            w.comma();
+        }
+        w.str_val(ip);
+    }
+    w.end_array();
+
+    // active_local_ipv6_addrs (single-utun active addresses, "default" first when running)
+    w.comma();
+    w.key("active_local_ipv6_addrs");
+    w.begin_array();
+    for (idx, ip) in active_local_ipv6_addrs.iter().enumerate() {
+        if idx > 0 {
+            w.comma();
+        }
+        w.str_val(ip);
+    }
+    w.end_array();
+
+    // active_local_ipv4_addrs (single-utun active addresses, "default" first when running)
+    w.comma();
+    w.key("active_local_ipv4_addrs");
+    w.begin_array();
+    for (idx, ip) in active_local_ipv4_addrs.iter().enumerate() {
         if idx > 0 {
             w.comma();
         }
