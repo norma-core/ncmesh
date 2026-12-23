@@ -38,10 +38,20 @@ struct PeersView: View {
     private var masterPeersSection: some View {
         VStack(alignment: .leading, spacing: DS.space16) {
             HStack(spacing: DS.space16) {
-                Text("Peers")
-                    .font(DS.Typography.sectionTitle)
-                    .tracking(-0.45)
-                    .foregroundStyle(DS.Colors.primaryText)
+                HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                    Text("Peers")
+                        .font(DS.Typography.sectionTitle)
+                        .tracking(-0.45)
+                        .foregroundStyle(DS.Colors.primaryText)
+
+                    SemanticPill(
+                        text: "Identity: \(store.focusedIdentityId)",
+                        tone: store.focusedIdentityId == "default" ? .neutral : .primary,
+                        isMonospaced: true,
+                        horizontalPadding: 8,
+                        verticalPadding: 3
+                    )
+                }
 
                 Spacer()
 
@@ -247,10 +257,33 @@ struct PeersView: View {
                     StatusDotView(tone: store.dotTone(for: peer), size: 8)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(peer.name)
-                            .font(DS.Typography.bodyRowMedium)
-                            .foregroundStyle(DS.Colors.primaryText)
-                            .lineLimit(1)
+                        HStack(spacing: DS.space8) {
+                            Text(peer.name)
+                                .font(DS.Typography.bodyRowMedium)
+                                .foregroundStyle(DS.Colors.primaryText)
+                                .lineLimit(1)
+
+                            if store.exitNodeId == peer.id {
+                                SemanticPill(
+                                    text: store.systemExitRouteState.owningIdentityId == store.focusedIdentityId
+                                        ? "System Exit"
+                                        : "Exit",
+                                    tone: store.systemExitRouteState.owningIdentityId == store.focusedIdentityId
+                                        ? .ok
+                                        : .warn,
+                                    showDot: true,
+                                    horizontalPadding: 7,
+                                    verticalPadding: 1
+                                )
+                            } else if peer.canExit {
+                                SemanticPill(
+                                    text: "Exit Ready",
+                                    tone: .neutral,
+                                    horizontalPadding: 7,
+                                    verticalPadding: 1
+                                )
+                            }
+                        }
                         Text(peer.shortId)
                             .font(DS.Typography.metaMono)
                             .monospacedDigit()
@@ -453,16 +486,42 @@ struct PeersView: View {
                     HairlineDivider(axis: .vertical, subtle: true)
                         .frame(height: 40)
 
-                    HStack(spacing: DS.space12) {
+                    let isActiveExit = store.exitNodeId == peer.id
+                    let isSystemExitOwner = isActiveExit && store.systemExitRouteState.owningIdentityId == store.focusedIdentityId
+                    HStack(spacing: DS.space8) {
                         VStack(alignment: .leading, spacing: 4) {
-                            EyebrowLabel("Exit Node")
-                            Text(peer.canExit ? "Client 0/0 · needs exit NAT" : "src_ip == peer only")
-                                .font(DS.Typography.uiBodyMedium)
-                                .foregroundStyle(DS.Colors.primaryText)
-                                .lineLimit(1)
+                            EyebrowLabel("Exit Node (\(store.focusedIdentityId))")
+                            Text(
+                                isSystemExitOwner
+                                    ? "Active System Exit (0/0)"
+                                    : (isActiveExit
+                                        ? "Active Exit · check conflict"
+                                        : (peer.canExit ? "Authorized · standby" : "Strict · src_ip == peer"))
+                            )
+                            .font(DS.Typography.uiBodyMedium)
+                            .foregroundStyle(
+                                isSystemExitOwner
+                                    ? DS.Colors.ok
+                                    : (isActiveExit ? DS.Colors.warn : DS.Colors.primaryText)
+                            )
+                            .lineLimit(1)
                         }
 
                         Spacer(minLength: 4)
+
+                        if isActiveExit {
+                            Button("Stop Exit") {
+                                store.setExitNode(nil)
+                            }
+                            .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                            .help("Stop routing internet traffic through \(peer.name)")
+                        } else {
+                            Button("Use as Exit") {
+                                store.activatePeerAsSystemExit(peerId: peer.id)
+                            }
+                            .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                            .help("Authorize \(peer.name) if needed and make '\(store.focusedIdentityId)' → \(peer.name) the Mac's single active exit node")
+                        }
 
                         Button {
                             store.togglePeerExitPermission(peerId: peer.id)
@@ -470,11 +529,12 @@ struct PeersView: View {
                             SemanticPill(
                                 text: peer.canExit ? "Allowed" : "Strict",
                                 tone: peer.canExit ? .ok : .neutral,
-                                horizontalPadding: 12,
-                                verticalPadding: 5
+                                horizontalPadding: 10,
+                                verticalPadding: 4
                             )
                         }
                         .buttonStyle(.plain)
+                        .help(peer.canExit ? "Revoke exit-node permission for \(peer.name)" : "Allow \(peer.name) to act as an exit node")
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, DS.space20)

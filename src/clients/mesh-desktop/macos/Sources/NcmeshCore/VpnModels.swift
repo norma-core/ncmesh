@@ -734,6 +734,9 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     public let generation: UInt64
     public let ephemeral: Bool
     public let running: Bool
+    public let relayOnly: Bool
+    public let exitNodeId: String?
+    public let exitNodeName: String?
     public let nodeId: String
     public let shortId: String
     public let overlayIpv6: String
@@ -750,6 +753,9 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         generation: UInt64 = 0,
         ephemeral: Bool = false,
         running: Bool = false,
+        relayOnly: Bool = false,
+        exitNodeId: String? = nil,
+        exitNodeName: String? = nil,
         nodeId: String,
         shortId: String,
         overlayIpv6: String,
@@ -765,6 +771,9 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         self.generation = generation
         self.ephemeral = ephemeral
         self.running = running
+        self.relayOnly = relayOnly
+        self.exitNodeId = exitNodeId
+        self.exitNodeName = exitNodeName
         self.nodeId = nodeId
         self.shortId = shortId
         self.overlayIpv6 = overlayIpv6
@@ -777,7 +786,7 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, generation, ephemeral, running
+        case id, kind, generation, ephemeral, running, relayOnly, exitNodeId, exitNodeName
         case nodeId, shortId, overlayIpv6, cgnatIpv4
         case peersOnline, peersTotal, rxMbps, txMbps, dnsBindingsCount
     }
@@ -789,6 +798,11 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
         ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        relayOnly = try c.decodeIfPresent(Bool.self, forKey: .relayOnly) ?? false
+        let rawExitId = try c.decodeIfPresent(String.self, forKey: .exitNodeId)
+        exitNodeId = (rawExitId?.isEmpty == false) ? rawExitId : nil
+        let rawExitName = try c.decodeIfPresent(String.self, forKey: .exitNodeName)
+        exitNodeName = (rawExitName?.isEmpty == false) ? rawExitName : nil
         nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
         shortId = try c.decodeIfPresent(String.self, forKey: .shortId) ?? ""
         overlayIpv6 = try c.decodeIfPresent(String.self, forKey: .overlayIpv6) ?? ""
@@ -804,6 +818,18 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         id == "default" || kind == "default"
     }
 
+    public var hasActiveExitNode: Bool {
+        running && !(exitNodeId?.isEmpty ?? true)
+    }
+
+    public var exitDisplayName: String? {
+        guard let id = exitNodeId, !id.isEmpty else { return nil }
+        if let name = exitNodeName, !name.isEmpty {
+            return name.hasSuffix(".mesh") ? name : "\(name).mesh"
+        }
+        return String(id.prefix(8))
+    }
+
     public var kindBadgeLabel: String {
         switch kind.lowercased() {
         case "default":
@@ -812,6 +838,38 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
             return "Imported"
         default:
             return generation > 0 ? "Derived #\(generation)" : "Derived"
+        }
+    }
+}
+
+/// Effective macOS system default-route (`0.0.0.0/0` & `::/0`) exit ownership across all simultaneous identities.
+public enum SystemExitRouteState: Equatable, Sendable {
+    /// No active identity has an exit node; only mesh overlay traffic enters `utun`.
+    case none
+    /// Exactly one active identity carries the Mac's default route.
+    case active(identityId: String, peerId: String, peerName: String)
+    /// `default` carries unbound OS default traffic; sibling identities only route sockets explicitly bound to their overlay IP.
+    case defaultPrecedence(defaultPeerId: String, defaultPeerName: String, otherIdentityIds: [String])
+    /// Multiple non-default active identities have exit nodes enabled; `MultiIdentityHub` drops ambiguous unbound default packets.
+    case ambiguous(identityIds: [String])
+
+    public var owningIdentityId: String? {
+        switch self {
+        case .active(let identityId, _, _):
+            return identityId
+        case .defaultPrecedence:
+            return "default"
+        case .none, .ambiguous:
+            return nil
+        }
+    }
+
+    public var isConflictOrOverlap: Bool {
+        switch self {
+        case .defaultPrecedence, .ambiguous:
+            return true
+        case .none, .active:
+            return false
         }
     }
 }

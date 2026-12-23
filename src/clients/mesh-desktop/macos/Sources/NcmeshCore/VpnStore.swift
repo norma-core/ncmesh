@@ -152,6 +152,7 @@ public final class VpnStore {
     public var localIdentity: LocalIdentity
     public var identities: [LocalIdentitySummary] = []
     public var focusedIdentityId: String = "default"
+    public var isNewIdentitySheetPresented: Bool = false
     public var posture: TunnelPosture
     public var capacity: RelayCapacityMetrics
     public var onboarding: ExtensionOnboardingState
@@ -337,6 +338,54 @@ public final class VpnStore {
         identities.first(where: { $0.id == focusedIdentityId }) ?? identities.first
     }
 
+    /// Computes effective system default-route (`0.0.0.0/0` & `::/0`) exit ownership across all running identities,
+    /// mirroring `MultiIdentityHub::inject_outbound_packet` precedence rules.
+    public var systemExitRouteState: SystemExitRouteState {
+        // Synthesize up-to-date exit state by combining hub summaries with the focused identity's live `exitNodeId`.
+        var activeExits: [(identityId: String, peerId: String, peerName: String)] = []
+        if identities.isEmpty {
+            if vpnEnabled, let exit = exitNodeId, !exit.isEmpty {
+                let label = resolvePeer(exit)?.name ?? String(exit.prefix(8))
+                activeExits.append((focusedIdentityId, exit, label))
+            }
+        } else {
+            for item in identities where item.running {
+                if item.id == focusedIdentityId {
+                    if let exit = exitNodeId, !exit.isEmpty {
+                        let label = resolvePeer(exit)?.name ?? item.exitDisplayName ?? String(exit.prefix(8))
+                        activeExits.append((item.id, exit, label))
+                    }
+                } else if let exit = item.exitNodeId, !exit.isEmpty {
+                    let label = item.exitDisplayName ?? String(exit.prefix(8))
+                    activeExits.append((item.id, exit, label))
+                }
+            }
+        }
+
+        switch activeExits.count {
+        case 0:
+            return .none
+        case 1:
+            let only = activeExits[0]
+            return .active(identityId: only.identityId, peerId: only.peerId, peerName: only.peerName)
+        default:
+            if let def = activeExits.first(where: { $0.identityId == "default" }) {
+                let others = activeExits.filter { $0.identityId != "default" }.map(\.identityId)
+                return .defaultPrecedence(
+                    defaultPeerId: def.peerId,
+                    defaultPeerName: def.peerName,
+                    otherIdentityIds: others
+                )
+            }
+            return .ambiguous(identityIds: activeExits.map(\.identityId))
+        }
+    }
+
+    /// Opens the New Identity sheet from any surface (Menu Bar, Toolbar, Sidebar, or Identities view).
+    public func presentNewIdentitySheet() {
+        isNewIdentitySheetPresented = true
+    }
+
     private var extensionIdentityIdParam: String? {
         focusedIdentityId == "default" ? nil : focusedIdentityId
     }
@@ -377,11 +426,18 @@ public final class VpnStore {
     }
 
     public var menuBarModeLabel: String {
-        if let exit = exitNodeId, !exit.isEmpty {
-            let label = resolvePeer(exit)?.displayLabel ?? exit
-            return "Exit: \(label)"
+        switch systemExitRouteState {
+        case .active(let identityId, _, let peerName):
+            let shortPeer = peerName.replacingOccurrences(of: ".mesh", with: "")
+            return identityId == "default" ? "Exit: \(shortPeer)" : "Exit (\(identityId)): \(shortPeer)"
+        case .defaultPrecedence(_, let peerName, _):
+            let shortPeer = peerName.replacingOccurrences(of: ".mesh", with: "")
+            return "Exit (default): \(shortPeer)"
+        case .ambiguous:
+            return "Exit Conflict"
+        case .none:
+            return relayOnly ? "Relay-Only" : "Mesh"
         }
-        return relayOnly ? "Relay-Only" : "Mesh"
     }
 
     public var localListenPort: String? {
@@ -481,11 +537,22 @@ public final class VpnStore {
     }
 
     public var exitNodeHint: String {
-        if let exit = exitNodeId, !exit.isEmpty {
-            let exitName = resolvePeer(exit)?.name ?? "\(exit).mesh"
-            return "Full tunnel · 0/0 via \(exitName)"
+        switch systemExitRouteState {
+        case .active(let identityId, _, let peerName):
+            if identityId == focusedIdentityId {
+                return "System 0/0 via '\(identityId)' → \(peerName)"
+            }
+            return "Active on '\(identityId)' → \(peerName)"
+        case .defaultPrecedence(_, let defaultPeerName, let others):
+            return "'default' → \(defaultPeerName) wins 0/0 (\(others.joined(separator: ", ")) also set)"
+        case .ambiguous(let ids):
+            return "Conflict: \(ids.joined(separator: " & ")) both set exit"
+        case .none:
+            if eligibleExitPeers.isEmpty {
+                return "For '\(focusedIdentityId)' · allow a peer as Exit first"
+            }
+            return "For '\(focusedIdentityId)' · overlay only (\(posture.overlayIpv6PrefixCidr))"
         }
-        return "Overlay only (\(posture.overlayIpv6PrefixCidr))"
     }
 
     public var onlinePeers: [PeerItem] {
@@ -1148,6 +1215,139 @@ public final class VpnStore {
                 rollback: { [weak self] in self?.exitNodeId = previous }
             ) { controller in
                 try await controller.setExitNode(target, identityId: targetIdentity)
+            }
+        }
+    }
+
+    /// Authorizes `peerId` as an exit node if needed, clears any competing exit nodes on sibling active identities
+    /// so macOS has a single unambiguous default route, and activates `peerId` on the focused identity.
+    public func activatePeerAsSystemExit(peerId: String) {
+        let targetIdentity = focusedIdentityId
+        let peer = resolvePeer(peerId)
+        let targetHex = peer?.nodeIdHex ?? peerId
+        let needsAllow = !(peer?.canExit ?? false)
+        let siblingExitIds = identities
+            .filter { $0.id != targetIdentity && $0.hasActiveExitNode }
+            .map(\.id)
+
+        let previousExit = exitNodeId
+        let previousPeers = peers
+        if needsAllow, let idx = peers.firstIndex(where: { $0.id == peerId }) {
+            peers[idx].canExit = true
+        }
+        exitNodeId = peerId
+
+        switch engineMode {
+        case .preview:
+            let name = peer?.name ?? "\(peerId).mesh"
+            logEvent(
+                kind: .route,
+                title: "System exit: \(targetIdentity) → \(name)",
+                detail: "Authorized peer and routed default traffic (0.0.0.0/0, ::/0) via '\(targetIdentity)'.",
+                tone: .primary
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "activatePeerAsSystemExit",
+                rollback: { [weak self] in
+                    self?.exitNodeId = previousExit
+                    self?.peers = previousPeers
+                }
+            ) { engine in
+                for siblingId in siblingExitIds {
+                    try await engine.setExitNode(nil, identityId: siblingId)
+                }
+                if needsAllow {
+                    try await engine.setPeerExitAllowed(peerNodeIdHex: targetHex, allowed: true, identityId: targetIdentity)
+                }
+                try await engine.setExitNode(targetHex, identityId: targetIdentity)
+            }
+
+        case .systemExtension:
+            let extIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(
+                op: "activatePeerAsSystemExit",
+                rollback: { [weak self] in
+                    self?.exitNodeId = previousExit
+                    self?.peers = previousPeers
+                }
+            ) { controller in
+                for siblingId in siblingExitIds {
+                    let sibParam: String? = (siblingId == "default") ? nil : siblingId
+                    try await controller.setExitNode(nil, identityId: sibParam)
+                }
+                if needsAllow {
+                    try await controller.setPeerExitAllowed(peerId: targetHex, allowed: true, identityId: extIdentity)
+                }
+                try await controller.setExitNode(targetHex, identityId: extIdentity)
+            }
+        }
+    }
+
+    /// Clears active exit nodes across all running identities, returning macOS to mesh-only overlay routing.
+    public func clearAllSystemExits() {
+        let activeExitIdentities = identities.filter(\.hasActiveExitNode).map(\.id)
+        let idsToClear = Set(activeExitIdentities + (exitNodeId != nil ? [focusedIdentityId] : []))
+        guard !idsToClear.isEmpty else { return }
+
+        let previousExit = exitNodeId
+        exitNodeId = nil
+
+        switch engineMode {
+        case .preview:
+            logEvent(
+                kind: .route,
+                title: "All exit nodes cleared",
+                detail: "Returned to mesh-only overlay (\(posture.overlayIpv6PrefixCidr)).",
+                tone: .ok
+            )
+
+        case .liveLocal:
+            enqueueLiveMutation(
+                op: "clearAllSystemExits",
+                rollback: { [weak self] in self?.exitNodeId = previousExit }
+            ) { engine in
+                for id in idsToClear.sorted() {
+                    try await engine.setExitNode(nil, identityId: id)
+                }
+            }
+
+        case .systemExtension:
+            enqueueExtensionMutation(
+                op: "clearAllSystemExits",
+                rollback: { [weak self] in self?.exitNodeId = previousExit }
+            ) { controller in
+                for id in idsToClear.sorted() {
+                    let param: String? = (id == "default") ? nil : id
+                    try await controller.setExitNode(nil, identityId: param)
+                }
+            }
+        }
+    }
+
+    /// Clears exit nodes on every sibling identity while preserving `identityId`'s active exit node.
+    public func keepExclusiveExitOnIdentity(_ identityId: String) {
+        let siblingsToClear = identities
+            .filter { $0.id != identityId && $0.hasActiveExitNode }
+            .map(\.id)
+        guard !siblingsToClear.isEmpty else { return }
+
+        switch engineMode {
+        case .preview:
+            break
+        case .liveLocal:
+            enqueueLiveMutation(op: "keepExclusiveExitOnIdentity") { engine in
+                for id in siblingsToClear {
+                    try await engine.setExitNode(nil, identityId: id)
+                }
+            }
+        case .systemExtension:
+            enqueueExtensionMutation(op: "keepExclusiveExitOnIdentity") { controller in
+                for id in siblingsToClear {
+                    let param: String? = (id == "default") ? nil : id
+                    try await controller.setExitNode(nil, identityId: param)
+                }
             }
         }
     }
@@ -3056,6 +3256,9 @@ public final class VpnStore {
                             "generation": item.generation,
                             "ephemeral": item.ephemeral,
                             "running": item.running,
+                            "relay_only": item.relayOnly,
+                            "exit_node_id": item.exitNodeId ?? "",
+                            "exit_node_name": item.exitNodeName ?? "",
                             "node_id": item.nodeId,
                             "short_id": item.shortId,
                             "overlay_ipv6": item.overlayIpv6,

@@ -368,6 +368,9 @@ pub struct LocalIdentitySnapshot {
     pub generation: u64,
     pub ephemeral: bool,
     pub running: bool,
+    pub relay_only: bool,
+    pub exit_node_id: Option<String>,
+    pub exit_node_name: Option<String>,
     pub node_id: String,
     pub short_id: String,
     pub overlay_ipv6: String,
@@ -404,6 +407,9 @@ impl HubIdentitiesSnapshot {
             w.field_u64("generation", item.generation, false);
             w.field_bool("ephemeral", item.ephemeral, false);
             w.field_bool("running", item.running, false);
+            w.field_bool("relay_only", item.relay_only, false);
+            w.field_opt_str("exit_node_id", item.exit_node_id.as_deref(), false);
+            w.field_opt_str("exit_node_name", item.exit_node_name.as_deref(), false);
             w.field_str("node_id", &item.node_id, false);
             w.field_str("short_id", &item.short_id, false);
             w.field_str("overlay_ipv6", &item.overlay_ipv6, false);
@@ -1390,6 +1396,9 @@ impl MultiIdentityHub {
                     generation: rec.kind.generation(),
                     ephemeral: rec.ephemeral,
                     running: m.running,
+                    relay_only: m.relay_only,
+                    exit_node_id: m.exit_node_id,
+                    exit_node_name: m.exit_node_name,
                     node_id: m.local.node_id.to_string(),
                     short_id: m.local.short_id,
                     overlay_ipv6: v6_str,
@@ -1414,6 +1423,9 @@ impl MultiIdentityHub {
                     generation: rec.kind.generation(),
                     ephemeral: rec.ephemeral,
                     running: false,
+                    relay_only: false,
+                    exit_node_id: None,
+                    exit_node_name: None,
                     node_id: rec.node_id.to_string(),
                     short_id: rec.short_id.clone(),
                     overlay_ipv6: local.overlay_ipv6.to_string(),

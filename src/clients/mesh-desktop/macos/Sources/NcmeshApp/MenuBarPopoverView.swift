@@ -182,25 +182,74 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            if store.runningIdentitiesCount > 1 {
-                HStack(spacing: DS.space8) {
-                    SemanticPill(
-                        text: "\(store.runningIdentitiesCount) identities active",
-                        tone: .ok,
-                        showDot: true,
-                        horizontalPadding: 8,
-                        verticalPadding: 2
-                    )
+            HStack(spacing: DS.space8) {
+                Menu {
+                    Section("Focused Identity") {
+                        if store.identities.isEmpty {
+                            Button("default") {
+                                store.selectFocusedIdentity("default")
+                            }
+                        } else {
+                            ForEach(store.identities) { identity in
+                                let isFocused = store.focusedIdentityId == identity.id
+                                let exitTag = identity.hasActiveExitNode
+                                    ? " · Exit: \(identity.exitDisplayName ?? "active")"
+                                    : ""
+                                Button {
+                                    store.selectFocusedIdentity(identity.id)
+                                } label: {
+                                    HStack {
+                                        Text("\(identity.id)\(identity.running ? "" : " (Stopped)")\(exitTag)")
+                                        if isFocused {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
-                    Spacer(minLength: DS.space4)
+                    Divider()
 
-                    Button("Identities") {
+                    Button("+ New Identity…") {
+                        openNewIdentitySheet()
+                    }
+
+                    Button("Manage Identities…") {
                         openDashboard(tab: .identities)
                     }
-                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                } label: {
+                    HStack(spacing: 5) {
+                        StatusDotView(tone: .ok, size: 6)
+                        Text("\(store.focusedIdentityId) (\(max(1, store.runningIdentitiesCount)) active)")
+                            .font(DS.Typography.metaMono)
+                            .foregroundStyle(DS.Colors.primaryText)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DS.Colors.secondaryText)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous)
+                            .fill(DS.Colors.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DS.radiusSmall, style: .continuous)
+                            .strokeBorder(DS.Colors.border, lineWidth: 1)
+                    )
                 }
-                .padding(.top, 2)
+                .menuStyle(.borderlessButton)
+
+                Spacer(minLength: DS.space4)
+
+                Button("+ Identity") {
+                    openNewIdentitySheet()
+                }
+                .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                .help("Create a new simultaneous local identity")
             }
+            .padding(.top, 2)
         }
         .padding(.horizontal, DS.space20)
         .padding(.vertical, DS.space16)
@@ -257,9 +306,10 @@ struct MenuBarPopoverView: View {
                     Text("Relay-Only Mode")
                         .font(DS.Typography.uiBodyMedium)
                         .foregroundStyle(DS.Colors.primaryText)
-                    Text("Hide local IP; no direct probes")
+                    Text("For '\(store.focusedIdentityId)' · hide local IP")
                         .font(DS.Typography.meta)
                         .foregroundStyle(DS.Colors.secondaryText)
+                        .lineLimit(1)
                 }
 
                 Spacer(minLength: DS.space8)
@@ -272,28 +322,66 @@ struct MenuBarPopoverView: View {
 
             HStack(alignment: .center, spacing: DS.space12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Exit Node")
-                        .font(DS.Typography.uiBodyMedium)
-                        .foregroundStyle(DS.Colors.primaryText)
+                    HStack(spacing: 6) {
+                        Text("Exit Node")
+                            .font(DS.Typography.uiBodyMedium)
+                            .foregroundStyle(DS.Colors.primaryText)
+
+                        if case .ambiguous = store.systemExitRouteState {
+                            SemanticPill(
+                                text: "Conflict",
+                                tone: .error,
+                                horizontalPadding: 6,
+                                verticalPadding: 1
+                            )
+                        } else if let owner = store.systemExitRouteState.owningIdentityId,
+                                  owner != store.focusedIdentityId {
+                            SemanticPill(
+                                text: "via \(owner)",
+                                tone: .ok,
+                                horizontalPadding: 6,
+                                verticalPadding: 1
+                            )
+                        }
+                    }
+
                     Text(store.exitNodeHint)
                         .font(DS.Typography.meta)
-                        .foregroundStyle(DS.Colors.secondaryText)
+                        .foregroundStyle(
+                            store.systemExitRouteState.isConflictOrOverlap
+                                ? DS.Colors.warn
+                                : DS.Colors.secondaryText
+                        )
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
 
                 Spacer(minLength: DS.space8)
 
-                Picker("Exit Node", selection: safeExitNodeSelection) {
-                    Text("Off").tag("")
-                    ForEach(store.eligibleExitPeers) { peer in
-                        Text(exitPickerLabel(for: peer))
-                            .tag(peer.id)
+                if case .ambiguous = store.systemExitRouteState {
+                    Button("Resolve") {
+                        openDashboard(tab: .identities)
                     }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                } else if let owner = store.systemExitRouteState.owningIdentityId,
+                          owner != store.focusedIdentityId {
+                    Button("Off") {
+                        store.clearAllSystemExits()
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                    .help("Turn off active system exit on '\(owner)'")
+                } else {
+                    Picker("Exit Node", selection: safeExitNodeSelection) {
+                        Text("Off").tag("")
+                        ForEach(store.eligibleExitPeers) { peer in
+                            Text(exitPickerLabel(for: peer))
+                                .tag(peer.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 156, alignment: .trailing)
                 }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(maxWidth: 156, alignment: .trailing)
             }
         }
         .padding(.horizontal, DS.space20)
@@ -481,7 +569,13 @@ struct MenuBarPopoverView: View {
                 }
                 return current
             },
-            set: { store.exitNodeSelection = $0 }
+            set: { newValue in
+                if newValue.isEmpty {
+                    store.setExitNode(nil)
+                } else {
+                    store.activatePeerAsSystemExit(peerId: newValue)
+                }
+            }
         )
     }
 
@@ -491,6 +585,15 @@ struct MenuBarPopoverView: View {
 
     private func openDashboard(tab: MainTab) {
         store.selectedTab = tab
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: "dashboard")
+        NSApp.activate(ignoringOtherApps: true)
+        dismiss()
+    }
+
+    private func openNewIdentitySheet() {
+        store.selectedTab = .identities
+        store.presentNewIdentitySheet()
         NSApp.setActivationPolicy(.regular)
         openWindow(id: "dashboard")
         NSApp.activate(ignoringOtherApps: true)

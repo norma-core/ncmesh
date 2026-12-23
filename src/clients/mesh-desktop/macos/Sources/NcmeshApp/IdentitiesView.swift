@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 struct IdentitiesView: View {
     @Bindable var store: VpnStore
 
-    @State private var isNewIdentitySheetPresented = false
     @State private var identityToDelete: LocalIdentitySummary? = nil
 
     // Import into Identity backup sheet state
@@ -52,19 +51,6 @@ struct IdentitiesView: View {
         .onChange(of: store.focusedIdentityId) { _, _ in
             syncSelectedDnsPeer()
         }
-        .sheet(isPresented: $isNewIdentitySheetPresented) {
-            NewIdentitySheet(
-                existingIds: Set(store.identities.map(\.id)),
-                maxNameLength: min(32, store.settings.maxNodeNameLength()),
-                onCreate: { name, ephemeral, autoStart in
-                    store.createLocalIdentity(name: name, ephemeral: ephemeral, autoStart: autoStart)
-                    isNewIdentitySheetPresented = false
-                },
-                onCancel: {
-                    isNewIdentitySheetPresented = false
-                }
-            )
-        }
         .sheet(isPresented: $isImportSheetPresented) {
             importIntoIdentitySheet
         }
@@ -109,6 +95,8 @@ struct IdentitiesView: View {
                     identitiesHeaderActions
                 }
             }
+
+            systemExitOwnershipBanner
 
             if store.identities.isEmpty {
                 emptyIdentitiesCard
@@ -177,12 +165,95 @@ struct IdentitiesView: View {
             .help("Import an encrypted .ncmesh-id backup into an existing or new local identity slot")
 
             Button("+ New Identity") {
-                isNewIdentitySheetPresented = true
+                store.presentNewIdentitySheet()
             }
             .buttonStyle(PrimaryActionButtonStyle())
             .help("Derive a new local identity from your single master key")
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var systemExitOwnershipBanner: some View {
+        let state = store.systemExitRouteState
+        let tone: SemanticTone
+        let headline: String
+        let detail: String
+
+        switch state {
+        case .none:
+            tone = .neutral
+            headline = "System Exit Route (0.0.0.0/0, ::/0): Off"
+            detail = "Mesh overlay only — internet traffic uses your Mac's normal gateway. Authorize a peer in Peers & Paths to route default internet traffic through any active identity."
+        case .active(let identityId, _, let peerName):
+            tone = .ok
+            headline = "System Exit Route: '\(identityId)' → \(peerName)"
+            detail = "All unbound macOS internet traffic (0.0.0.0/0 & ::/0) is routed through identity '\(identityId)' via \(peerName)."
+        case .defaultPrecedence(_, let defaultPeerName, let others):
+            tone = .warn
+            headline = "System Exit Precedence: 'default' → \(defaultPeerName) wins unbound traffic"
+            detail = "Sibling \(others.count == 1 ? "identity" : "identities") (\(others.joined(separator: ", "))) also configured an exit node; those exits only carry sockets explicitly bound to their overlay IP."
+        case .ambiguous(let ids):
+            tone = .error
+            headline = "System Exit Conflict: \(ids.joined(separator: " & ")) both have an exit node"
+            detail = "Multiple non-default identities claim the Mac's default route, so unbound internet packets are dropped until only one active identity owns the system exit."
+        }
+
+        return HStack(alignment: .center, spacing: DS.space12) {
+            StatusDotView(tone: tone, isPulsing: tone == .ok, size: 8)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headline)
+                    .font(DS.Typography.uiBodySemibold)
+                    .foregroundStyle(DS.Colors.primaryText)
+                Text(detail)
+                    .font(DS.Typography.meta)
+                    .foregroundStyle(DS.Colors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: DS.space8)
+
+            switch state {
+            case .none:
+                Button("Configure in Peers") {
+                    store.selectedTab = .peers
+                }
+                .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            case .active(let identityId, _, _):
+                if identityId != store.focusedIdentityId {
+                    Button("Inspect '\(identityId)'") {
+                        store.selectFocusedIdentity(identityId)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle(compact: true))
+                }
+                Button("Turn Off Exit") {
+                    store.clearAllSystemExits()
+                }
+                .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            case .defaultPrecedence, .ambiguous:
+                if store.exitNodeId != nil {
+                    Button("Use Only '\(store.focusedIdentityId)'") {
+                        store.keepExclusiveExitOnIdentity(store.focusedIdentityId)
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle(compact: true))
+                }
+                Button("Clear All Exits") {
+                    store.clearAllSystemExits()
+                }
+                .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            }
+        }
+        .padding(.horizontal, DS.space16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous)
+                .fill(tone == .neutral ? DS.Colors.background.opacity(0.45) : tone.pillFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous)
+                .strokeBorder(tone == .neutral ? DS.Colors.border : tone.color.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private var emptyIdentitiesCard: some View {
@@ -281,8 +352,37 @@ struct IdentitiesView: View {
                                 if isFocused {
                                     SemanticPill(
                                         text: "Focused",
-                                        tone: .ok,
+                                        tone: .primary,
                                         showDot: true,
+                                        horizontalPadding: 8,
+                                        verticalPadding: 2
+                                    )
+                                }
+
+                                let exitState = store.systemExitRouteState
+                                let rowExitName: String? = {
+                                    if isFocused, let exitId = store.exitNodeId, !exitId.isEmpty {
+                                        let peerName = store.peers.first(where: { $0.id == exitId || $0.nodeIdHex == exitId })?.name
+                                        return peerName ?? identity.exitDisplayName ?? String(exitId.prefix(8))
+                                    }
+                                    return identity.hasActiveExitNode ? identity.exitDisplayName : nil
+                                }()
+                                if let exitName = rowExitName, identity.running {
+                                    let isSystemOwner = exitState.owningIdentityId == identity.id
+                                    SemanticPill(
+                                        text: isSystemOwner ? "System Exit: \(exitName)" : "Exit: \(exitName)",
+                                        tone: isSystemOwner ? .ok : .warn,
+                                        showDot: true,
+                                        horizontalPadding: 8,
+                                        verticalPadding: 2
+                                    )
+                                }
+
+                                let rowRelayOnly = isFocused ? store.relayOnly : identity.relayOnly
+                                if rowRelayOnly && identity.running {
+                                    SemanticPill(
+                                        text: "Relay-Only",
+                                        tone: .warn,
                                         horizontalPadding: 8,
                                         verticalPadding: 2
                                     )
@@ -939,7 +1039,7 @@ struct IdentitiesView: View {
     }
 
     /// Matches Rust `validate_identity_id`: `[a-z0-9_-]`, starting and ending with `[a-z0-9]`.
-    fileprivate static func isValidIdentityName(_ value: String) -> Bool {
+    static func isValidIdentityName(_ value: String) -> Bool {
         let scalars = Array(value.unicodeScalars)
         guard let first = scalars.first, let last = scalars.last else { return false }
         guard isAsciiLowerAlphaNum(first), isAsciiLowerAlphaNum(last) else { return false }
@@ -964,7 +1064,7 @@ struct IdentitiesView: View {
 
 // MARK: - New Identity Sheet
 
-private struct NewIdentitySheet: View {
+struct NewIdentitySheet: View {
     let existingIds: Set<String>
     let maxNameLength: Int
     let onCreate: (String, Bool, Bool) -> Void

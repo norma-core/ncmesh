@@ -466,9 +466,12 @@ struct RunningSession {
 #[derive(Debug, Clone)]
 pub(crate) struct HubIdentityMetrics {
     pub(crate) running: bool,
+    pub(crate) relay_only: bool,
     pub(crate) cgnat_ipv4_enabled: bool,
     pub(crate) split_dns_enabled: bool,
     pub(crate) exit_server: bool,
+    pub(crate) exit_node_id: Option<String>,
+    pub(crate) exit_node_name: Option<String>,
     pub(crate) local: LocalIdentity,
     pub(crate) peers_online: u64,
     pub(crate) peers_total: u64,
@@ -2137,11 +2140,17 @@ impl VpnEngine {
         let peers_online = st.router.peers_ordered().filter(|p| p.connected).count() as u64;
         let peers_total = st.router.peer_count() as u64;
         let dns_bindings_count = st.router.dns_binding_count() as u64;
+        let active_exit = st.router.active_exit_node();
+        let exit_node_id = active_exit.map(|id| id.to_string());
+        let exit_node_name = active_exit.and_then(|id| st.router.peer(&id).map(|p| p.name.clone()));
         Some(HubIdentityMetrics {
             running: st.running,
+            relay_only: st.relay_only,
             cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
             split_dns_enabled: st.split_dns_enabled,
             exit_server: st.router.exit_server(),
+            exit_node_id,
+            exit_node_name,
             local: st.router.local().clone(),
             peers_online,
             peers_total,

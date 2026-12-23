@@ -699,7 +699,7 @@ struct LiveEngineActorAndSnapshotMapperTests {
         #expect(store.posture.dnsServersSummary == "fd6e::53 · 198.18.0.53")
         #expect(store.posture.overlayIpv6ShiftReason == "Shifted from fd00::/16 (overlaps en0: fd00::1/64)")
         #expect(store.posture.cgnatIpv4ShiftReason == "Shifted from 100.64.0.0/10 (overlaps utun4: 100.64.0.6/32)")
-        #expect(store.exitNodeHint == "Overlay only (fd6e::/16)")
+        #expect(store.exitNodeHint == "For 'default' · overlay only (fd6e::/16)")
 
         // Unavailable IPv4 overlay switches DNS summary cleanly to IPv6-only.
         backend.snapshotJsonValue = makeStubSnapshotJson(
@@ -3597,5 +3597,103 @@ struct SysxHardeningTests {
 
         await store.shutdownAsync()
         #expect(!store.localMcpEnabled)
+    }
+
+    @Test("SystemExitRouteState accurately tracks none, single owner, default precedence, and multi-identity conflicts")
+    @MainActor
+    func systemExitRouteStateAndPerIdentitySummaryDecoding() async throws {
+        let json = """
+        {
+          "identities": [
+            {
+              "id": "default",
+              "kind": "default",
+              "generation": 0,
+              "ephemeral": false,
+              "running": true,
+              "relay_only": true,
+              "exit_node_id": null,
+              "exit_node_name": null,
+              "node_id": "\(String(repeating: "11", count: 48))",
+              "short_id": "11111111",
+              "overlay_ipv6": "fd00::1",
+              "cgnat_ipv4": "100.64.0.1"
+            },
+            {
+              "id": "work",
+              "kind": "derived",
+              "generation": 1,
+              "ephemeral": false,
+              "running": true,
+              "relay_only": false,
+              "exit_node_id": "\(String(repeating: "22", count: 48))",
+              "exit_node_name": "eu-exit",
+              "node_id": "\(String(repeating: "33", count: 48))",
+              "short_id": "33333333",
+              "overlay_ipv6": "fd00::2",
+              "cgnat_ipv4": "100.64.0.2"
+            }
+          ],
+          "active_local_ipv6_addrs": ["fd00::1", "fd00::2"],
+          "active_local_ipv4_addrs": ["100.64.0.1", "100.64.0.2"],
+          "all_underlay_excluded_ips": []
+        }
+        """
+        let payload = try VpnSnapshotDecoder.decodeIdentities(json)
+        #expect(payload.identities.count == 2)
+        #expect(payload.identities[0].relayOnly == true)
+        #expect(payload.identities[0].exitNodeId == nil)
+        #expect(payload.identities[1].hasActiveExitNode == true)
+        #expect(payload.identities[1].exitDisplayName == "eu-exit.mesh")
+
+        let store = VpnStore(
+            settings: .standard,
+            initialMode: .preview,
+            autoStartHeartbeat: false,
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        store.identities = payload.identities
+        store.focusedIdentityId = "default"
+        store.exitNodeId = nil
+
+        // Single non-default identity ("work") owns the system default route.
+        #expect(store.systemExitRouteState == .active(
+            identityId: "work",
+            peerId: String(repeating: "22", count: 48),
+            peerName: "eu-exit.mesh"
+        ))
+        #expect(store.systemExitRouteState.owningIdentityId == "work")
+
+        // If "default" also sets an exit, default takes precedence for unbound OS traffic.
+        let defPeerId = store.peers.first?.id ?? "def-exit"
+        store.exitNodeId = defPeerId
+        if case .defaultPrecedence(_, _, let others) = store.systemExitRouteState {
+            #expect(others == ["work"])
+        } else {
+            Issue.record("Expected .defaultPrecedence, got \(store.systemExitRouteState)")
+        }
+
+        // Two non-default active identities with exits -> .ambiguous conflict.
+        store.exitNodeId = nil
+        store.identities.append(
+            LocalIdentitySummary(
+                id: "lab",
+                kind: "derived",
+                generation: 2,
+                ephemeral: true,
+                running: true,
+                exitNodeId: String(repeating: "44", count: 48),
+                exitNodeName: "us-exit",
+                nodeId: String(repeating: "55", count: 48),
+                shortId: "55555555",
+                overlayIpv6: "fd00::3",
+                cgnatIpv4: "100.64.0.3"
+            )
+        )
+        #expect(store.systemExitRouteState == .ambiguous(identityIds: ["work", "lab"]))
+        #expect(store.systemExitRouteState.owningIdentityId == nil)
+
+        await store.shutdownAsync()
     }
 }
