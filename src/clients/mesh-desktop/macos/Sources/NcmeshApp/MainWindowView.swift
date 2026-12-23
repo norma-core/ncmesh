@@ -335,6 +335,7 @@ struct MainWindowView: View {
             )
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .help("Switch which simultaneous identity is shown in Peers, Relays, Pair & Share, and DNS — or create a new identity")
     }
 
@@ -430,6 +431,7 @@ struct MainWindowView: View {
             )
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
     }
 
     private var modeMenuTitle: String {

@@ -291,7 +291,7 @@ struct IdentitiesView: View {
             EyebrowLabel("Active")
                 .frame(width: 52, alignment: .center)
             EyebrowLabel("Actions")
-                .frame(width: 112, alignment: .trailing)
+                .frame(width: 128, alignment: .trailing)
         }
         .padding(.horizontal, DS.space16)
         .padding(.vertical, DS.space12)
@@ -485,6 +485,8 @@ struct IdentitiesView: View {
                 Button(isFocused ? "Focused" : "Inspect") {
                     store.selectFocusedIdentity(identity.id)
                 }
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .buttonStyle(SecondaryActionButtonStyle(compact: true))
                 .disabled(isFocused)
                 .help("Focus Peers, Relays, Pair & Share, DNS, and Live Events on '\(identity.id)'")
@@ -515,7 +517,7 @@ struct IdentitiesView: View {
                         : "Delete identity '\(identity.id)'"
                 )
             }
-            .frame(width: 112, alignment: .trailing)
+            .frame(width: 128, alignment: .trailing)
         }
         .padding(.horizontal, DS.space16)
         .padding(.vertical, 13)

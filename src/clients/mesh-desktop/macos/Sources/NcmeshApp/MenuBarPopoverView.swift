@@ -240,6 +240,7 @@ struct MenuBarPopoverView: View {
                     )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
 
                 Spacer(minLength: DS.space4)
 
