@@ -30,6 +30,7 @@ struct TunnelSecurityView: View {
             headerSection
             specColumnsSection
             identityBackupSection
+            localAgentMcpSection
             diagnosticsSection
         }
         .sheet(item: $activeBackupSheet) { mode in
@@ -429,6 +430,86 @@ struct TunnelSecurityView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Local Agent MCP Endpoint
+
+    private var localAgentMcpSection: some View {
+        VStack(alignment: .leading, spacing: DS.space12) {
+            HairlineDivider(subtle: true)
+                .padding(.bottom, DS.space4)
+
+            HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    EyebrowLabel("Local Agent MCP Endpoint")
+                    Text("Loopback 127.0.0.1 Streamable HTTP MCP server · Host-pinned · browser Origin rejected · live access to identities, pairing, relays, and *.mesh DNS.")
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: DS.space12)
+
+                Toggle("Enable Local MCP", isOn: localMcpBinding)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+
+            HStack(spacing: DS.space12) {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: store.localMcpEnabled ? .ok : .neutral, size: 7)
+                    Text(store.localMcpMaskedEndpoint.map { "http://\($0)" } ?? "Disabled")
+                        .font(DS.Typography.uiMono)
+                        .monospacedDigit()
+                        .foregroundStyle(store.localMcpEnabled ? DS.Colors.primaryText : DS.Colors.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, DS.space12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous)
+                        .fill(DS.Colors.inputBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DS.radiusControl, style: .continuous)
+                        .strokeBorder(DS.Colors.border, lineWidth: 1)
+                )
+
+                if let url = store.localMcpEndpointURL, store.localMcpEnabled {
+                    CopyButton(
+                        label: "Copy MCP URL",
+                        textToCopy: url,
+                        isMonospaced: false,
+                        compact: false
+                    )
+
+                    Button("Rotate Token") {
+                        store.rotateLocalMcpToken()
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+
+                Spacer()
+            }
+
+            if let mcpErr = store.localMcpError, !mcpErr.isEmpty {
+                HStack(spacing: DS.space8) {
+                    StatusDotView(tone: .error, size: 7)
+                    Text(mcpErr)
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.error)
+                }
+            }
+        }
+    }
+
+    private var localMcpBinding: Binding<Bool> {
+        Binding(
+            get: { store.localMcpEnabled },
+            set: { store.setLocalMcpEnabled($0) }
+        )
     }
 
     private func backupPassphraseSheet(mode: BackupSheetMode) -> some View {

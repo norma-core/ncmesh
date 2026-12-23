@@ -139,6 +139,14 @@ public final class VpnStore {
     public var underlayExcludedIps: [String] = []
     public var localListenAddress: String = ""
 
+    // MARK: - Built-in Local Agent MCP Server
+
+    public var localMcpEnabled: Bool = false
+    public var localMcpEndpointURL: String? = nil
+    public var localMcpMaskedEndpoint: String? = nil
+    public var localMcpError: String? = nil
+    @ObservationIgnored private var localMcpServer: LocalMcpServer? = nil
+
     // MARK: - Domain Collections & Identity
 
     public var localIdentity: LocalIdentity
@@ -181,7 +189,8 @@ public final class VpnStore {
         autoDetectSystemExtension: Bool? = nil,
         hostAppVersionsProvider: (@Sendable () -> (shortVersion: String?, bundleVersion: String?))? = nil,
         keychainSeedStore: KeychainSeedStore? = nil,
-        biometricAuthorizer: (any BiometricAuthorizing)? = nil
+        biometricAuthorizer: (any BiometricAuthorizing)? = nil,
+        autoStartLocalMcp: Bool? = nil
     ) {
         self.settings = settings
         self.keychainSeedStore = keychainSeedStore ?? KeychainSeedStore(settings: settings)
@@ -262,6 +271,12 @@ public final class VpnStore {
         if autoStartHeartbeat {
             startHeartbeat()
         }
+
+        let shouldStartMcp = autoStartLocalMcp
+            ?? (settings.localMcp.enabledByDefault && backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
+        if shouldStartMcp {
+            setLocalMcpEnabled(true)
+        }
     }
 
     deinit {
@@ -275,6 +290,7 @@ public final class VpnStore {
         guard !isShutDown else { return }
         isShutDown = true
         stopHeartbeat()
+        stopLocalMcpServerInternal()
         vpnEnabled = false
         let engine = liveEngine
         enqueueOperation {
@@ -297,6 +313,7 @@ public final class VpnStore {
         guard !isShutDown else { return }
         isShutDown = true
         stopHeartbeat()
+        stopLocalMcpServerInternal()
         operationChain?.cancel()
         operationChain = nil
         let engine = liveEngine
@@ -2945,6 +2962,519 @@ public final class VpnStore {
         timestampFormatter.string(from: Date())
     }
 
+    // MARK: - Local Loopback MCP Server Controls
+
+    /// Starts or stops the built-in loopback-only MCP Streamable HTTP server (`127.0.0.1:<port>/mcp/<token>`).
+    public func setLocalMcpEnabled(_ enabled: Bool, preferredPort: UInt16? = nil) {
+        if enabled {
+            if let existing = localMcpServer, existing.isRunning {
+                localMcpEnabled = true
+                localMcpEndpointURL = existing.endpointURLString
+                localMcpMaskedEndpoint = existing.maskedEndpointDisplay
+                localMcpError = nil
+                return
+            }
+            let bridge = VpnStoreMcpBridge(store: self)
+            let server = LocalMcpServer(settings: settings, handler: bridge)
+            do {
+                let port = try server.start(preferredPort: preferredPort)
+                localMcpServer = server
+                localMcpEnabled = true
+                localMcpEndpointURL = server.endpointURLString
+                localMcpMaskedEndpoint = server.maskedEndpointDisplay
+                localMcpError = nil
+                logEvent(
+                    kind: .security,
+                    title: "Local Agent MCP server listening",
+                    detail: "Loopback 127.0.0.1:\(port)\(settings.localMcp.pathPrefix)/•••• (token-gated, Origin rejected).",
+                    tone: .ok
+                )
+            } catch {
+                localMcpServer = nil
+                localMcpEnabled = false
+                localMcpEndpointURL = nil
+                localMcpMaskedEndpoint = nil
+                localMcpError = error.localizedDescription
+            }
+        } else {
+            stopLocalMcpServerInternal()
+            logEvent(
+                kind: .security,
+                title: "Local Agent MCP server stopped",
+                detail: "Loopback MCP listener closed and capability token cleared.",
+                tone: .neutral
+            )
+        }
+    }
+
+    /// Immediately rotates the 128-bit capability token for the running loopback MCP server.
+    public func rotateLocalMcpToken() {
+        guard let server = localMcpServer, server.isRunning else { return }
+        _ = server.rotateToken()
+        localMcpEndpointURL = server.endpointURLString
+        localMcpMaskedEndpoint = server.maskedEndpointDisplay
+        logEvent(
+            kind: .security,
+            title: "Rotated local MCP capability token",
+            detail: "Previous MCP URL invalidated immediately.",
+            tone: .ok
+        )
+    }
+
+    private func stopLocalMcpServerInternal() {
+        localMcpServer?.stop()
+        localMcpServer = nil
+        localMcpEnabled = false
+        localMcpEndpointURL = nil
+        localMcpMaskedEndpoint = nil
+    }
+
+    /// Dispatches a live MCP tool invocation from `LocalMcpServer` directly against the active backend.
+    internal func executeLocalMcpTool(name: String, argumentsJsonData: Data) async -> LocalMcpToolResult {
+        let args = ((try? JSONSerialization.jsonObject(with: argumentsJsonData)) as? [String: Any]) ?? [:]
+        let targetId: String = {
+            if let raw = (args["identity"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                return raw
+            }
+            return focusedIdentityId
+        }()
+
+        do {
+            switch name {
+            case "identity_list":
+                let jsonText: String
+                switch engineMode {
+                case .liveLocal:
+                    jsonText = try await liveEngine.identitiesJson()
+                case .systemExtension:
+                    let payload = try await tunnelController.requestIdentities()
+                    let rows: [[String: Any]] = payload.identities.map { item in
+                        [
+                            "id": item.id,
+                            "kind": item.kind,
+                            "generation": item.generation,
+                            "ephemeral": item.ephemeral,
+                            "running": item.running,
+                            "node_id": item.nodeId,
+                            "short_id": item.shortId,
+                            "overlay_ipv6": item.overlayIpv6,
+                            "cgnat_ipv4": item.cgnatIpv4,
+                            "peers_online": item.peersOnline,
+                            "peers_total": item.peersTotal,
+                            "dns_bindings_count": item.dnsBindingsCount
+                        ]
+                    }
+                    return LocalMcpToolResult.json([
+                        "focused_identity": focusedIdentityId,
+                        "identities": rows,
+                        "active_local_ipv6_addrs": payload.activeLocalIpv6Addrs,
+                        "active_local_ipv4_addrs": payload.activeLocalIpv4Addrs
+                    ])
+                case .preview:
+                    let rows: [[String: Any]] = identities.map { item in
+                        [
+                            "id": item.id,
+                            "kind": item.kind,
+                            "running": item.running,
+                            "short_id": item.shortId,
+                            "overlay_ipv6": item.overlayIpv6,
+                            "cgnat_ipv4": item.cgnatIpv4
+                        ]
+                    }
+                    return LocalMcpToolResult.json(["focused_identity": focusedIdentityId, "identities": rows])
+                }
+                return LocalMcpToolResult(text: jsonText, isError: false)
+
+            case "identity_create":
+                guard let idName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !idName.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'name' argument.", isError: true)
+                }
+                let ephemeral = (args["ephemeral"] as? Bool) ?? false
+                let autoStart = (args["auto_start"] as? Bool) ?? true
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.createIdentity(id: idName, ephemeral: ephemeral, autoStart: autoStart)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.createIdentity(id: idName, ephemeral: ephemeral, autoStart: autoStart)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot create real identities in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": idName, "ephemeral": ephemeral, "auto_start": autoStart])
+
+            case "identity_start":
+                guard let idName = (args["identity"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !idName.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'identity' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.startIdentity(id: idName)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.startIdentity(id: idName)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot start real identities in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": idName, "running": true])
+
+            case "identity_stop":
+                guard let idName = (args["identity"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !idName.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'identity' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.stopIdentity(id: idName)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.stopIdentity(id: idName)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot stop real identities in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": idName, "running": false])
+
+            case "identity_delete":
+                guard let idName = (args["identity"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !idName.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'identity' argument.", isError: true)
+                }
+                guard idName != "default" else {
+                    return LocalMcpToolResult(text: "The primary 'default' identity cannot be deleted.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.deleteIdentity(id: idName)
+                    if focusedIdentityId == idName { focusedIdentityId = "default" }
+                    await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                case .systemExtension:
+                    try await tunnelController.deleteIdentity(id: idName)
+                    if focusedIdentityId == idName { focusedIdentityId = "default" }
+                    await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot delete real identities in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "deleted": idName])
+
+            case "mesh_status":
+                switch engineMode {
+                case .liveLocal:
+                    let json = try await liveEngine.snapshotJson(identityId: targetId)
+                    return LocalMcpToolResult(text: json, isError: false)
+                case .systemExtension:
+                    let json = try await tunnelController.requestSnapshotJson(identityId: targetId)
+                    return LocalMcpToolResult(text: json, isError: false)
+                case .preview:
+                    return LocalMcpToolResult.json([
+                        "mode": "preview",
+                        "focused_identity": focusedIdentityId,
+                        "peers_online": onlinePeers.count,
+                        "peers_total": peers.count
+                    ])
+                }
+
+            case "mesh_diagnostics":
+                switch engineMode {
+                case .liveLocal:
+                    let text = try await liveEngine.diagnosticsText(identityId: targetId)
+                    return LocalMcpToolResult(text: text, isError: false)
+                case .systemExtension:
+                    let text = try await tunnelController.requestDiagnosticsText(identityId: targetId)
+                    return LocalMcpToolResult(text: text, isError: false)
+                case .preview:
+                    return LocalMcpToolResult(text: diagnosticsBundle, isError: false)
+                }
+
+            case "mesh_pair_uri":
+                guard let uri = (args["uri"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !uri.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'uri' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.pairUri(uri, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.pairUri(uri, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot pair real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "redacted_uri": Self.redactUriSecrets(uri)])
+
+            case "mesh_share_uri":
+                let options = ShareUriOptions(
+                    permanentPrivate: (args["permanent_private"] as? Bool) ?? true,
+                    embedOperatorRelays: (args["include_relays"] as? Bool) ?? true,
+                    includeDirectLanHint: (args["include_direct"] as? Bool) ?? false
+                )
+                let uri: String
+                switch engineMode {
+                case .liveLocal:
+                    uri = try await liveEngine.shareUri(options: options, identityId: targetId)
+                case .systemExtension:
+                    uri = try await tunnelController.requestShareUri(options: options, identityId: targetId)
+                case .preview:
+                    uri = generatedShareUri
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "uri": uri])
+
+            case "mesh_unpair":
+                guard let peer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !peer.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.removePeer(peerNodeIdHex: peer, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.removePeer(peerId: peer, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot unpair real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "removed_peer": peer])
+
+            case "mesh_rename_peer":
+                guard let peer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let newName = (args["new_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !peer.isEmpty, !newName.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer' or 'new_name' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.renamePeer(peerNodeIdHex: peer, newName: newName, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.renamePeer(peerId: peer, newName: newName, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot rename real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "peer": peer, "new_name": newName])
+
+            case "mesh_ping_peer":
+                guard let peer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !peer.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.pingPeer(peerNodeIdHex: peer, identityId: targetId)
+                case .systemExtension:
+                    try await tunnelController.pingPeer(peerId: peer, identityId: targetId)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot ping real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "peer": peer])
+
+            case "mesh_reprobe_peer":
+                guard let peer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !peer.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.reprobePeer(peerNodeIdHex: peer, identityId: targetId)
+                case .systemExtension:
+                    try await tunnelController.reprobePeer(peerId: peer, identityId: targetId)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot re-probe real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "peer": peer])
+
+            case "mesh_add_relay":
+                guard let address = (args["address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !address.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'address' argument.", isError: true)
+                }
+                let isTcp = (args["is_tcp"] as? Bool) ?? false
+                let proto: RelayProtocol = isTcp ? .tcp : .udp
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.addRelay(address: address, proto: proto, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                case .systemExtension:
+                    try await tunnelController.addRelay(address: address, proto: proto, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot add relays in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "address": address, "is_tcp": isTcp])
+
+            case "mesh_remove_relay":
+                guard let address = (args["address"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !address.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'address' argument.", isError: true)
+                }
+                let isTcp = (args["is_tcp"] as? Bool) ?? false
+                let proto: RelayProtocol = isTcp ? .tcp : .udp
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.removeRelay(address: address, proto: proto, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                case .systemExtension:
+                    try await tunnelController.removeRelay(address: address, proto: proto, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot remove relays in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "address": address, "is_tcp": isTcp])
+
+            case "mesh_set_relay_only":
+                guard let enabled = args["enabled"] as? Bool else {
+                    return LocalMcpToolResult(text: "Missing required boolean 'enabled' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.setRelayOnly(enabled, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: true)
+                case .systemExtension:
+                    try await tunnelController.setRelayOnly(enabled, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: true, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot change relay-only in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "relay_only": enabled])
+
+            case "mesh_set_exit_node":
+                let rawPeer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let peer: String? = (rawPeer?.isEmpty == false) ? rawPeer : nil
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.setExitNode(peer, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.setExitNode(peer, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot change exit node in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "exit_node": peer as Any])
+
+            case "dns_list":
+                switch engineMode {
+                case .liveLocal:
+                    let json = try await liveEngine.snapshotJson(identityId: targetId)
+                    let snap = try VpnSnapshotDecoder.decode(json)
+                    let bindings = snap.dnsBindings.map { b -> [String: Any] in
+                        [
+                            "label": b.label,
+                            "fqdn": b.fqdn,
+                            "node_id": b.nodeId,
+                            "overlay_ipv6": b.overlayIpv6,
+                            "cgnat_ipv4": b.cgnatIpv4
+                        ]
+                    }
+                    return LocalMcpToolResult.json(["identity": targetId, "dns_bindings": bindings])
+                case .systemExtension:
+                    let json = try await tunnelController.requestSnapshotJson(identityId: targetId)
+                    let snap = try VpnSnapshotDecoder.decode(json)
+                    let bindings = snap.dnsBindings.map { b -> [String: Any] in
+                        [
+                            "label": b.label,
+                            "fqdn": b.fqdn,
+                            "node_id": b.nodeId,
+                            "overlay_ipv6": b.overlayIpv6,
+                            "cgnat_ipv4": b.cgnatIpv4
+                        ]
+                    }
+                    return LocalMcpToolResult.json(["identity": targetId, "dns_bindings": bindings])
+                case .preview:
+                    let bindings = dnsBindings.map { b -> [String: Any] in
+                        ["label": b.label, "fqdn": b.fqdn, "node_id": b.nodeIdHex, "overlay_ipv6": b.overlayIpv6, "cgnat_ipv4": b.cgnatIpv4]
+                    }
+                    return LocalMcpToolResult.json(["identity": targetId, "dns_bindings": bindings])
+                }
+
+            case "dns_bind":
+                guard let label = (args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let peer = (args["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !label.isEmpty, !peer.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'label' or 'peer' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.bindDnsName(label: label, peerNodeIdHex: peer, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.bindDnsName(label: label, peerId: peer, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot bind real DNS names in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "label": label, "peer": peer])
+
+            case "dns_unbind":
+                guard let label = (args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !label.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'label' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.unbindDnsName(label: label, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.unbindDnsName(label: label, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot unbind real DNS names in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "unbound": label])
+
+            default:
+                return LocalMcpToolResult(text: "Unknown tool: \(name)", isError: true)
+            }
+        } catch {
+            return LocalMcpToolResult(text: error.localizedDescription, isError: true)
+        }
+    }
+
+    internal func listLocalMcpResources() -> [LocalMcpResource] {
+        [
+            LocalMcpResource(
+                uri: "ncmesh://identities",
+                name: "Local Identities",
+                description: "Simultaneous local ncmesh identities, overlay addresses, and running status.",
+                mimeType: "application/json"
+            ),
+            LocalMcpResource(
+                uri: "ncmesh://status",
+                name: "Focused Identity Status",
+                description: "Live JSON snapshot for the currently focused identity.",
+                mimeType: "application/json"
+            ),
+            LocalMcpResource(
+                uri: "ncmesh://diagnostics",
+                name: "Redacted Diagnostics",
+                description: "Redacted diagnostics bundle (never exposes seeds or ?query secrets).",
+                mimeType: "text/plain"
+            )
+        ]
+    }
+
+    internal func readLocalMcpResource(uri: String) async -> LocalMcpResourceContent? {
+        switch uri {
+        case "ncmesh://identities":
+            let res = await executeLocalMcpTool(name: "identity_list", argumentsJsonData: Data("{}".utf8))
+            return LocalMcpResourceContent(uri: uri, mimeType: "application/json", text: res.text)
+        case "ncmesh://status":
+            let res = await executeLocalMcpTool(name: "mesh_status", argumentsJsonData: Data("{}".utf8))
+            return LocalMcpResourceContent(uri: uri, mimeType: "application/json", text: res.text)
+        case "ncmesh://diagnostics":
+            let res = await executeLocalMcpTool(name: "mesh_diagnostics", argumentsJsonData: Data("{}".utf8))
+            return LocalMcpResourceContent(uri: uri, mimeType: "text/plain", text: res.text)
+        default:
+            return nil
+        }
+    }
+
     private static func emptyLocalIdentity() -> LocalIdentity {
         LocalIdentity(
             hostname: "initializing.mesh",
@@ -2954,5 +3484,32 @@ public final class VpnStore {
             ipv4: "—",
             defaultShareUri: ""
         )
+    }
+}
+
+/// Strict-concurrency bridge routing `LocalMcpServer` background calls safely onto `@MainActor VpnStore`.
+private final class VpnStoreMcpBridge: LocalMcpRequestHandling, @unchecked Sendable {
+    private weak var store: VpnStore?
+
+    init(store: VpnStore) {
+        self.store = store
+    }
+
+    func callTool(name: String, arguments: [String: Any]) async -> LocalMcpToolResult {
+        let data = (try? JSONSerialization.data(withJSONObject: arguments)) ?? Data("{}".utf8)
+        guard let store else {
+            return LocalMcpToolResult(text: "ncmesh app store is no longer available.", isError: true)
+        }
+        return await store.executeLocalMcpTool(name: name, argumentsJsonData: data)
+    }
+
+    func listResources() async -> [LocalMcpResource] {
+        guard let store else { return [] }
+        return await store.listLocalMcpResources()
+    }
+
+    func readResource(uri: String) async -> LocalMcpResourceContent? {
+        guard let store else { return nil }
+        return await store.readLocalMcpResource(uri: uri)
     }
 }

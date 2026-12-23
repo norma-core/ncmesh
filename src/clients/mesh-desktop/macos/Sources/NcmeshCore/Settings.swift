@@ -263,11 +263,44 @@ public struct NcmeshSettings: Sendable, Equatable {
         }
     }
 
+    /// Loopback-only Streamable HTTP MCP server settings hosted by `ncmesh.app`.
+    public struct LocalMcpConfig: Sendable, Equatable {
+        public let defaultPort: UInt16
+        public let maxRequestBytes: Int
+        public let maxConcurrentConnections: Int
+        public let tokenByteLength: Int
+        public let protocolVersion: String
+        public let serverName: String
+        public let pathPrefix: String
+        public let enabledByDefault: Bool
+
+        public init(
+            defaultPort: UInt16 = 47629,
+            maxRequestBytes: Int = 262_144,
+            maxConcurrentConnections: Int = 16,
+            tokenByteLength: Int = 16,
+            protocolVersion: String = "2025-03-26",
+            serverName: String = "ncmesh-macos",
+            pathPrefix: String = "/mcp",
+            enabledByDefault: Bool = true
+        ) {
+            self.defaultPort = defaultPort
+            self.maxRequestBytes = maxRequestBytes
+            self.maxConcurrentConnections = maxConcurrentConnections
+            self.tokenByteLength = tokenByteLength
+            self.protocolVersion = protocolVersion
+            self.serverName = serverName
+            self.pathPrefix = pathPrefix
+            self.enabledByDefault = enabledByDefault
+        }
+    }
+
     public let tunnel: TunnelConfig
     public let bundle: BundleConfig
     public let telemetry: TelemetryConfig
     public let capacity: CapacityConfig
     public let identitySecurity: IdentitySecurityConfig
+    public let localMcp: LocalMcpConfig
 
     public static let standard = NcmeshSettings()
 
@@ -276,13 +309,15 @@ public struct NcmeshSettings: Sendable, Equatable {
         bundle: BundleConfig = BundleConfig(),
         telemetry: TelemetryConfig = TelemetryConfig(),
         capacity: CapacityConfig = CapacityConfig(),
-        identitySecurity: IdentitySecurityConfig = IdentitySecurityConfig()
+        identitySecurity: IdentitySecurityConfig = IdentitySecurityConfig(),
+        localMcp: LocalMcpConfig = LocalMcpConfig()
     ) {
         self.tunnel = tunnel
         self.bundle = bundle
         self.telemetry = telemetry
         self.capacity = capacity
         self.identitySecurity = identitySecurity
+        self.localMcp = localMcp
     }
 
     // MARK: - Context-Scoped Accessors

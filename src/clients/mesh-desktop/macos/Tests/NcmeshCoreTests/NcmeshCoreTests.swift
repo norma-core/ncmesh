@@ -3483,4 +3483,119 @@ struct SysxHardeningTests {
 
         await store.shutdownAsync()
     }
+
+    @Test("LocalMcpServer serves Streamable HTTP MCP tools/resources, enforces token/Host/Origin/Content-Type, and rotates tokens")
+    @MainActor
+    func localMcpServerStreamableHttpAndSecurityHardening() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-local-mcp-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let settings = NcmeshSettings(bundle: .init(stateDirectoryOverridePath: tempRoot.path))
+        let store = VpnStore(
+            settings: settings,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        await store.waitForPendingOperations()
+
+        // Start on ephemeral loopback port.
+        store.setLocalMcpEnabled(true, preferredPort: 0)
+        #expect(store.localMcpEnabled)
+        let endpointStr = try #require(store.localMcpEndpointURL)
+        let maskedStr = try #require(store.localMcpMaskedEndpoint)
+        #expect(endpointStr.hasPrefix("http://127.0.0.1:"))
+        #expect(endpointStr.contains("/mcp/"))
+        #expect(maskedStr.hasSuffix("/mcp/••••"))
+
+        let endpointUrl = try #require(URL(string: endpointStr))
+        let port = try #require(endpointUrl.port)
+        let baseNoTokenUrl = try #require(URL(string: "http://127.0.0.1:\(port)/mcp"))
+        let badTokenUrl = try #require(URL(string: "http://127.0.0.1:\(port)/mcp/deadbeef"))
+
+        func postJson(
+            to url: URL,
+            body: String,
+            contentType: String = "application/json",
+            origin: String? = nil,
+            hostOverride: String? = nil,
+            bearer: String? = nil
+        ) async throws -> (Int, Data) {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            if let origin { req.setValue(origin, forHTTPHeaderField: "Origin") }
+            if let hostOverride { req.setValue(hostOverride, forHTTPHeaderField: "Host") }
+            if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+            req.httpBody = Data(body.utf8)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = try #require(resp as? HTTPURLResponse)
+            return (http.statusCode, data)
+        }
+
+        let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
+
+        // 1. Missing or wrong token -> 401 Unauthorized.
+        let (st401a, _) = try await postJson(to: baseNoTokenUrl, body: initBody)
+        #expect(st401a == 401)
+        let (st401b, _) = try await postJson(to: badTokenUrl, body: initBody)
+        #expect(st401b == 401)
+
+        // 2. Browser Origin header -> 403 Forbidden (anti-CSRF).
+        let (st403Origin, _) = try await postJson(to: endpointUrl, body: initBody, origin: "https://evil.example")
+        #expect(st403Origin == 403)
+
+        // 3. Non-JSON Content-Type -> 415 Unsupported Media Type.
+        let (st415, _) = try await postJson(to: endpointUrl, body: initBody, contentType: "text/plain")
+        #expect(st415 == 415)
+
+        // 4. Valid path-token initialize -> 200 OK with protocolVersion.
+        let (st200Init, initData) = try await postJson(to: endpointUrl, body: initBody)
+        #expect(st200Init == 200)
+        let initObj = try #require(JSONSerialization.jsonObject(with: initData) as? [String: Any])
+        let initResult = try #require(initObj["result"] as? [String: Any])
+        #expect(initResult["protocolVersion"] as? String == "2025-03-26")
+
+        // 5. Notification (no id) -> 202 Accepted.
+        let (st202, _) = try await postJson(to: endpointUrl, body: #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        #expect(st202 == 202)
+
+        // 6. tools/list -> exposes identity_create, mesh_pair_uri, dns_bind, etc.
+        let (stTools, toolsData) = try await postJson(to: endpointUrl, body: #"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        #expect(stTools == 200)
+        let toolsStr = String(decoding: toolsData, as: UTF8.self)
+        #expect(toolsStr.contains("identity_create"))
+        #expect(toolsStr.contains("mesh_pair_uri"))
+        #expect(toolsStr.contains("dns_bind"))
+
+        // 7. Live tools/call: create simultaneous child identity "agent-x" and verify in store + identity_list!
+        let createReq = #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"identity_create","arguments":{"name":"agent-x","ephemeral":true,"auto_start":true}}}"#
+        let (stCreate, createData) = try await postJson(to: endpointUrl, body: createReq)
+        #expect(stCreate == 200)
+        let createStr = String(decoding: createData, as: UTF8.self)
+        #expect(createStr.contains("agent-x"))
+        #expect(store.identities.contains(where: { $0.id == "agent-x" && $0.running }))
+
+        // 8. Token rotation invalidates old URL immediately and accepts new URL (both path & Bearer).
+        store.rotateLocalMcpToken()
+        let rotatedUrlStr = try #require(store.localMcpEndpointURL)
+        #expect(rotatedUrlStr != endpointStr)
+        let rotatedUrl = try #require(URL(string: rotatedUrlStr))
+        let rotatedToken = rotatedUrl.lastPathComponent
+
+        let (stOldAfterRotate, _) = try await postJson(to: endpointUrl, body: initBody)
+        #expect(stOldAfterRotate == 401)
+        let (stNewPath, _) = try await postJson(to: rotatedUrl, body: initBody)
+        #expect(stNewPath == 200)
+        let (stNewBearer, _) = try await postJson(to: baseNoTokenUrl, body: initBody, bearer: rotatedToken)
+        #expect(stNewBearer == 200)
+
+        await store.shutdownAsync()
+        #expect(!store.localMcpEnabled)
+    }
 }

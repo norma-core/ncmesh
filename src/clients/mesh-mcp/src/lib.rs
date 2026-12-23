@@ -2,6 +2,7 @@
 
 pub mod allowlist;
 pub mod daemon;
+pub mod http;
 pub mod mcp;
 pub mod pool;
 pub mod settings;
@@ -12,6 +13,7 @@ pub use allowlist::{ExposeAllowlist, ExposeRule, ExposeTarget, validate_forward_
 pub use daemon::DaemonClient;
 #[cfg(unix)]
 pub use daemon::DaemonServer;
+pub use http::HttpServer;
 pub use mcp::{
     McpBackend, ResourceContent, ResourceDescriptor, handle_jsonrpc_message, serve_stdio,
 };

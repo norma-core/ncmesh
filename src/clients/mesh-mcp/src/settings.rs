@@ -303,6 +303,52 @@ impl<'a> BackupSettings<'a> {
     }
 }
 
+/// Scoped view over the loopback-only MCP Streamable HTTP endpoint (`ncmesh-mcp http`).
+#[derive(Debug, Clone, Copy)]
+pub struct HttpSettings<'a>(&'a McpSettings);
+
+impl<'a> HttpSettings<'a> {
+    /// Default loopback bind address (`127.0.0.1:47629`).
+    pub const fn default_bind_addr(&self) -> SocketAddr {
+        self.0.http_default_bind_addr
+    }
+
+    /// URL path prefix for Streamable HTTP MCP requests (`/mcp`).
+    pub const fn path_prefix(&self) -> &'static str {
+        "/mcp"
+    }
+
+    /// CSPRNG capability token length in bytes (16 bytes = 128 bits = 32 hex chars).
+    pub const fn token_byte_len(&self) -> usize {
+        self.0.http_token_byte_len
+    }
+
+    /// Maximum HTTP request header section size in bytes.
+    pub const fn max_header_bytes(&self) -> usize {
+        self.0.http_max_header_bytes
+    }
+
+    /// Maximum HTTP JSON-RPC request body size in bytes.
+    pub const fn max_body_bytes(&self) -> usize {
+        self.0.http_max_body_bytes
+    }
+
+    /// Maximum concurrent TCP connections accepted by the HTTP server.
+    pub const fn max_concurrent_connections(&self) -> usize {
+        self.0.http_max_concurrent_connections
+    }
+
+    /// Per-request read/dispatch/write timeout for HTTP connections.
+    pub const fn io_timeout(&self) -> Duration {
+        self.0.http_io_timeout
+    }
+
+    /// Backoff delay after a transient TCP accept error.
+    pub const fn accept_retry_delay(&self) -> Duration {
+        self.0.http_accept_retry_delay
+    }
+}
+
 /// Master configuration object for `ncmesh-mcp`.
 #[derive(Debug, Clone)]
 pub struct McpSettings {
@@ -352,6 +398,14 @@ pub struct McpSettings {
     max_passphrase_env_len: usize,
     max_backup_bytes: usize,
     backup_file_mode: u32,
+
+    http_default_bind_addr: SocketAddr,
+    http_token_byte_len: usize,
+    http_max_header_bytes: usize,
+    http_max_body_bytes: usize,
+    http_max_concurrent_connections: usize,
+    http_io_timeout: Duration,
+    http_accept_retry_delay: Duration,
 }
 
 impl Default for McpSettings {
@@ -403,6 +457,14 @@ impl Default for McpSettings {
             max_passphrase_env_len: 128,
             max_backup_bytes: 2 * 1024 * 1024,
             backup_file_mode: 0o600,
+
+            http_default_bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47629),
+            http_token_byte_len: 16,
+            http_max_header_bytes: 16 * 1024,
+            http_max_body_bytes: 256 * 1024,
+            http_max_concurrent_connections: 32,
+            http_io_timeout: Duration::from_secs(10),
+            http_accept_retry_delay: Duration::from_millis(50),
         }
     }
 }
@@ -434,6 +496,10 @@ impl McpSettings {
 
     pub const fn backup(&self) -> BackupSettings<'_> {
         BackupSettings(self)
+    }
+
+    pub const fn http(&self) -> HttpSettings<'_> {
+        HttpSettings(self)
     }
 
     pub fn with_max_identities(mut self, cap: usize) -> Self {
@@ -516,6 +582,8 @@ mod tests {
         );
         assert_eq!(s.daemon().socket_mode(), 0o600);
         assert_eq!(s.backup().backup_file_mode(), 0o600);
+        assert!(s.http().default_bind_addr().ip().is_loopback());
+        assert_eq!(s.http().token_byte_len(), 16);
         assert!(
             s.messages().max_message_bytes() + s.messages().wire_prefix().len()
                 <= ncmesh::chunk::MAX_MESSAGE_SIZE

@@ -14,6 +14,8 @@ struct MenuBarPopoverView: View {
             HairlineDivider()
             localIdentitySection
             HairlineDivider()
+            localAgentMcpSection
+            HairlineDivider()
             routingPolicySection
             HairlineDivider()
             peersSection
@@ -203,6 +205,47 @@ struct MenuBarPopoverView: View {
         .padding(.horizontal, DS.space20)
         .padding(.vertical, DS.space16)
         .background(DS.Colors.sidebar.opacity(0.55))
+    }
+
+    // MARK: - 2b. Local Agent MCP URL Row
+
+    private var localAgentMcpSection: some View {
+        HStack(alignment: .center, spacing: DS.space8) {
+            StatusDotView(tone: store.localMcpEnabled ? .ok : .neutral, size: 7)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Agent MCP")
+                    .font(DS.Typography.uiBodyMedium)
+                    .foregroundStyle(DS.Colors.primaryText)
+
+                Text(store.localMcpMaskedEndpoint ?? "Loopback MCP disabled")
+                    .font(DS.Typography.metaMono)
+                    .monospacedDigit()
+                    .foregroundStyle(DS.Colors.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: DS.space4)
+
+            if let endpointUrl = store.localMcpEndpointURL, store.localMcpEnabled {
+                CopyButton(
+                    label: "Copy MCP URL",
+                    textToCopy: endpointUrl,
+                    isMonospaced: false,
+                    compact: true
+                )
+                .help("Copy local MCP Streamable HTTP URL to give to an AI agent")
+            } else {
+                Button("Enable") {
+                    store.setLocalMcpEnabled(true)
+                }
+                .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            }
+        }
+        .padding(.horizontal, DS.space20)
+        .padding(.vertical, 11)
+        .background(DS.Colors.sidebar.opacity(0.32))
     }
 
     // MARK: - 3. Routing Policy Controls

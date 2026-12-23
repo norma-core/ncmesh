@@ -5,6 +5,8 @@
 //!   TCP tunnels survive across agent restarts and multiple agents share one pool.
 //! - `ctl`: human terminal visibility & kill-switch over agent-created identities.
 
+use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,6 +17,7 @@ use serde_json::{Value, json};
 
 use ncmesh_mcp::allowlist::ExposeAllowlist;
 use ncmesh_mcp::daemon::DaemonClient;
+use ncmesh_mcp::http::HttpServer;
 use ncmesh_mcp::mcp::{McpBackend, serve_stdio};
 use ncmesh_mcp::pool::{IdentityPool, PoolConfig};
 use ncmesh_mcp::settings::McpSettings;
@@ -79,6 +82,20 @@ struct StdioArgs {
 enum Command {
     /// Run MCP JSON-RPC 2.0 server over stdio (default when no subcommand is given).
     Stdio(StdioArgs),
+
+    /// Run loopback-only MCP Streamable HTTP server (prints a copyable local capability URL).
+    Http {
+        /// Loopback bind address (default: 127.0.0.1:47629; use 127.0.0.1:0 for an ephemeral port).
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+
+        /// Connect to a running `ncmesh-mcp daemon` Unix socket instead of running an in-process pool.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        #[command(flatten)]
+        pool: PoolCliArgs,
+    },
 
     /// Run persistent 0600 Unix domain socket daemon hosting the multi-identity pool.
     Daemon {
@@ -179,6 +196,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         None => run_stdio(cli.stdio).await,
         Some(Command::Stdio(args)) => run_stdio(args).await,
+        Some(Command::Http { bind, socket, pool }) => run_http(bind, socket, pool).await,
         Some(Command::Daemon { socket, pool }) => run_daemon(socket, pool).await,
         Some(Command::Ctl {
             socket,
@@ -207,6 +225,50 @@ async fn run_stdio(args: StdioArgs) -> Result<(), String> {
     let res = serve_stdio(stdin, stdout, Arc::clone(&pool), settings)
         .await
         .map_err(|err| format!("MCP stdio error: {err}"));
+    pool.shutdown_all().await;
+    res
+}
+
+async fn run_http(
+    bind: Option<SocketAddr>,
+    socket: Option<PathBuf>,
+    pool_args: PoolCliArgs,
+) -> Result<(), String> {
+    if let Some(socket_path) = socket {
+        let settings = build_settings(&pool_args);
+        let bind_addr = bind.unwrap_or_else(|| settings.http().default_bind_addr());
+        let server = HttpServer::bind(bind_addr, settings.clone()).await?;
+        let endpoint = server.endpoint_url();
+        info!("ncmesh-mcp http listening on {}", server.masked_url());
+        println!("{endpoint}");
+        let _ = std::io::stdout().flush();
+
+        let client: Arc<dyn McpBackend> = Arc::new(DaemonClient::new(socket_path, settings));
+        let shutdown = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        return server
+            .run(client, shutdown)
+            .await
+            .map_err(|err| format!("MCP HTTP server error: {err}"));
+    }
+
+    let (pool_cfg, settings) = build_pool_config(&pool_args)?;
+    let bind_addr = bind.unwrap_or_else(|| settings.http().default_bind_addr());
+    let pool = Arc::new(IdentityPool::open(pool_cfg)?);
+    let server = HttpServer::bind(bind_addr, settings).await?;
+    let endpoint = server.endpoint_url();
+    info!("ncmesh-mcp http listening on {}", server.masked_url());
+    println!("{endpoint}");
+    let _ = std::io::stdout().flush();
+
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let res = server
+        .run(Arc::clone(&pool) as Arc<dyn McpBackend>, shutdown)
+        .await
+        .map_err(|err| format!("MCP HTTP server error: {err}"));
     pool.shutdown_all().await;
     res
 }
