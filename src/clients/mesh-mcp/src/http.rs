@@ -35,6 +35,8 @@ pub struct HttpServer {
 
 impl HttpServer {
     /// Binds the loopback HTTP listener and generates a fresh 128-bit CSPRNG capability token.
+    ///
+    /// Fails fast if `bind_addr` is already in use (suitable for explicit `--bind`).
     pub async fn bind(bind_addr: SocketAddr, settings: McpSettings) -> Result<Self, String> {
         if !bind_addr.ip().is_loopback() {
             return Err(format!(
@@ -44,6 +46,43 @@ impl HttpServer {
         let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|err| format!("failed to bind MCP HTTP server on {bind_addr}: {err}"))?;
+        Self::from_listener(listener, settings)
+    }
+
+    /// Binds `preferred_addr` (loopback-only), automatically falling back to an ephemeral port on
+    /// the same loopback IP (`<ip>:0`) when `preferred_addr` returns `AddrInUse`.
+    pub async fn bind_with_fallback(
+        preferred_addr: SocketAddr,
+        settings: McpSettings,
+    ) -> Result<Self, String> {
+        if !preferred_addr.ip().is_loopback() {
+            return Err(format!(
+                "refusing to bind MCP HTTP server to non-loopback address {preferred_addr}; only loopback (127.0.0.1 / ::1) is permitted"
+            ));
+        }
+        let listener = match TcpListener::bind(preferred_addr).await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse && preferred_addr.port() != 0 => {
+                let fallback_addr = SocketAddr::new(preferred_addr.ip(), 0);
+                warn!(
+                    "MCP HTTP preferred port {preferred_addr} is in use; falling back to {fallback_addr}"
+                );
+                TcpListener::bind(fallback_addr).await.map_err(|fb_err| {
+                    format!(
+                        "failed to bind MCP HTTP server on {preferred_addr} ({err}) or fallback {fallback_addr}: {fb_err}"
+                    )
+                })?
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to bind MCP HTTP server on {preferred_addr}: {err}"
+                ));
+            }
+        };
+        Self::from_listener(listener, settings)
+    }
+
+    fn from_listener(listener: TcpListener, settings: McpSettings) -> Result<Self, String> {
         let local_addr = listener
             .local_addr()
             .map_err(|err| format!("failed to read bound MCP HTTP address: {err}"))?;
@@ -813,5 +852,28 @@ mod tests {
 
         let _ = tx.send(());
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_with_fallback_recovers_from_occupied_port_while_explicit_bind_fails() {
+        let occupant = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupant.local_addr().unwrap();
+        let settings = McpSettings::default();
+
+        // Explicit bind must fail fast on AddrInUse.
+        let err = HttpServer::bind(occupied_addr, settings.clone())
+            .await
+            .err()
+            .expect("explicit bind on occupied port must fail");
+        assert!(err.contains("failed to bind"));
+
+        // Default bind_with_fallback must bind an ephemeral loopback port instead.
+        let server = HttpServer::bind_with_fallback(occupied_addr, settings)
+            .await
+            .expect("bind_with_fallback should recover from AddrInUse");
+        assert_eq!(server.local_addr().ip(), occupied_addr.ip());
+        assert_ne!(server.local_addr().port(), occupied_addr.port());
+        assert_ne!(server.local_addr().port(), 0);
+        drop(occupant);
     }
 }

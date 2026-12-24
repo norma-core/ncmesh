@@ -174,6 +174,12 @@ int32_t ncmesh_vpn_set_split_dns(NcmeshVpnHandle *handle, bool enabled);
 int32_t ncmesh_vpn_set_cgnat_ipv4(NcmeshVpnHandle *handle, bool enabled);
 
 /*
+ * Enables or disables accepting new inbound peer enrollments on "default" (default: true).
+ * Persisted atomically and enforced immediately via connect_hook without restarting.
+ */
+int32_t ncmesh_vpn_set_inbound_pairing_allowed(NcmeshVpnHandle *handle, bool allowed);
+
+/*
  * Pairs or connects to a peer on "default" using an ncmesh:// URI.
  * Never logs raw credentials or ?query values.
  */
@@ -239,7 +245,13 @@ int32_t ncmesh_vpn_unbind_dns_name(
 );
 
 /*
- * Unpairs and removes a peer on "default" (preserving .seq/.floor anti-replay files).
+ * Immediately disconnects a peer on "default" (breaking active session, mid-handshake, and
+ * pending enrollments and disabling redial) without removing or revoking it.
+ */
+int32_t ncmesh_vpn_disconnect_peer(NcmeshVpnHandle *handle, const char *peer_node_id_hex);
+
+/*
+ * Unpairs, revokes, and removes a peer on "default" (preserving .seq/.floor anti-replay files).
  */
 int32_t ncmesh_vpn_remove_peer(NcmeshVpnHandle *handle, const char *peer_id_or_name);
 
@@ -259,9 +271,10 @@ int32_t ncmesh_vpn_notify_wake(NcmeshVpnHandle *handle);
  * Returns a newly allocated UTF-8 JSON summary of all managed identities and active
  * single-utun addresses ("default" always first when running):
  *   {"identities":[{"id":...,"kind":"default"|"derived"|"imported","generation":N,
- *     "ephemeral":bool,"running":bool,"node_id":...,"short_id":...,"overlay_ipv6":...,
- *     "cgnat_ipv4":...,"peers_online":N,"peers_total":N,"rx_mbps":F,"tx_mbps":F,
- *     "dns_bindings_count":N}],
+ *     "ephemeral":bool,"running":bool,"relay_only":bool,"split_dns_enabled":bool,
+ *     "inbound_pairing_allowed":bool,"exit_node_id":...,"exit_node_name":...,
+ *     "node_id":...,"short_id":...,"overlay_ipv6":...,"cgnat_ipv4":...,
+ *     "peers_online":N,"peers_total":N,"rx_mbps":F,"tx_mbps":F,"dns_bindings_count":N}],
  *    "active_local_ipv6_addrs":[...],"active_local_ipv4_addrs":[...],
  *    "all_underlay_excluded_ips":[...]}
  * Caller must release with ncmesh_vpn_free_string. Returns NULL on error.
@@ -401,6 +414,13 @@ int32_t ncmesh_vpn_identity_set_cgnat_ipv4(
     bool enabled
 );
 
+/* Enables or disables accepting new inbound peer enrollments on identity_id (persisted, live). */
+int32_t ncmesh_vpn_identity_set_inbound_pairing_allowed(
+    NcmeshVpnHandle *handle,
+    const char *identity_id,
+    bool allowed
+);
+
 /* Triggers a manual path re-probe / reconnect nudge for a peer on identity_id. */
 int32_t ncmesh_vpn_identity_reprobe_peer(
     NcmeshVpnHandle *handle,
@@ -416,7 +436,14 @@ int32_t ncmesh_vpn_identity_rename_peer(
     const char *new_name
 );
 
-/* Unpairs and removes a peer on identity_id (preserving .seq/.floor anti-replay files). */
+/* Immediately disconnects a peer on identity_id without removing or revoking it. */
+int32_t ncmesh_vpn_identity_disconnect_peer(
+    NcmeshVpnHandle *handle,
+    const char *identity_id,
+    const char *peer_node_id_hex
+);
+
+/* Unpairs, revokes, and removes a peer on identity_id (preserving .seq/.floor anti-replay files). */
 int32_t ncmesh_vpn_identity_remove_peer(
     NcmeshVpnHandle *handle,
     const char *identity_id,

@@ -369,6 +369,8 @@ pub struct LocalIdentitySnapshot {
     pub ephemeral: bool,
     pub running: bool,
     pub relay_only: bool,
+    pub split_dns_enabled: bool,
+    pub inbound_pairing_allowed: bool,
     pub exit_node_id: Option<String>,
     pub exit_node_name: Option<String>,
     pub node_id: String,
@@ -408,6 +410,12 @@ impl HubIdentitiesSnapshot {
             w.field_bool("ephemeral", item.ephemeral, false);
             w.field_bool("running", item.running, false);
             w.field_bool("relay_only", item.relay_only, false);
+            w.field_bool("split_dns_enabled", item.split_dns_enabled, false);
+            w.field_bool(
+                "inbound_pairing_allowed",
+                item.inbound_pairing_allowed,
+                false,
+            );
             w.field_opt_str("exit_node_id", item.exit_node_id.as_deref(), false);
             w.field_opt_str("exit_node_name", item.exit_node_name.as_deref(), false);
             w.field_str("node_id", &item.node_id, false);
@@ -1006,8 +1014,40 @@ impl MultiIdentityHub {
         }
 
         // Validate passphrase, MAC, and backup payload in memory BEFORE stopping any running tunnel!
-        let _verified =
+        let verified =
             decode_armored_backup(armored_backup, passphrase, &self.base_config.settings)?;
+
+        // Guard against replacing the `"default"` master seed with a DIFFERENT identity while
+        // persistent non-default child identities exist (which would orphan their derived/wrapped seeds).
+        if canonical == default_id {
+            let mut reg = self
+                .registry
+                .lock()
+                .map_err(|_| BackupError::FormatError("registry lock poisoned".into()))?;
+            let _ = reg.refresh_default_node_id();
+            let current_default_node_id = reg
+                .get_identity(default_id)
+                .map(|r| r.node_id)
+                .unwrap_or(NodeId::ZERO);
+            if current_default_node_id != NodeId::ZERO
+                && verified.node_id != current_default_node_id
+            {
+                let persistent_children: Vec<String> = reg
+                    .list_identities()
+                    .into_iter()
+                    .filter(|r| r.id != default_id && !r.ephemeral)
+                    .map(|r| r.id)
+                    .collect();
+                if !persistent_children.is_empty() {
+                    return Err(BackupError::InvalidArgument(format!(
+                        "refusing to replace \"default\" master identity while persistent child identities exist ({}): \
+                         replacing the master seed would orphan their derived/wrapped seeds; delete those child identities first \
+                         or import this backup into a named identity slot instead",
+                        persistent_children.join(", ")
+                    )));
+                }
+            }
+        }
 
         let was_running = self
             .slots
@@ -1397,6 +1437,8 @@ impl MultiIdentityHub {
                     ephemeral: rec.ephemeral,
                     running: m.running,
                     relay_only: m.relay_only,
+                    split_dns_enabled: m.split_dns_enabled,
+                    inbound_pairing_allowed: m.inbound_pairing_allowed,
                     exit_node_id: m.exit_node_id,
                     exit_node_name: m.exit_node_name,
                     node_id: m.local.node_id.to_string(),
@@ -1424,6 +1466,8 @@ impl MultiIdentityHub {
                     ephemeral: rec.ephemeral,
                     running: false,
                     relay_only: false,
+                    split_dns_enabled: true,
+                    inbound_pairing_allowed: true,
                     exit_node_id: None,
                     exit_node_name: None,
                     node_id: rec.node_id.to_string(),
@@ -1629,6 +1673,26 @@ impl MultiIdentityHub {
 
     pub fn set_cgnat_ipv4_for(&self, id: &str, enabled: bool) -> Result<(), VpnError> {
         self.slot_engine(id)?.set_cgnat_ipv4(enabled)
+    }
+
+    pub fn set_inbound_pairing_allowed_for(&self, id: &str, allowed: bool) -> Result<(), VpnError> {
+        self.slot_engine(id)?.set_inbound_pairing_allowed(allowed)
+    }
+
+    pub fn resolve_peer_id_for(&self, id: &str, ident: &str) -> Result<NodeId, VpnError> {
+        self.slot_engine(id)?.resolve_peer_id(ident)
+    }
+
+    pub fn disconnect_peer_for_blocking(&self, id: &str, peer_id: NodeId) -> Result<(), VpnError> {
+        self.slot_engine(id)?.disconnect_peer_blocking(peer_id)
+    }
+
+    pub async fn disconnect_peer_for_async(
+        &self,
+        id: &str,
+        peer_id: NodeId,
+    ) -> Result<(), VpnError> {
+        self.slot_engine(id)?.disconnect_peer_async(peer_id).await
     }
 
     pub fn reprobe_peer_for_blocking(&self, id: &str, ident: &str) -> Result<(), VpnError> {

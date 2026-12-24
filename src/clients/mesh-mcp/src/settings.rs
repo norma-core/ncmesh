@@ -77,6 +77,11 @@ impl<'a> PoolSettings<'a> {
         "mcp_dns_bindings.tsv"
     }
 
+    /// Filename for persisted per-identity access policy (`inbound_pairing_allowed` + revoked peers).
+    pub const fn access_policy_filename(&self) -> &'static str {
+        "mcp_access_policy.tsv"
+    }
+
     /// Default isolated state root directory for agent-managed identities.
     ///
     /// Strictly separated from the user's personal desktop VPN state directory.

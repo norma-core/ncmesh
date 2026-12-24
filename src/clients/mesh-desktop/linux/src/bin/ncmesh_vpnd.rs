@@ -66,6 +66,10 @@ struct Args {
     #[arg(long)]
     relay_only: bool,
 
+    /// Reject unknown inbound peer enrollments (strict paired-only mode).
+    #[arg(long)]
+    paired_only: bool,
+
     /// Do not include default operator relays.
     #[arg(long)]
     no_default_relays: bool,
@@ -124,6 +128,7 @@ fn parse_tunnel_spec_arg(raw: &str, args: &Args) -> Result<TunnelSpec, String> {
     spec.listen_addr = args.listen;
     spec.use_default_relays = !args.no_default_relays;
     spec.relay_only = args.relay_only;
+    spec.paired_only = args.paired_only;
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;
     spec.manage_dns = !args.no_manage_dns;
@@ -190,6 +195,7 @@ fn build_tunnel_specs(args: &Args, settings: &LinuxVpnSettings) -> Result<Vec<Tu
     spec.listen_addr = args.listen;
     spec.use_default_relays = !args.no_default_relays;
     spec.relay_only = args.relay_only;
+    spec.paired_only = args.paired_only;
     spec.split_dns = !args.no_split_dns;
     spec.cgnat_ipv4 = !args.no_cgnat_ipv4;
     spec.manage_dns = !args.no_manage_dns;
@@ -318,6 +324,28 @@ mod tests {
             spec.state_dir,
             PathBuf::from(settings.ephemeral().default_base_dir())
         );
+    }
+
+    #[test]
+    fn builds_paired_only_specs_for_primary_and_multi_tunnel() {
+        let settings = LinuxVpnSettings::default();
+        let single_args = Args::parse_from(["ncmesh-vpnd", "--paired-only"]);
+        let single = build_tunnel_specs(&single_args, &settings).expect("valid single spec");
+        assert_eq!(single.len(), 1);
+        assert!(single[0].paired_only);
+
+        let multi_args = Args::parse_from([
+            "ncmesh-vpnd",
+            "--paired-only",
+            "--tunnel",
+            "ncmesh0:/tmp/state0",
+            "--tunnel",
+            "ncmesh1:/tmp/state1:work",
+        ]);
+        let multi = build_tunnel_specs(&multi_args, &settings).expect("valid multi specs");
+        assert_eq!(multi.len(), 2);
+        assert!(multi[0].paired_only);
+        assert!(multi[1].paired_only);
     }
 
     #[test]

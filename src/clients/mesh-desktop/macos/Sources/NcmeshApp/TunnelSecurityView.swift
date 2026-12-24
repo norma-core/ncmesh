@@ -221,6 +221,35 @@ struct TunnelSecurityView: View {
                 HairlineDivider(subtle: true)
 
                 specRow(label: "FFI Guard", value: store.posture.ffiGuardPosture, isMonospaced: true)
+                HairlineDivider(subtle: true)
+
+                HStack(spacing: DS.space12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Lock Pairing (Paired Only)")
+                            .font(DS.Typography.uiBody)
+                            .foregroundStyle(DS.Colors.primaryText)
+                        Text(
+                            store.inboundPairingAllowed
+                                ? "Accepting new inbound peer enrollments"
+                                : "Rejecting unknown inbound enrollments"
+                        )
+                        .font(DS.Typography.meta)
+                        .foregroundStyle(DS.Colors.secondaryText)
+                    }
+                    Spacer(minLength: DS.space8)
+                    Toggle("Lock Pairing (Paired Only)", isOn: lockPairingBinding)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .padding(.vertical, DS.space12)
+                HairlineDivider(subtle: true)
+
+                specRow(
+                    label: "Revoked Peers",
+                    value: "\(store.revokedPeersCount)",
+                    isMonospaced: true
+                )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -389,18 +418,37 @@ struct TunnelSecurityView: View {
                 }
             }
 
+            let isExtensionDisconnected = (
+                store.engineMode == .systemExtension && store.extensionConnectionStatus != .connected
+            )
+            let isFocusedEphemeral = (store.focusedIdentitySummary?.ephemeral == true)
+
             HStack(spacing: DS.space12) {
                 Button("Export Encrypted Backup…") {
                     beginExportFlow()
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
-                .disabled(store.engineMode == .preview || store.isIdentityBackupInFlight)
+                .disabled(
+                    store.engineMode == .preview
+                        || store.isIdentityBackupInFlight
+                        || isExtensionDisconnected
+                )
 
                 Button("Import Backup…") {
                     beginImportFilePicker()
                 }
                 .buttonStyle(SecondaryActionButtonStyle())
-                .disabled(store.engineMode == .preview || store.isIdentityBackupInFlight)
+                .disabled(
+                    store.engineMode == .preview
+                        || store.isIdentityBackupInFlight
+                        || isExtensionDisconnected
+                        || isFocusedEphemeral
+                )
+                .help(
+                    isFocusedEphemeral
+                        ? "Cannot import a persistent backup into an ephemeral identity."
+                        : "Restore an encrypted .ncmesh-id backup into '\(store.focusedIdentityId)'"
+                )
 
                 if store.isIdentityBackupInFlight {
                     ProgressView()
@@ -482,8 +530,17 @@ struct TunnelSecurityView: View {
                         label: "Copy MCP URL",
                         textToCopy: url,
                         isMonospaced: false,
+                        compact: false,
+                        concealed: true
+                    )
+
+                    CopyButton(
+                        label: "Copy Stdio Config",
+                        textToCopy: store.localMcpStdioConfigJson,
+                        isMonospaced: false,
                         compact: false
                     )
+                    .help("Copy ready-to-paste MCP client JSON config using NcmeshApp --mcp-stdio")
 
                     Button("Rotate Token") {
                         store.rotateLocalMcpToken()
@@ -741,6 +798,13 @@ struct TunnelSecurityView: View {
         Binding(
             get: { store.ipv4CgnatEnabled },
             set: { store.setIpv4CgnatEnabled($0) }
+        )
+    }
+
+    private var lockPairingBinding: Binding<Bool> {
+        Binding(
+            get: { !store.inboundPairingAllowed },
+            set: { locked in store.setInboundPairingAllowed(!locked) }
         )
     }
 }

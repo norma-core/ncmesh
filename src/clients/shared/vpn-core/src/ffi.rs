@@ -491,6 +491,18 @@ pub unsafe extern "C" fn ncmesh_vpn_set_cgnat_ipv4(
     unsafe { ncmesh_vpn_identity_set_cgnat_ipv4(handle, std::ptr::null(), enabled) }
 }
 
+/// Enables or disables accepting new inbound peer enrollments on `"default"`.
+///
+/// # Safety
+/// `handle` must be null or a valid live pointer returned by `ncmesh_vpn_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_set_inbound_pairing_allowed(
+    handle: *mut NcmeshVpnHandle,
+    allowed: bool,
+) -> i32 {
+    unsafe { ncmesh_vpn_identity_set_inbound_pairing_allowed(handle, std::ptr::null(), allowed) }
+}
+
 /// Pairs/connects to a peer via an `ncmesh://` URI on `"default"`.
 ///
 /// # Safety
@@ -642,6 +654,18 @@ pub unsafe extern "C" fn ncmesh_vpn_unbind_dns_name(
     label: *const c_char,
 ) -> i32 {
     unsafe { ncmesh_vpn_identity_unbind_dns_name(handle, std::ptr::null(), label) }
+}
+
+/// Immediately kicks/disconnects a peer on `"default"` without removing or revoking it.
+///
+/// # Safety
+/// `handle` must be a valid live handle and `peer_node_id_hex` a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_disconnect_peer(
+    handle: *mut NcmeshVpnHandle,
+    peer_node_id_hex: *const c_char,
+) -> i32 {
+    unsafe { ncmesh_vpn_identity_disconnect_peer(handle, std::ptr::null(), peer_node_id_hex) }
 }
 
 /// Unpairs/removes a peer on `"default"`.
@@ -1175,6 +1199,34 @@ pub unsafe extern "C" fn ncmesh_vpn_identity_set_cgnat_ipv4(
     .unwrap_or(NCMESH_VPN_ERR_PANIC)
 }
 
+/// Enables or disables accepting new inbound peer enrollments on `identity_id`
+/// (`NULL` / `""` => `"default"`). Persisted atomically and takes effect immediately.
+///
+/// # Safety
+/// `handle` must be a valid live handle; if non-null, `identity_id` must be a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_set_inbound_pairing_allowed(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    allowed: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match hub.set_inbound_pairing_allowed_for(id_str, allowed) {
+            Ok(()) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
 /// Triggers a manual path re-probe for a peer on `identity_id`.
 ///
 /// # Safety
@@ -1239,6 +1291,46 @@ pub unsafe extern "C" fn ncmesh_vpn_identity_rename_peer(
         };
         match hub.rename_peer_for(id_str, ident, name) {
             Ok(_) => NCMESH_VPN_OK,
+            Err(err) => map_err(err),
+        }
+    }))
+    .unwrap_or(NCMESH_VPN_ERR_PANIC)
+}
+
+/// Immediately kicks/disconnects a peer on `identity_id` without removing or revoking it.
+///
+/// # Safety
+/// `handle` must be a valid live handle; `peer_node_id_hex` (and non-null `identity_id`) must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ncmesh_vpn_identity_disconnect_peer(
+    handle: *mut NcmeshVpnHandle,
+    identity_id: *const c_char,
+    peer_node_id_hex: *const c_char,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hub = match unsafe { handle_ref(handle) } {
+            Ok(h) => h,
+            Err(code) => return code,
+        };
+        let id_str = match unsafe { read_identity_id(identity_id, hub.settings()) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let ident = match unsafe {
+            read_required_str(
+                peer_node_id_hex,
+                hub.settings().limits().max_ffi_ident_len(),
+            )
+        } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let peer_id = match hub.resolve_peer_id_for(id_str, ident) {
+            Ok(pid) => pid,
+            Err(err) => return map_err(err),
+        };
+        match hub.disconnect_peer_for_blocking(id_str, peer_id) {
+            Ok(()) => NCMESH_VPN_OK,
             Err(err) => map_err(err),
         }
     }))

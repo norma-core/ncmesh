@@ -41,6 +41,7 @@ private final class RecordingBackend: VpnEngineBackend, @unchecked Sendable {
     func setPeerExitAllowed(peerNodeIdHex: String, allowed: Bool) throws { try record("setPeerExitAllowed(\(peerNodeIdHex),\(allowed))") }
     func setSplitDns(_ enabled: Bool) throws { try record("setSplitDns(\(enabled))") }
     func setCgnatIpv4(_ enabled: Bool) throws { try record("setCgnatIpv4(\(enabled))") }
+    func setInboundPairingAllowed(_ allowed: Bool) throws { try record("setInboundPairingAllowed(\(allowed))") }
     func pairUri(_ uri: String) throws { try record("pairUri") }
     func shareUri(options: ShareUriOptions) throws -> String {
         try record("shareUri")
@@ -53,6 +54,7 @@ private final class RecordingBackend: VpnEngineBackend, @unchecked Sendable {
     func renamePeer(peerNodeIdHex: String, newName: String) throws { try record("renamePeer(\(peerNodeIdHex),\(newName))") }
     func bindDnsName(label: String, peerNodeIdHex: String) throws { try record("bindDnsName(\(label),\(peerNodeIdHex))") }
     func unbindDnsName(label: String) throws { try record("unbindDnsName(\(label))") }
+    func disconnectPeer(peerNodeIdHex: String) throws { try record("disconnectPeer(\(peerNodeIdHex))") }
     func removePeer(peerNodeIdHex: String) throws { try record("removePeer(\(peerNodeIdHex))") }
     func pingPeer(peerNodeIdHex: String) throws { try record("pingPeer(\(peerNodeIdHex))") }
     func notifyWake() throws { try record("notifyWake") }
@@ -3695,5 +3697,691 @@ struct SysxHardeningTests {
         #expect(store.systemExitRouteState.owningIdentityId == nil)
 
         await store.shutdownAsync()
+    }
+
+    // MARK: - PR #70, PacketTunnelProvider Policy, & Hardened MCP Tests
+
+    private static func sendRawLoopbackHttp(port: UInt16, rawRequest: String) throws -> (statusLine: String, headers: [String: String], rawHeaders: String, body: String) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "RawHttpTest", code: Int(errno))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+
+        let connRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connRc == 0 else {
+            throw NSError(domain: "RawHttpTest", code: Int(errno))
+        }
+
+        let reqBytes = Data(rawRequest.utf8)
+        reqBytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+
+        var respData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            respData.append(contentsOf: buf[0..<n])
+        }
+
+        let respText = String(decoding: respData, as: UTF8.self)
+        let parts = respText.components(separatedBy: "\r\n\r\n")
+        let head = parts.first ?? ""
+        let body = parts.count > 1 ? parts.dropFirst().joined(separator: "\r\n\r\n") : ""
+        let lines = head.components(separatedBy: "\r\n")
+        let statusLine = lines.first ?? ""
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+        return (statusLine, headers, head, body)
+    }
+
+    @Test("TunnelRouteBuilder.resolveHubRoutingPolicy never installs 0/0 for stopped or ambiguous identities and enables split DNS if any running identity enables it")
+    func tunnelRouteBuilderHubRoutingPolicyResolution() {
+        let stoppedWithExit = LocalIdentitySummary(
+            id: "default",
+            kind: "default",
+            running: false,
+            splitDnsEnabled: true,
+            exitNodeId: "exit-default",
+            nodeId: String(repeating: "11", count: 48),
+            shortId: "11111111",
+            overlayIpv6: "fd00::1",
+            cgnatIpv4: "100.64.0.1"
+        )
+        let runningNoExitNoDns = LocalIdentitySummary(
+            id: "work",
+            kind: "derived",
+            running: true,
+            splitDnsEnabled: false,
+            exitNodeId: nil,
+            nodeId: String(repeating: "22", count: 48),
+            shortId: "22222222",
+            overlayIpv6: "fd00::2",
+            cgnatIpv4: "100.64.0.2"
+        )
+
+        // Stopped "default" must NEVER install 0/0 or enable NEDNSSettings.
+        let p1 = TunnelRouteBuilder.resolveHubRoutingPolicy(identities: [stoppedWithExit, runningNoExitNoDns])
+        #expect(p1.exitNodeId == nil)
+        #expect(p1.splitDnsEnabled == false)
+
+        // Running non-default with splitDnsEnabled == true enables NEDNSSettings even when default has it off.
+        let runningDefaultNoDns = LocalIdentitySummary(
+            id: "default",
+            kind: "default",
+            running: true,
+            splitDnsEnabled: false,
+            exitNodeId: nil,
+            nodeId: String(repeating: "11", count: 48),
+            shortId: "11111111",
+            overlayIpv6: "fd00::1",
+            cgnatIpv4: "100.64.0.1"
+        )
+        let runningWorkWithDnsAndExit = LocalIdentitySummary(
+            id: "work",
+            kind: "derived",
+            running: true,
+            splitDnsEnabled: true,
+            exitNodeId: "exit-work",
+            nodeId: String(repeating: "22", count: 48),
+            shortId: "22222222",
+            overlayIpv6: "fd00::2",
+            cgnatIpv4: "100.64.0.2"
+        )
+        let p2 = TunnelRouteBuilder.resolveHubRoutingPolicy(identities: [runningDefaultNoDns, runningWorkWithDnsAndExit])
+        #expect(p2.exitNodeId == "exit-work")
+        #expect(p2.splitDnsEnabled == true)
+
+        // >= 2 non-default running identities with exit nodes (.ambiguous) MUST omit 0/0 (nil).
+        let runningLabWithExit = LocalIdentitySummary(
+            id: "lab",
+            kind: "derived",
+            running: true,
+            splitDnsEnabled: false,
+            exitNodeId: "exit-lab",
+            nodeId: String(repeating: "33", count: 48),
+            shortId: "33333333",
+            overlayIpv6: "fd00::3",
+            cgnatIpv4: "100.64.0.3"
+        )
+        let p3 = TunnelRouteBuilder.resolveHubRoutingPolicy(identities: [
+            runningDefaultNoDns,
+            runningWorkWithDnsAndExit,
+            runningLabWithExit
+        ])
+        #expect(p3.exitNodeId == nil)
+        #expect(p3.splitDnsEnabled == true)
+
+        // Running "default" with exit node wins over non-default exit nodes.
+        let runningDefaultWithExit = LocalIdentitySummary(
+            id: "default",
+            kind: "default",
+            running: true,
+            splitDnsEnabled: false,
+            exitNodeId: "exit-default",
+            nodeId: String(repeating: "11", count: 48),
+            shortId: "11111111",
+            overlayIpv6: "fd00::1",
+            cgnatIpv4: "100.64.0.1"
+        )
+        let p4 = TunnelRouteBuilder.resolveHubRoutingPolicy(identities: [
+            runningDefaultWithExit,
+            runningWorkWithDnsAndExit,
+            runningLabWithExit
+        ])
+        #expect(p4.exitNodeId == "exit-default")
+    }
+
+    @Test("VpnBridgeError never leaks raw ncmesh_vpn_* C symbols for identity or PR #70 operations")
+    func vpnBridgeErrorFriendlyMessagesForAllOperations() {
+        let ops = [
+            "ncmesh_vpn_disconnect_peer",
+            "ncmesh_vpn_identity_disconnect_peer",
+            "ncmesh_vpn_set_inbound_pairing_allowed",
+            "ncmesh_vpn_identity_set_inbound_pairing_allowed",
+            "ncmesh_vpn_identity_set_exit_node",
+            "ncmesh_vpn_identity_set_peer_exit_allowed",
+            "ncmesh_vpn_identity_remove_peer",
+            "ncmesh_vpn_identity_rename_peer",
+            "ncmesh_vpn_identity_reprobe_peer",
+            "ncmesh_vpn_identity_ping_peer",
+            "ncmesh_vpn_identity_remove_relay",
+            "ncmesh_vpn_identity_restore_default_relays"
+        ]
+        for op in ops {
+            for code: Int32 in [-1, -2, -4, -5, -6, -7] {
+                let msg = VpnBridgeError.friendlyFfiErrorMessage(code: code, operation: op)
+                #expect(!msg.contains("ncmesh_vpn_"))
+                #expect(!msg.isEmpty)
+            }
+        }
+    }
+
+    @Test("VpnFFIBridge + VpnStore live round-trip for disconnectPeer, setInboundPairingAllowed, revokedPeersCount, and IPC actions")
+    @MainActor
+    func liveFfiAndStoreDisconnectPeerAndInboundPairingLock() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-pr70-live-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dirA = tempRoot.appendingPathComponent("node-a", isDirectory: true)
+        let dirB = tempRoot.appendingPathComponent("node-b", isDirectory: true)
+
+        let peerB = try VpnFFIBridge(
+            settings: .standard,
+            stateDir: dirB,
+            nodeName: "peer-b",
+            listenAddr: "127.0.0.1:0",
+            useDefaultRelays: false
+        )
+        defer { peerB.shutdown() }
+        try peerB.start()
+        let peerBSnap = try VpnSnapshotDecoder.decode(try peerB.snapshotJson())
+        let peerBHex = peerBSnap.local.nodeId
+        let peerBUri = try peerB.shareUri(
+            options: ShareUriOptions(permanentPrivate: true, embedOperatorRelays: false, includeDirectLanHint: true)
+        )
+
+        let settingsA = NcmeshSettings(bundle: .init(stateDirectoryOverridePath: dirA.path))
+        let store = VpnStore(
+            settings: settingsA,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        await store.waitForPendingOperations()
+
+        // Default posture: inbound pairing allowed, 0 revoked peers.
+        #expect(store.inboundPairingAllowed == true)
+        #expect(store.revokedPeersCount == 0)
+        #expect(store.identities.first?.inboundPairingAllowed == true)
+        #expect(store.identities.first?.splitDnsEnabled == true)
+
+        // Lock inbound pairing -> false reflected in both snapshot and identities summary.
+        store.setInboundPairingAllowed(false)
+        await store.waitForPendingOperations()
+        #expect(store.lastEngineError == nil)
+        #expect(store.inboundPairingAllowed == false)
+        #expect(store.identities.first?.inboundPairingAllowed == false)
+
+        // Unlock inbound pairing -> true.
+        store.setInboundPairingAllowed(true)
+        await store.waitForPendingOperations()
+        #expect(store.inboundPairingAllowed == true)
+
+        // Pair peer B, disconnect peer B (does NOT remove or revoke), then remove peer B (increments revokedPeersCount).
+        #expect(store.importPeer(uri: peerBUri))
+        await store.waitForPendingOperations()
+        #expect(store.peers.contains(where: { $0.nodeIdHex == peerBHex }))
+
+        store.disconnectPeer(peerId: peerBHex)
+        await store.waitForPendingOperations()
+        #expect(store.lastEngineError == nil)
+        #expect(store.peers.contains(where: { $0.nodeIdHex == peerBHex }))
+        #expect(store.revokedPeersCount == 0)
+
+        store.removePeer(peerId: peerBHex)
+        await store.waitForPendingOperations()
+        #expect(!store.peers.contains(where: { $0.nodeIdHex == peerBHex }))
+        #expect(store.revokedPeersCount >= 1)
+
+        await store.shutdownAsync()
+
+        // Verify ExtensionIPCClient encodes disconnect_peer & set_inbound_pairing_allowed.
+        let transport = MockIPCTransport { obj in
+            let action = obj["action"] as? String ?? ""
+            switch action {
+            case "disconnect_peer":
+                #expect(obj["peer_id"] as? String == peerBHex)
+                #expect(obj["identity_id"] as? String == "work")
+                return Data(#"{"ok":true}"#.utf8)
+            case "set_inbound_pairing_allowed":
+                #expect(obj["allowed"] as? Bool == false)
+                #expect(obj["identity_id"] as? String == "work")
+                return Data(#"{"ok":true}"#.utf8)
+            default:
+                return Data(#"{"ok":false,"error":"unexpected"}"#.utf8)
+            }
+        }
+        let ipc = ExtensionIPCClient(transport: transport)
+        try await ipc.disconnectPeer(peerId: peerBHex, identityId: "work")
+        try await ipc.setInboundPairingAllowed(false, identityId: "work")
+    }
+
+    @Test("LocalMcpServer hardens HTTP (chunked, dup Content-Length, DELETE, 202, 404, 401 WWW-Authenticate, [::1], 504 timeout) and manages 0600 local-mcp.json + stdio bridge")
+    func localMcpServerHardeningAndDiscoveryFileLifecycle() async throws {
+        struct ControlledHandler: LocalMcpRequestHandling {
+            let sleepMs: UInt64
+            func callTool(name: String, arguments: [String: Any]) async -> LocalMcpToolResult {
+                if sleepMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(sleepMs))
+                }
+                return LocalMcpToolResult.json(["ok": true, "tool": name])
+            }
+            func listResources() async -> [LocalMcpResource] { [] }
+            func readResource(uri: String) async -> LocalMcpResourceContent? { nil }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-mcp-hardening-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let discoveryURL = tempRoot.appendingPathComponent("local-mcp.json")
+
+        let fastSettings = NcmeshSettings(
+            localMcp: .init(maxRequestBytes: 512, dispatchTimeoutSeconds: 2.0)
+        )
+        let server = LocalMcpServer(
+            settings: fastSettings,
+            handler: ControlledHandler(sleepMs: 0),
+            discoveryFileURL: discoveryURL
+        )
+        let port = try server.start(preferredPort: 0)
+        defer { server.stop() }
+        let token = server.currentToken
+
+        // 1. Discovery file exists with 0600 permissions and valid loopback URL/port/pid.
+        #expect(FileManager.default.fileExists(atPath: discoveryURL.path))
+        let perms = (try FileManager.default.attributesOfItem(atPath: discoveryURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+        let discovered = try LocalMcpStdioBridge.readDiscoveryURL(from: discoveryURL)
+        #expect(discovered.absoluteString == "http://127.0.0.1:\(port)/mcp/\(token)")
+        #expect(LocalMcpStdioBridge.validatedLoopbackEndpoint("http://evil.example:\(port)/mcp/\(token)") == nil)
+        #expect(LocalMcpStdioBridge.validatedLoopbackEndpoint("http://[::1]:\(port)/mcp/\(token)") != nil)
+        #expect(LocalMcpServer.isAllowedLoopbackHost("[::1]:\(port)", port: port))
+        #expect(LocalMcpServer.isAllowedLoopbackHost("[::1]", port: port))
+
+        // 2. Chunked POST decoding (split across 2 chunks) + trailing slash /mcp/<token>/ + charset param.
+        let pingBody = #"{"jsonrpc":"2.0","id":7,"method":"ping"}"#
+        let splitIdx = pingBody.index(pingBody.startIndex, offsetBy: 15)
+        let part1 = String(pingBody[..<splitIdx])
+        let part2 = String(pingBody[splitIdx...])
+        let chunkedReq =
+            "POST /mcp/\(token)/ HTTP/1.1\r\n" +
+            "Host: [::1]:\(port)\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Transfer-Encoding: chunked\r\n\r\n" +
+            "\(String(part1.utf8.count, radix: 16))\r\n\(part1)\r\n" +
+            "\(String(part2.utf8.count, radix: 16))\r\n\(part2)\r\n" +
+            "0\r\n\r\n"
+        let chunkedResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: chunkedReq)
+        #expect(chunkedResp.statusLine.contains("200 OK"))
+        #expect(chunkedResp.body.contains("\"id\":7"))
+
+        // 3. Oversized chunked body -> 413 Payload Too Large.
+        let bigChunk = String(repeating: "a", count: 600)
+        let bigChunkedReq =
+            "POST /mcp/\(token) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Transfer-Encoding: chunked\r\n\r\n" +
+            "\(String(bigChunk.utf8.count, radix: 16))\r\n\(bigChunk)\r\n0\r\n\r\n"
+        let bigResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: bigChunkedReq)
+        #expect(bigResp.statusLine.contains("413"))
+
+        // 4. Malformed chunked size -> 400 Bad Request.
+        let badChunkReq =
+            "POST /mcp/\(token) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Transfer-Encoding: chunked\r\n\r\n" +
+            "ZZZZ\r\nhello\r\n0\r\n\r\n"
+        let badChunkResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: badChunkReq)
+        #expect(badChunkResp.statusLine.contains("400"))
+
+        // 5. Conflicting duplicate Content-Length headers -> 400 Bad Request.
+        let dupClReq =
+            "POST /mcp/\(token) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: 2\r\n" +
+            "Content-Length: 4\r\n\r\n" +
+            "{}"
+        let dupClResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: dupClReq)
+        #expect(dupClResp.statusLine.contains("400"))
+
+        // 6. Content-Type media type split on ';' rejects application/json-evil (415).
+        let evilCtReq =
+            "POST /mcp/\(token) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json-evil\r\n" +
+            "Content-Length: \(pingBody.utf8.count)\r\n\r\n" +
+            pingBody
+        let evilCtResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: evilCtReq)
+        #expect(evilCtResp.statusLine.contains("415"))
+
+        // 7. DELETE returns 200 OK with body {"ok":true}.
+        let delReq =
+            "DELETE /mcp/\(token) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n\r\n"
+        let delResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: delReq)
+        #expect(delResp.statusLine.contains("200 OK"))
+        #expect(delResp.body == #"{"ok":true}"#)
+
+        // 8. 202 Accepted omits Content-Type header!
+        let notifBody = #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let notifReq =
+            "POST /mcp/ HTTP/1.1\r\n" +
+            "Host: localhost:\(port)\r\n" +
+            "Authorization: Bearer \(token)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: \(notifBody.utf8.count)\r\n\r\n" +
+            notifBody
+        let notifResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: notifReq)
+        #expect(notifResp.statusLine.contains("202 Accepted"))
+        #expect(notifResp.headers["content-type"] == nil)
+
+        // 9. Non-/mcp path returns 404 Not Found.
+        let notFoundReq =
+            "POST /other/path HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: 2\r\n\r\n{}"
+        let notFoundResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: notFoundReq)
+        #expect(notFoundResp.statusLine.contains("404 Not Found"))
+
+        // 10. 401 Unauthorized emits WWW-Authenticate: Bearer realm="ncmesh-mcp".
+        let unauthReq =
+            "POST /mcp HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(port)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: 2\r\n\r\n{}"
+        let unauthResp = try Self.sendRawLoopbackHttp(port: port, rawRequest: unauthReq)
+        #expect(unauthResp.statusLine.contains("401 Unauthorized"))
+        #expect(unauthResp.headers["www-authenticate"] == #"Bearer realm="ncmesh-mcp""#)
+
+        // 11. LocalMcpStdioBridge forwards 200 JSON response line and returns .acceptedNoContent on 202.
+        let bridgePing = LocalMcpStdioBridge.forwardLine(pingBody, to: discovered)
+        if case .responseLine(let line) = bridgePing {
+            #expect(line.contains("\"id\":7"))
+        } else {
+            Issue.record("Expected .responseLine, got \(bridgePing)")
+        }
+        let bridgeNotif = LocalMcpStdioBridge.forwardLine(notifBody, to: discovered)
+        #expect(bridgeNotif == .acceptedNoContent)
+
+        // 12. rotateToken() updates discovery file atomically; stop() deletes discovery file cleanly.
+        let newToken = try server.rotateToken()
+        let rotatedDiscovered = try LocalMcpStdioBridge.readDiscoveryURL(from: discoveryURL)
+        #expect(rotatedDiscovered.absoluteString == "http://127.0.0.1:\(port)/mcp/\(newToken)")
+        server.stop()
+        #expect(!FileManager.default.fileExists(atPath: discoveryURL.path))
+
+        // 13. Stalled handler returns 504 Gateway Timeout within dispatchTimeoutSeconds.
+        let slowDiscovery = tempRoot.appendingPathComponent("slow-mcp.json")
+        let slowSettings = NcmeshSettings(localMcp: .init(dispatchTimeoutSeconds: 0.15))
+        let slowServer = LocalMcpServer(
+            settings: slowSettings,
+            handler: ControlledHandler(sleepMs: 1500),
+            discoveryFileURL: slowDiscovery
+        )
+        let slowPort = try slowServer.start(preferredPort: 0)
+        defer { slowServer.stop() }
+        let callBody = #"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"slow","arguments":{}}}"#
+        let slowReq =
+            "POST /mcp/\(slowServer.currentToken) HTTP/1.1\r\n" +
+            "Host: 127.0.0.1:\(slowPort)\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: \(callBody.utf8.count)\r\n\r\n" +
+            callBody
+        let slowResp = try Self.sendRawLoopbackHttp(port: slowPort, rawRequest: slowReq)
+        #expect(slowResp.statusLine.contains("504 Gateway Timeout"))
+    }
+
+    @Test("Expanded MCP tools (mesh_pair_local, exit tools, disconnect, inbound pairing lock) and unified identity_list schema across live, SYSX, and preview")
+    @MainActor
+    func expandedMcpToolsAndUnifiedIdentityListSchema() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ncmesh-mcp-tools-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let settings = NcmeshSettings(bundle: .init(stateDirectoryOverridePath: tempRoot.path))
+        let store = VpnStore(
+            settings: settings,
+            initialMode: .liveLocal,
+            autoStartHeartbeat: false,
+            backendFactory: { cfg in
+                try VpnFFIBridge(settings: cfg, listenAddr: "127.0.0.1:0", useDefaultRelays: false)
+            },
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        await store.waitForPendingOperations()
+
+        // Verify ready-to-paste stdio config snippet.
+        let stdioConfig = store.localMcpStdioConfigJson
+        #expect(stdioConfig.contains("--mcp-stdio"))
+        #expect(stdioConfig.contains("mcpServers"))
+
+        store.setLocalMcpEnabled(true, preferredPort: 0)
+        let endpointUrl = try #require(store.localMcpEndpointURL.flatMap(URL.init(string:)))
+
+        func callMcpTool(_ name: String, arguments: [String: Any] = [:]) async throws -> (text: String, isError: Bool) {
+            let rpc: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": name, "arguments": arguments]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: rpc)
+            var req = URLRequest(url: endpointUrl)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = data
+            let (respData, resp) = try await URLSession.shared.data(for: req)
+            let http = try #require(resp as? HTTPURLResponse)
+            #expect(http.statusCode == 200)
+            let obj = try #require(JSONSerialization.jsonObject(with: respData) as? [String: Any])
+            let result = try #require(obj["result"] as? [String: Any])
+            let content = try #require(result["content"] as? [[String: Any]])
+            let text = try #require(content.first?["text"] as? String)
+            let isError = (result["isError"] as? Bool) ?? false
+            return (text, isError)
+        }
+
+        // Verify tools/list advertises all 6 new tools.
+        let listReqData = Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#.utf8)
+        var listReq = URLRequest(url: endpointUrl)
+        listReq.httpMethod = "POST"
+        listReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        listReq.httpBody = listReqData
+        let (listRespData, _) = try await URLSession.shared.data(for: listReq)
+        let listRespText = String(decoding: listRespData, as: UTF8.self)
+        for toolName in [
+            "mesh_set_peer_exit_allowed",
+            "mesh_system_exit_status",
+            "mesh_clear_system_exit",
+            "mesh_pair_local",
+            "mesh_disconnect_peer",
+            "mesh_set_inbound_pairing_allowed"
+        ] {
+            #expect(listRespText.contains(toolName))
+        }
+
+        // Create two simultaneous ephemeral identities and pair them locally via mesh_pair_local.
+        let (_, errA) = try await callMcpTool("identity_create", arguments: ["name": "agent-a", "ephemeral": true, "auto_start": true])
+        #expect(!errA)
+        let (_, errB) = try await callMcpTool("identity_create", arguments: ["name": "agent-b", "ephemeral": true, "auto_start": true])
+        #expect(!errB)
+
+        let (pairOut, pairErr) = try await callMcpTool("mesh_pair_local", arguments: ["a": "agent-a", "b": "agent-b"])
+        #expect(!pairErr)
+        #expect(pairOut.contains("\"paired\":true"))
+        // Strict security invariant: NEVER leak raw ncmesh:// URIs in tool output!
+        #expect(!pairOut.contains("ncmesh://"))
+
+        // Fetch unified identity_list in .liveLocal and check all required fields.
+        let requiredIdentityKeys: Set<String> = [
+            "id", "kind", "generation", "ephemeral", "running", "relay_only",
+            "split_dns_enabled", "inbound_pairing_allowed", "exit_node_id", "exit_node_name",
+            "node_id", "short_id", "overlay_ipv6", "cgnat_ipv4",
+            "peers_online", "peers_total", "rx_mbps", "tx_mbps", "dns_bindings_count"
+        ]
+
+        let (liveListText, liveListErr) = try await callMcpTool("identity_list")
+        #expect(!liveListErr)
+        let liveListObj = try #require(JSONSerialization.jsonObject(with: Data(liveListText.utf8)) as? [String: Any])
+        #expect(liveListObj["focused_identity"] as? String == "default")
+        #expect(liveListObj["system_exit"] as? [String: Any] != nil)
+        let liveRows = try #require(liveListObj["identities"] as? [[String: Any]])
+        #expect(liveRows.count == 3)
+        for row in liveRows {
+            #expect(requiredIdentityKeys.isSubset(of: Set(row.keys)))
+        }
+        let agentBRow = try #require(liveRows.first(where: { $0["id"] as? String == "agent-b" }))
+        let agentBNodeId = try #require(agentBRow["node_id"] as? String)
+        #expect(agentBNodeId.count == 96)
+
+        // Authorize agent-b as exit on agent-a, activate exit, inspect mesh_system_exit_status, then clear.
+        let (_, allowErr) = try await callMcpTool(
+            "mesh_set_peer_exit_allowed",
+            arguments: ["identity": "agent-a", "peer_id": agentBNodeId, "allowed": true]
+        )
+        #expect(!allowErr)
+
+        let (_, setExitErr) = try await callMcpTool(
+            "mesh_set_exit_node",
+            arguments: ["identity": "agent-a", "peer": agentBNodeId]
+        )
+        #expect(!setExitErr)
+
+        let (exitStatusText, exitStatusErr) = try await callMcpTool("mesh_system_exit_status")
+        #expect(!exitStatusErr)
+        let exitStatusObj = try #require(JSONSerialization.jsonObject(with: Data(exitStatusText.utf8)) as? [String: Any])
+        #expect(exitStatusObj["state"] as? String == "active")
+        #expect(exitStatusObj["owning_identity"] as? String == "agent-a")
+        #expect(exitStatusObj["peer_id"] as? String == agentBNodeId)
+
+        let (clearText, clearErr) = try await callMcpTool("mesh_clear_system_exit")
+        #expect(!clearErr)
+        #expect(clearText.contains("agent-a"))
+
+        let (clearedStatusText, _) = try await callMcpTool("mesh_system_exit_status")
+        let clearedStatusObj = try #require(JSONSerialization.jsonObject(with: Data(clearedStatusText.utf8)) as? [String: Any])
+        #expect(clearedStatusObj["state"] as? String == "none")
+
+        // Test mesh_disconnect_peer and mesh_set_inbound_pairing_allowed via MCP.
+        let (discText, discErr) = try await callMcpTool(
+            "mesh_disconnect_peer",
+            arguments: ["identity": "agent-a", "peer_id": agentBNodeId]
+        )
+        #expect(!discErr)
+        #expect(discText.contains("\"disconnected\":true"))
+
+        let (lockText, lockErr) = try await callMcpTool(
+            "mesh_set_inbound_pairing_allowed",
+            arguments: ["identity": "agent-a", "allowed": false]
+        )
+        #expect(!lockErr)
+        #expect(lockText.contains("\"inbound_pairing_allowed\":false"))
+
+        let (afterLockListText, _) = try await callMcpTool("identity_list")
+        let afterLockObj = try #require(JSONSerialization.jsonObject(with: Data(afterLockListText.utf8)) as? [String: Any])
+        let afterLockRows = try #require(afterLockObj["identities"] as? [[String: Any]])
+        let updatedA = try #require(afterLockRows.first(where: { $0["id"] as? String == "agent-a" }))
+        #expect(updatedA["inbound_pairing_allowed"] as? Bool == false)
+
+        await store.shutdownAsync()
+
+        // Verify unified identity_list schema in .preview mode.
+        let previewStore = VpnStore(
+            settings: .standard,
+            initialMode: .preview,
+            autoStartHeartbeat: false,
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        let previewRes = await previewStore.executeLocalMcpTool(name: "identity_list", argumentsJsonData: Data("{}".utf8))
+        #expect(!previewRes.isError)
+        let previewObj = try #require(JSONSerialization.jsonObject(with: Data(previewRes.text.utf8)) as? [String: Any])
+        #expect(previewObj["focused_identity"] as? String == "default")
+        #expect(previewObj["system_exit"] as? [String: Any] != nil)
+        let previewRows = try #require(previewObj["identities"] as? [[String: Any]])
+        #expect(!previewRows.isEmpty)
+        for row in previewRows {
+            #expect(requiredIdentityKeys.isSubset(of: Set(row.keys)))
+        }
+        await previewStore.shutdownAsync()
+
+        // Verify unified identity_list schema in .systemExtension mode.
+        let sysxTransport = MockIPCTransport { obj in
+            switch obj["action"] as? String ?? "" {
+            case "list_identities":
+                return Data("""
+                {
+                  "identities": [
+                    {
+                      "id": "default", "kind": "default", "generation": 0, "ephemeral": false,
+                      "running": true, "relay_only": false, "split_dns_enabled": true,
+                      "inbound_pairing_allowed": false, "exit_node_id": null, "exit_node_name": null,
+                      "node_id": "\(String(repeating: "aa", count: 48))", "short_id": "aaaaaaaa",
+                      "overlay_ipv6": "fd00::1", "cgnat_ipv4": "100.64.0.1",
+                      "peers_online": 1, "peers_total": 2, "rx_mbps": 1.5, "tx_mbps": 0.5, "dns_bindings_count": 1
+                    }
+                  ],
+                  "active_local_ipv6_addrs": ["fd00::1"],
+                  "active_local_ipv4_addrs": ["100.64.0.1"],
+                  "all_underlay_excluded_ips": []
+                }
+                """.utf8)
+            case "get_snapshot":
+                return Data(makeStubSnapshotJson().utf8)
+            default:
+                return Data(#"{"ok":true}"#.utf8)
+            }
+        }
+        let sysxStore = VpnStore(
+            settings: .standard,
+            initialMode: .systemExtension,
+            autoStartHeartbeat: false,
+            backendFactory: { _ in RecordingBackend(snapshotJson: makeStubSnapshotJson()) },
+            tunnelController: TunnelController(ipcClient: ExtensionIPCClient(transport: sysxTransport)),
+            autoDetectSystemExtension: false,
+            autoStartLocalMcp: false
+        )
+        await sysxStore.waitForPendingOperations()
+        let sysxRes = await sysxStore.executeLocalMcpTool(name: "identity_list", argumentsJsonData: Data("{}".utf8))
+        #expect(!sysxRes.isError)
+        let sysxObj = try #require(JSONSerialization.jsonObject(with: Data(sysxRes.text.utf8)) as? [String: Any])
+        #expect(sysxObj["focused_identity"] as? String == "default")
+        #expect(sysxObj["system_exit"] as? [String: Any] != nil)
+        let sysxRows = try #require(sysxObj["identities"] as? [[String: Any]])
+        #expect(sysxRows.count == 1)
+        #expect(requiredIdentityKeys.isSubset(of: Set(sysxRows[0].keys)))
+        #expect(sysxRows[0]["inbound_pairing_allowed"] as? Bool == false)
+        #expect(sysxRows[0]["rx_mbps"] as? Double == 1.5)
+        await sysxStore.shutdownAsync()
     }
 }

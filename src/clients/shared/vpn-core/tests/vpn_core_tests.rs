@@ -4938,3 +4938,517 @@ fn ffi_multi_identity_lifecycle_separate_seed_dir_dns_and_backup_roundtrip() {
     );
     unsafe { ncmesh_vpn_destroy(handle) };
 }
+
+#[tokio::test]
+async fn revoked_peer_is_blocked_from_reenrolling_and_explicit_repair_unrevokes_and_persists() {
+    let settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let dir_c = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("alpha".into());
+    cfg_a.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_a.settings = settings.clone();
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("bravo".into());
+    cfg_b.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_b.settings = settings.clone();
+
+    let mut cfg_c = VpnConfig::new(dir_c.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_c.node_name = Some("charlie".into());
+    cfg_c.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_c.settings = settings.clone();
+
+    let eng_a = VpnEngine::new(cfg_a.clone()).unwrap();
+    let eng_b = VpnEngine::new(cfg_b.clone()).unwrap();
+    let eng_c = VpnEngine::new(cfg_c).unwrap();
+
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+    eng_c.start_async().await.unwrap();
+
+    let uri_a = eng_a.share_uri_async(true, false, true).await.unwrap();
+    let uri_b = eng_b.share_uri_async(true, false, true).await.unwrap();
+    let uri_c = eng_c.share_uri_async(true, false, true).await.unwrap();
+    let id_b = eng_b.local_identity().unwrap().node_id;
+
+    // Pair both B and C onto A.
+    eng_a.pair_uri_async(&uri_b).await.unwrap();
+    eng_a.pair_uri_async(&uri_c).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap_a = eng_a.snapshot_json();
+        if snap_a.contains("\"peers_online\":2")
+            && eng_b.snapshot_json().contains("\"peers_online\":1")
+            && eng_c.snapshot_json().contains("\"peers_online\":1")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial pairing timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Remove B from A:
+    // - Revokes B immediately via connect_hook + handle.disconnect_peer(id_b, 1).
+    // - Does NOT restart MeshService (C stays online with zero drop!).
+    // - Deletes B's .contact on disk while preserving .seq/.floor.
+    eng_a.remove_peer_async("bravo").await.unwrap();
+    let contact_b = dir_a.path().join("peers").join(format!("{id_b}.contact"));
+    assert!(
+        !contact_b.exists(),
+        "removed peer .contact must be deleted on disk"
+    );
+
+    let snap_after_remove = eng_a.snapshot_json();
+    assert!(
+        snap_after_remove.contains("\"revoked_peers_count\":1"),
+        "{snap_after_remove}"
+    );
+    assert!(
+        snap_after_remove.contains("\"peers_total\":1"),
+        "{snap_after_remove}"
+    );
+    assert!(
+        snap_after_remove.contains("\"peers_online\":1"),
+        "removing B must leave C online without restarting MeshService: {snap_after_remove}"
+    );
+
+    // Wait past several status_poll_interval ticks and have B repeatedly try to re-enroll
+    // using A's permanent private URI -> MUST stay blocked & never resurrected in A's Router!
+    let _ = eng_b.pair_uri_async(&uri_a).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let snap_still_blocked = eng_a.snapshot_json();
+    assert!(
+        snap_still_blocked.contains("\"peers_total\":1"),
+        "revoked peer B must NEVER re-enroll or be resurrected by status poll: {snap_still_blocked}"
+    );
+    assert!(
+        snap_still_blocked.contains("\"revoked_peers_count\":1"),
+        "{snap_still_blocked}"
+    );
+    assert!(
+        !snap_still_blocked.contains(&id_b.to_string()),
+        "revoked peer B must not appear in snapshot: {snap_still_blocked}"
+    );
+
+    // Explicit re-pair of B on A in the SAME run MUST unrevoke B, reconnect, AND recreate
+    // `<state_dir>/peers/<id_b>.contact` on disk so it survives subsequent restarts!
+    // Allow up to 20s because if B won the initiator tie-break, B's blocked handshake attempt
+    // may sit in `HANDSHAKE_TIMEOUT_MS` (~10s) before retrying on A's fresh enrollment path.
+    eng_a.pair_uri_async(&uri_b).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let snap_a = eng_a.snapshot_json();
+        if snap_a.contains("\"peers_online\":2")
+            && snap_a.contains("\"revoked_peers_count\":0")
+            && contact_b.exists()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "explicit re-pair of previously revoked peer timed out (contact_exists={}): {}",
+            contact_b.exists(),
+            snap_a
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify B persists cleanly across a full restart of A!
+    eng_a.stop_async().await.unwrap();
+    drop(eng_a);
+
+    let eng_a2 = VpnEngine::new(cfg_a).unwrap();
+    eng_a2.start_async().await.unwrap();
+    let snap_restarted = eng_a2.snapshot_json();
+    assert!(
+        snap_restarted.contains(&id_b.to_string()),
+        "re-paired peer B must survive restart via recreated .contact: {snap_restarted}"
+    );
+    assert!(
+        snap_restarted.contains("\"revoked_peers_count\":0"),
+        "{snap_restarted}"
+    );
+
+    eng_a2.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+    eng_c.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_pairing_lock_blocks_unknown_peers_and_persists_across_restart() {
+    let settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("locked-host".into());
+    cfg_a.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_a.settings = settings.clone();
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("stranger".into());
+    cfg_b.address_space_override = Some(AddressSpacePlan::canonical());
+    cfg_b.settings = settings.clone();
+
+    let eng_a = VpnEngine::new(cfg_a.clone()).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    // Default is inbound_pairing_allowed = true.
+    assert!(
+        eng_a
+            .snapshot_json()
+            .contains("\"inbound_pairing_allowed\":true")
+    );
+
+    // Lock inbound pairing on A live (no restart).
+    eng_a.set_inbound_pairing_allowed(false).unwrap();
+    assert!(
+        eng_a
+            .snapshot_json()
+            .contains("\"inbound_pairing_allowed\":false")
+    );
+
+    // Unknown peer B tries to enroll inbound using A's permanent private URI -> MUST be blocked!
+    let uri_a = eng_a.share_uri_async(true, false, true).await.unwrap();
+    eng_b.pair_uri_async(&uri_a).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        eng_a.snapshot_json().contains("\"peers_total\":0"),
+        "locked host must reject unknown inbound peer: {}",
+        eng_a.snapshot_json()
+    );
+    assert!(
+        eng_b.snapshot_json().contains("\"peers_online\":0"),
+        "stranger must not establish session against locked host: {}",
+        eng_b.snapshot_json()
+    );
+
+    // Verify `inbound_pairing_allowed = false` persists across restart.
+    eng_a.stop_async().await.unwrap();
+    drop(eng_a);
+    let eng_a2 = VpnEngine::new(cfg_a).unwrap();
+    assert!(
+        eng_a2
+            .snapshot_json()
+            .contains("\"inbound_pairing_allowed\":false")
+    );
+    eng_a2.start_async().await.unwrap();
+
+    // Unlocking inbound pairing allows B (using fresh URI for A2's port) to pair inbound!
+    eng_a2.set_inbound_pairing_allowed(true).unwrap();
+    let uri_a2 = eng_a2.share_uri_async(true, false, true).await.unwrap();
+    eng_b.pair_uri_async(&uri_a2).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if eng_a2.snapshot_json().contains("\"peers_online\":1")
+            && eng_b.snapshot_json().contains("\"peers_online\":1")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unlocking inbound pairing should allow peer to connect"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    eng_a2.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_pair_uri_rolls_back_cleanly_without_ghost_peers() {
+    let settings = VpnSettings::default().with_status_poll_interval(Duration::from_millis(50));
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let mut cfg_a = VpnConfig::new(dir_a.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_a.node_name = Some("node-a".into());
+    cfg_a.settings = settings.clone();
+
+    let mut cfg_b = VpnConfig::new(dir_b.path(), "127.0.0.1:0".parse().unwrap());
+    cfg_b.node_name = Some("node-b".into());
+    cfg_b.settings = settings.clone();
+
+    let eng_a = VpnEngine::new(cfg_a).unwrap();
+    let eng_b = VpnEngine::new(cfg_b).unwrap();
+    eng_a.start_async().await.unwrap();
+    eng_b.start_async().await.unwrap();
+
+    // 1. Pairing with own URI MUST fail before mutating Router or writing desktop state.
+    let self_uri = eng_a.share_uri_async(true, false, true).await.unwrap();
+    let self_err = eng_a.pair_uri_async(&self_uri).await.unwrap_err();
+    assert!(
+        matches!(self_err, VpnError::InvalidArgument(_)),
+        "{self_err}"
+    );
+    assert!(eng_a.snapshot_json().contains("\"peers_total\":0"));
+
+    // 2. Pairing with a public-only URI (no invite) for an unknown peer fails in `connect_address`
+    //    and MUST roll back cleanly without leaving any ghost peer in Router or on disk!
+    let pub_uri_b = eng_b.share_uri_async(false, false, false).await.unwrap();
+    let id_b = eng_b.local_identity().unwrap().node_id;
+    assert!(eng_a.pair_uri_async(&pub_uri_b).await.is_err());
+
+    let snap_a = eng_a.snapshot_json();
+    assert!(
+        snap_a.contains("\"peers_total\":0"),
+        "failed pair_uri must roll back without ghost peer: {snap_a}"
+    );
+    assert!(!snap_a.contains(&id_b.to_string()), "{snap_a}");
+    let tsv_path = dir_a.path().join("vpn_desktop_state.tsv");
+    if tsv_path.exists() {
+        let tsv = std::fs::read_to_string(&tsv_path).unwrap();
+        assert!(
+            !tsv.contains(&id_b.to_string()),
+            "failed pair_uri must not persist ghost peer to disk: {tsv}"
+        );
+    }
+
+    eng_a.stop_async().await.unwrap();
+    eng_b.stop_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn hub_default_backup_import_guard_protects_persistent_children() {
+    let settings = VpnSettings::default()
+        .with_status_poll_interval(Duration::from_millis(50))
+        .with_backup_kdf_iterations(128, 64);
+
+    let hub_dir = tempdir().unwrap();
+    let ext_dir = tempdir().unwrap();
+
+    let mut hub_cfg = VpnConfig::new(hub_dir.path(), "127.0.0.1:0".parse().unwrap());
+    hub_cfg.node_name = Some("main-host".into());
+    hub_cfg.address_space_override = Some(AddressSpacePlan::canonical());
+    hub_cfg.settings = settings.clone();
+
+    let hub = MultiIdentityHub::new(hub_cfg).unwrap();
+    hub.start_async().await.unwrap();
+    hub.create_identity_async("work", false, false)
+        .await
+        .unwrap();
+    hub.create_identity_async("scratch", true, false)
+        .await
+        .unwrap();
+
+    // Create an external backup with a DIFFERENT NodeId.
+    std::fs::write(ext_dir.path().join(".crypto_seed"), [0x77u8; 32]).unwrap();
+    let ext_backup =
+        export_identity_backup(ext_dir.path(), None, "guard-test-pass", &settings).unwrap();
+
+    // 1. Importing a DIFFERENT identity into "default" while persistent child "work" exists
+    //    MUST be refused AND leave "default" running undisturbed!
+    let err = hub
+        .import_identity_backup_async("default", &ext_backup.armored, "guard-test-pass")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("work") && msg.contains("persistent child"),
+        "expected clear error mentioning persistent child 'work', got: {msg}"
+    );
+    assert!(
+        hub.snapshot_json().contains("\"running\":true"),
+        "refused default import must not stop running default tunnel"
+    );
+
+    // 2. Importing a backup of the SAME "default" identity MUST succeed even with "work" present.
+    let same_backup =
+        export_identity_backup(hub_dir.path(), None, "guard-test-pass", &settings).unwrap();
+    let same_res = hub
+        .import_identity_backup_async("default", &same_backup.armored, "guard-test-pass")
+        .await
+        .unwrap();
+    assert!(same_res.same_identity);
+
+    // 3. After deleting persistent child "work" (only ephemeral "scratch" remains), importing
+    //    the different external backup into "default" is allowed!
+    hub.delete_identity_async("work").await.unwrap();
+    let replaced = hub
+        .import_identity_backup_async("default", &ext_backup.armored, "guard-test-pass")
+        .await
+        .unwrap();
+    assert!(!replaced.same_identity);
+    assert_eq!(replaced.node_id, ext_backup.node_id);
+
+    hub.stop_all_async().await.unwrap();
+}
+
+#[test]
+fn ffi_disconnect_peer_and_inbound_pairing_allowed_roundtrip() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let dir_a_c = CString::new(dir_a.path().to_str().unwrap()).unwrap();
+    let dir_b_c = CString::new(dir_b.path().to_str().unwrap()).unwrap();
+    let listen_c = CString::new("127.0.0.1:0").unwrap();
+    let name_a_c = CString::new("ffi-a").unwrap();
+    let name_b_c = CString::new("ffi-b").unwrap();
+    let work_c = CString::new("work").unwrap();
+    let bad_hex_c = CString::new("not-a-valid-node-id").unwrap();
+
+    // Null / invalid argument checks.
+    assert_eq!(
+        unsafe { ncmesh_vpn_set_inbound_pairing_allowed(std::ptr::null_mut(), false) },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe {
+            ncmesh_vpn_identity_set_inbound_pairing_allowed(
+                std::ptr::null_mut(),
+                work_c.as_ptr(),
+                false,
+            )
+        },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_disconnect_peer(std::ptr::null_mut(), bad_hex_c.as_ptr()) },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe {
+            ncmesh_vpn_identity_disconnect_peer(
+                std::ptr::null_mut(),
+                work_c.as_ptr(),
+                bad_hex_c.as_ptr(),
+            )
+        },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+
+    let ha = unsafe {
+        ncmesh_vpn_create(
+            dir_a_c.as_ptr(),
+            std::ptr::null(),
+            name_a_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+        )
+    };
+    let hb = unsafe {
+        ncmesh_vpn_create(
+            dir_b_c.as_ptr(),
+            std::ptr::null(),
+            name_b_c.as_ptr(),
+            listen_c.as_ptr(),
+            false,
+            false,
+        )
+    };
+    assert!(!ha.is_null());
+    assert!(!hb.is_null());
+
+    assert_eq!(unsafe { ncmesh_vpn_start(ha) }, NCMESH_VPN_OK);
+    assert_eq!(unsafe { ncmesh_vpn_start(hb) }, NCMESH_VPN_OK);
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_create(ha, work_c.as_ptr(), false, true) },
+        NCMESH_VPN_OK
+    );
+
+    // Invalid peer hex rejected cleanly.
+    assert_eq!(
+        unsafe { ncmesh_vpn_disconnect_peer(ha, bad_hex_c.as_ptr()) },
+        NCMESH_VPN_ERR_INVALID_ARG
+    );
+
+    // Toggle inbound_pairing_allowed on "default" and "work" via C FFI, and verify BOTH
+    // `snapshot_json` AND `identities_json` expose `split_dns_enabled` and `inbound_pairing_allowed`.
+    assert_eq!(
+        unsafe { ncmesh_vpn_set_inbound_pairing_allowed(ha, false) },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_set_inbound_pairing_allowed(ha, work_c.as_ptr(), false) },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_set_split_dns(ha, work_c.as_ptr(), false) },
+        NCMESH_VPN_OK
+    );
+
+    let ids_ptr = unsafe { ncmesh_vpn_identities_json(ha) };
+    let ids_json = unsafe { CStr::from_ptr(ids_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(ids_ptr) };
+    assert!(
+        ids_json.contains("\"split_dns_enabled\":true,\"inbound_pairing_allowed\":false"),
+        "default identity should expose split_dns_enabled=true & inbound_pairing_allowed=false: {ids_json}"
+    );
+    assert!(
+        ids_json.contains("\"split_dns_enabled\":false,\"inbound_pairing_allowed\":false"),
+        "work identity should expose split_dns_enabled=false & inbound_pairing_allowed=false: {ids_json}"
+    );
+
+    // Re-enable inbound pairing on "default" and pair B onto "default" and "work".
+    assert_eq!(
+        unsafe { ncmesh_vpn_set_inbound_pairing_allowed(ha, true) },
+        NCMESH_VPN_OK
+    );
+    let uri_b_ptr = unsafe { ncmesh_vpn_share_uri(hb, true, false, true) };
+    assert!(!uri_b_ptr.is_null());
+    assert_eq!(unsafe { ncmesh_vpn_pair_uri(ha, uri_b_ptr) }, NCMESH_VPN_OK);
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_pair_uri(ha, work_c.as_ptr(), uri_b_ptr) },
+        NCMESH_VPN_OK
+    );
+    unsafe { ncmesh_vpn_free_string(uri_b_ptr) };
+
+    // Wait for B to connect to default on ha.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let peer_b_hex = loop {
+        let snap_ptr = unsafe { ncmesh_vpn_snapshot_json(ha) };
+        let snap = unsafe { CStr::from_ptr(snap_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { ncmesh_vpn_free_string(snap_ptr) };
+        if snap.contains("\"peers_online\":1") {
+            let marker = "\"peers\":[{\"id\":\"";
+            let start = snap.find(marker).unwrap() + marker.len();
+            let end = snap[start..].find('"').unwrap() + start;
+            break snap[start..end].to_string();
+        }
+        assert!(Instant::now() < deadline, "FFI pairing timed out: {snap}");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let peer_b_c = CString::new(peer_b_hex).unwrap();
+
+    // Kick B via `ncmesh_vpn_disconnect_peer` and `ncmesh_vpn_identity_disconnect_peer`:
+    // MUST succeed and keep B paired (NOT removed, NOT revoked).
+    assert_eq!(
+        unsafe { ncmesh_vpn_disconnect_peer(ha, peer_b_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+    assert_eq!(
+        unsafe { ncmesh_vpn_identity_disconnect_peer(ha, work_c.as_ptr(), peer_b_c.as_ptr()) },
+        NCMESH_VPN_OK
+    );
+
+    let snap_after_kick_ptr = unsafe { ncmesh_vpn_snapshot_json(ha) };
+    let snap_after_kick = unsafe { CStr::from_ptr(snap_after_kick_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ncmesh_vpn_free_string(snap_after_kick_ptr) };
+    assert!(
+        snap_after_kick.contains("\"peers_total\":1"),
+        "disconnect_peer must NOT remove peer: {snap_after_kick}"
+    );
+    assert!(
+        snap_after_kick.contains("\"revoked_peers_count\":0"),
+        "disconnect_peer must NOT revoke peer: {snap_after_kick}"
+    );
+
+    assert_eq!(unsafe { ncmesh_vpn_stop(ha) }, NCMESH_VPN_OK);
+    assert_eq!(unsafe { ncmesh_vpn_stop(hb) }, NCMESH_VPN_OK);
+    unsafe { ncmesh_vpn_destroy(ha) };
+    unsafe { ncmesh_vpn_destroy(hb) };
+}

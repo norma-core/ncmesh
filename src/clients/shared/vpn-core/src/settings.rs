@@ -324,6 +324,11 @@ impl<'a> LimitSettings<'a> {
         self.0.max_peers
     }
 
+    /// Maximum revoked peer IDs persisted in the denylist (`vpn_desktop_state.tsv`).
+    pub const fn max_revoked_peers(&self) -> usize {
+        self.0.max_revoked_peers
+    }
+
     /// Maximum configured relays tracked by the VPN engine.
     pub const fn max_relays(&self) -> usize {
         self.0.max_relays
@@ -943,6 +948,7 @@ pub struct VpnSettings {
     dns_max_payload_len: usize,
     max_dns_bindings: usize,
     max_peers: usize,
+    max_revoked_peers: usize,
     max_relays: usize,
     max_dns_concurrent_lookups: usize,
     max_relay_resolved_ips: usize,
@@ -989,12 +995,13 @@ impl Default for VpnSettings {
             dns_max_payload_len: 512,
             max_dns_bindings: 128,
             max_peers: 128,
+            max_revoked_peers: 512,
             max_relays: 32,
             max_dns_concurrent_lookups: 8,
             max_relay_resolved_ips: 16,
             max_in_flight_diag_pongs: 16,
             max_persisted_state_bytes: 256 * 1024,
-            max_persisted_state_lines: 512,
+            max_persisted_state_lines: 1536,
             status_poll_interval: Duration::from_secs(1),
             dns_refresh_interval: Duration::from_secs(60),
             dns_lookup_timeout: Duration::from_secs(2),
@@ -1125,6 +1132,12 @@ impl VpnSettings {
     /// Builder override for max peer table capacity (useful in deterministic tests).
     pub fn with_max_peers(mut self, max_peers: usize) -> Self {
         self.max_peers = max_peers.max(1);
+        self
+    }
+
+    /// Builder override for max revoked peer denylist capacity (useful in deterministic tests).
+    pub fn with_max_revoked_peers(mut self, cap: usize) -> Self {
+        self.max_revoked_peers = cap.max(1);
         self
     }
 

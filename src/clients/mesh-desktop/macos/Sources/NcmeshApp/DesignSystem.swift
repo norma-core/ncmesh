@@ -266,10 +266,21 @@ struct HairlineDivider: View {
 
 @MainActor
 enum ClipboardHelper {
-    static func copy(_ text: String) {
+    private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    static func copy(_ text: String, concealed: Bool = false) {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(text, forType: .string)
+        if concealed {
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            item.setData(Data(), forType: concealedType)
+            item.setData(Data(), forType: transientType)
+            pb.writeObjects([item])
+        } else {
+            pb.setString(text, forType: .string)
+        }
     }
 }
 
@@ -280,13 +291,14 @@ struct CopyButton: View {
     var compact: Bool = false
     var prominent: Bool = false
     var fullWidth: Bool = false
+    var concealed: Bool = false
 
     @State private var copied = false
     @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
         Button {
-            ClipboardHelper.copy(textToCopy)
+            ClipboardHelper.copy(textToCopy, concealed: concealed)
             copied = true
             resetTask?.cancel()
             resetTask = Task {

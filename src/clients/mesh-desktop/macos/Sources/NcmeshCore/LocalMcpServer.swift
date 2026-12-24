@@ -63,10 +63,12 @@ public protocol LocalMcpRequestHandling: Sendable {
 /// Security invariants:
 /// - Binds strictly to `127.0.0.1` (`INADDR_LOOPBACK`) only.
 /// - Requires a 128-bit CSPRNG capability token via URL path (`/mcp/<token>`) or
-///   `Authorization: Bearer <token>` on `/mcp`, compared in constant time.
+///   `Authorization: Bearer <token>` on `/mcp`, compared in constant time (fail-closed CSPRNG).
 /// - Rejects any non-loopback `Host` header (anti-DNS-rebinding).
 /// - Rejects any request carrying an `Origin` header and sends zero CORS headers (anti-CSRF).
-/// - Requires `Content-Type: application/json` for `POST` requests and bounds payload size.
+/// - Requires exact `application/json` media type for `POST` requests, supports bounded chunked
+///   transfer decoding, rejects conflicting duplicate `Content-Length` headers, and bounds
+///   payload size and dispatch latency.
 public final class LocalMcpServer: @unchecked Sendable {
     private struct ServerState {
         var listenFd: Int32 = -1
@@ -74,10 +76,12 @@ public final class LocalMcpServer: @unchecked Sendable {
         var token: String = ""
         var activeConnections: Int = 0
         var isRunning: Bool = false
+        var wroteDiscoveryFile: Bool = false
     }
 
     private let settings: NcmeshSettings
     private let handler: any LocalMcpRequestHandling
+    public let discoveryFileURL: URL
     private let stateLock = OSAllocatedUnfairLock(initialState: ServerState())
     private let acceptQueue = DispatchQueue(label: "net.normacore.ncmesh.local-mcp.accept", qos: .userInitiated)
     private let workerQueue = DispatchQueue(
@@ -86,9 +90,14 @@ public final class LocalMcpServer: @unchecked Sendable {
         attributes: .concurrent
     )
 
-    public init(settings: NcmeshSettings = .standard, handler: any LocalMcpRequestHandling) {
+    public init(
+        settings: NcmeshSettings = .standard,
+        handler: any LocalMcpRequestHandling,
+        discoveryFileURL: URL? = nil
+    ) {
         self.settings = settings
         self.handler = handler
+        self.discoveryFileURL = discoveryFileURL ?? settings.localMcpDiscoveryFileURL()
     }
 
     deinit {
@@ -131,15 +140,24 @@ public final class LocalMcpServer: @unchecked Sendable {
             return alreadyPort
         }
 
+        // Fail closed before binding if OS CSPRNG fails.
+        let token = try Self.generateToken(byteLength: settings.localMcp.tokenByteLength)
         let targetPort = preferredPort ?? settings.localMcp.defaultPort
         let (fd, boundPort) = try Self.openLoopbackListener(preferredPort: targetPort)
-        let token = Self.generateToken(byteLength: settings.localMcp.tokenByteLength)
+
+        let wroteFile = Self.writeDiscoveryFile(
+            at: discoveryFileURL,
+            port: boundPort,
+            pathPrefix: settings.localMcp.pathPrefix,
+            token: token
+        )
 
         stateLock.withLock { state in
             state.listenFd = fd
             state.port = boundPort
             state.token = token
             state.isRunning = true
+            state.wroteDiscoveryFile = wroteFile
         }
 
         acceptQueue.async { [weak self] in
@@ -148,32 +166,107 @@ public final class LocalMcpServer: @unchecked Sendable {
         return boundPort
     }
 
-    /// Stops listening and invalidates the current session token.
+    /// Stops listening, invalidates the current session token, and removes the discovery file.
     public func stop() {
-        let fdToClose: Int32 = stateLock.withLock { state in
+        let (fdToClose, shouldDeleteDiscovery): (Int32, Bool) = stateLock.withLock { state in
             let fd = state.listenFd
+            let wrote = state.wroteDiscoveryFile
             state.listenFd = -1
             state.port = 0
             state.token = ""
             state.isRunning = false
-            return fd
+            state.wroteDiscoveryFile = false
+            return (fd, wrote)
         }
         if fdToClose >= 0 {
             _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
             _ = Darwin.close(fdToClose)
         }
+        if shouldDeleteDiscovery {
+            try? FileManager.default.removeItem(at: discoveryFileURL)
+        }
     }
 
     /// Immediately rotates the 128-bit capability token without restarting the listening socket.
     @discardableResult
-    public func rotateToken() -> String {
-        let fresh = Self.generateToken(byteLength: settings.localMcp.tokenByteLength)
-        stateLock.withLock { state in
-            if state.isRunning {
-                state.token = fresh
+    public func rotateToken() throws -> String {
+        let fresh = try Self.generateToken(byteLength: settings.localMcp.tokenByteLength)
+        let activePort: UInt16? = stateLock.withLock { state in
+            guard state.isRunning else { return nil }
+            state.token = fresh
+            return state.port
+        }
+        if let activePort, activePort > 0 {
+            let wrote = Self.writeDiscoveryFile(
+                at: discoveryFileURL,
+                port: activePort,
+                pathPrefix: settings.localMcp.pathPrefix,
+                token: fresh
+            )
+            if wrote {
+                stateLock.withLock { $0.wroteDiscoveryFile = true }
             }
         }
         return fresh
+    }
+
+    @discardableResult
+    private static func writeDiscoveryFile(
+        at url: URL,
+        port: UInt16,
+        pathPrefix: String,
+        token: String
+    ) -> Bool {
+        let normalizedPrefix = pathPrefix.hasSuffix("/") ? String(pathPrefix.dropLast()) : pathPrefix
+        let payload: [String: Any] = [
+            "url": "http://127.0.0.1:\(port)\(normalizedPrefix)/\(token)",
+            "port": Int(port),
+            "pid": Int(ProcessInfo.processInfo.processIdentifier)
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: payload,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else {
+            return false
+        }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            }
+            let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+            let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+            guard fd >= 0 else { return false }
+            var writeOk = true
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n <= 0 {
+                        writeOk = false
+                        break
+                    }
+                    written += n
+                }
+            }
+            _ = Darwin.fchmod(fd, 0o600)
+            _ = Darwin.close(fd)
+            guard writeOk else {
+                try? fm.removeItem(at: tmpURL)
+                return false
+            }
+            if Darwin.rename(tmpURL.path, url.path) != 0 {
+                try? fm.removeItem(at: tmpURL)
+                return false
+            }
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Socket Lifecycle
@@ -296,13 +389,29 @@ public final class LocalMcpServer: @unchecked Sendable {
         }
 
         let maxBody = settings.localMcp.maxRequestBytes
-        guard let req = Self.readHttpRequest(fd: clientFd, maxBodyBytes: maxBody) else {
+        let req: ParsedHttpRequest
+        switch Self.readHttpRequest(fd: clientFd, maxBodyBytes: maxBody) {
+        case .success(let parsed):
+            req = parsed
+        case .failure(.payloadTooLarge):
+            Self.writeHttpResponse(
+                fd: clientFd,
+                status: 413,
+                reason: "Payload Too Large",
+                body: Data(#"{"error":"Request payload exceeds maximum allowed size"}"#.utf8)
+            )
+            return
+        case .failure(.badRequest(let reason)):
+            let safeBody = (try? JSONSerialization.data(withJSONObject: ["error": reason]))
+                ?? Data(#"{"error":"Malformed HTTP request"}"#.utf8)
             Self.writeHttpResponse(
                 fd: clientFd,
                 status: 400,
                 reason: "Bad Request",
-                body: Data(#"{"error":"Malformed or oversized HTTP request"}"#.utf8)
+                body: safeBody
             )
+            return
+        case .failure(.eof):
             return
         }
 
@@ -337,9 +446,19 @@ public final class LocalMcpServer: @unchecked Sendable {
             return
         }
 
-        // 3. Validate path & 128-bit capability token (path token OR Authorization: Bearer).
+        // 3. Validate MCP path (404 on unknown paths) & 128-bit capability token (401 with WWW-Authenticate).
         let prefix = settings.localMcp.pathPrefix
         let cleanPath = req.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? req.path
+        let pathMatch = Self.matchMcpPath(cleanPath, prefix: prefix)
+        if case .notFound = pathMatch {
+            Self.writeHttpResponse(
+                fd: clientFd,
+                status: 404,
+                reason: "Not Found",
+                body: Data(#"{"error":"Not Found"}"#.utf8)
+            )
+            return
+        }
         guard Self.isAuthorizedRequest(
             path: cleanPath,
             prefix: prefix,
@@ -350,6 +469,7 @@ public final class LocalMcpServer: @unchecked Sendable {
                 fd: clientFd,
                 status: 401,
                 reason: "Unauthorized",
+                extraHeaders: ["WWW-Authenticate": #"Bearer realm="ncmesh-mcp""#],
                 body: Data(#"{"error":"Invalid or missing MCP capability token"}"#.utf8)
             )
             return
@@ -357,7 +477,12 @@ public final class LocalMcpServer: @unchecked Sendable {
 
         switch req.method {
         case "DELETE":
-            Self.writeHttpResponse(fd: clientFd, status: 200, reason: "OK", body: Data())
+            Self.writeHttpResponse(
+                fd: clientFd,
+                status: 200,
+                reason: "OK",
+                body: Data(#"{"ok":true}"#.utf8)
+            )
             return
         case "GET":
             Self.writeHttpResponse(
@@ -381,9 +506,13 @@ public final class LocalMcpServer: @unchecked Sendable {
             return
         }
 
-        // 4. Enforce application/json Content-Type.
-        guard let contentType = req.headers["content-type"]?.lowercased(),
-              contentType.hasPrefix("application/json") else {
+        // 4. Enforce exact application/json media type (splitting parameters on ';').
+        let mediaType = req.headers["content-type"]?
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard mediaType == "application/json" else {
             Self.writeHttpResponse(
                 fd: clientFd,
                 status: 415,
@@ -393,24 +522,35 @@ public final class LocalMcpServer: @unchecked Sendable {
             return
         }
 
-        // 5. Dispatch JSON-RPC 2.0 request asynchronously and bridge back to this connection thread.
+        // 5. Dispatch JSON-RPC 2.0 request asynchronously with bounded wait so stalled IPC never pins worker slots.
         let semaphore = DispatchSemaphore(value: 0)
-        final class Box: @unchecked Sendable {
-            var response: (status: Int, reason: String, body: Data) = (200, "OK", Data())
-        }
-        let resultBox = Box()
+        let responseLock = OSAllocatedUnfairLock<(status: Int, reason: String, body: Data)?>(initialState: nil)
         let bodyData = req.body
-        Task {
-            resultBox.response = await self.handleJsonRpc(bodyData)
+        let dispatchTask = Task {
+            let outcome = await self.handleJsonRpc(bodyData)
+            responseLock.withLock { $0 = outcome }
             semaphore.signal()
         }
-        semaphore.wait()
+        let timeoutSeconds = max(0.1, settings.localMcp.dispatchTimeoutSeconds)
+        if semaphore.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            dispatchTask.cancel()
+            Self.writeHttpResponse(
+                fd: clientFd,
+                status: 504,
+                reason: "Gateway Timeout",
+                body: Data(#"{"error":"MCP request timed out"}"#.utf8)
+            )
+            return
+        }
 
+        let resolved = responseLock.withLock { $0 }
+            ?? (500, "Internal Server Error", Data(#"{"error":"Internal MCP dispatch error"}"#.utf8))
         Self.writeHttpResponse(
             fd: clientFd,
-            status: resultBox.response.status,
-            reason: resultBox.response.reason,
-            body: resultBox.response.body
+            status: resolved.status,
+            reason: resolved.reason,
+            includeContentType: resolved.status != 202,
+            body: resolved.body
         )
     }
 
@@ -726,6 +866,77 @@ public final class LocalMcpServer: @unchecked Sendable {
                 ]
             ],
             [
+                "name": "mesh_set_peer_exit_allowed",
+                "description": "Grant or revoke exit-node L3 anti-spoof authorization for a paired peer on an identity.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "identity": ["type": "string"],
+                        "peer_id": ["type": "string", "description": "Peer NodeId, short_id, or name."],
+                        "allowed": ["type": "boolean"]
+                    ],
+                    "required": ["peer_id", "allowed"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "mesh_system_exit_status",
+                "description": "Return effective macOS system default-route (0/0) exit ownership state, owning identity, peer, conflicting identities, and per-identity active exits.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [:],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "mesh_clear_system_exit",
+                "description": "Clear active exit nodes across all local identities, returning macOS to mesh-only overlay routing.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [:],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "mesh_pair_local",
+                "description": "Mutually pair two running local identities in-process without returning private pairing URIs in tool output.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "a": ["type": "string", "description": "First local identity ID (e.g. 'default')."],
+                        "b": ["type": "string", "description": "Second local identity ID (e.g. 'work')."]
+                    ],
+                    "required": ["a", "b"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "mesh_disconnect_peer",
+                "description": "Immediately disconnect a peer without removing or revoking it.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "identity": ["type": "string"],
+                        "peer_id": ["type": "string", "description": "Peer NodeId, short_id, or name."]
+                    ],
+                    "required": ["peer_id"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "mesh_set_inbound_pairing_allowed",
+                "description": "Enable or disable accepting new inbound peer enrollments (Lock Pairing when false) on an identity.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "identity": ["type": "string"],
+                        "allowed": ["type": "boolean"]
+                    ],
+                    "required": ["allowed"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
                 "name": "dns_list",
                 "description": "List custom *.mesh DNS name bindings on an identity.",
                 "inputSchema": [
@@ -775,13 +986,45 @@ public final class LocalMcpServer: @unchecked Sendable {
         let body: Data
     }
 
+    private enum HttpReadError: Error {
+        case eof
+        case badRequest(String)
+        case payloadTooLarge
+    }
+
+    enum McpPathMatch: Equatable {
+        case notFound
+        case basePath
+        case tokenPath(String)
+    }
+
+    static func matchMcpPath(_ cleanPath: String, prefix: String) -> McpPathMatch {
+        let normalizedPrefix = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+        if cleanPath == normalizedPrefix || cleanPath == normalizedPrefix + "/" {
+            return .basePath
+        }
+        let prefixWithSlash = normalizedPrefix + "/"
+        if cleanPath.hasPrefix(prefixWithSlash) {
+            var remainder = String(cleanPath.dropFirst(prefixWithSlash.count))
+            if remainder.hasSuffix("/") {
+                remainder.removeLast()
+            }
+            if !remainder.isEmpty && !remainder.contains("/") {
+                return .tokenPath(remainder)
+            }
+        }
+        return .notFound
+    }
+
     static func isAllowedLoopbackHost(_ rawHost: String, port: UInt16) -> Bool {
         let lower = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allowed: Set<String> = [
             "127.0.0.1",
             "127.0.0.1:\(port)",
             "localhost",
-            "localhost:\(port)"
+            "localhost:\(port)",
+            "[::1]",
+            "[::1]:\(port)"
         ]
         return allowed.contains(lower)
     }
@@ -793,19 +1036,20 @@ public final class LocalMcpServer: @unchecked Sendable {
         expectedToken: String
     ) -> Bool {
         guard !expectedToken.isEmpty else { return false }
-        let pathPrefixWithSlash = prefix + "/"
-        if path.hasPrefix(pathPrefixWithSlash) {
-            let candidate = String(path.dropFirst(pathPrefixWithSlash.count))
+        switch matchMcpPath(path, prefix: prefix) {
+        case .tokenPath(let candidate):
             return constantTimeEquals(candidate, expectedToken)
-        }
-        if path == prefix, let authHeader {
+        case .basePath:
+            guard let authHeader else { return false }
             let trimmed = authHeader.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.lowercased().hasPrefix("bearer ") {
                 let candidate = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
                 return constantTimeEquals(candidate, expectedToken)
             }
+            return false
+        case .notFound:
+            return false
         }
-        return false
     }
 
     static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -819,19 +1063,24 @@ public final class LocalMcpServer: @unchecked Sendable {
         return diff == 0
     }
 
-    private static func generateToken(byteLength: Int) -> String {
+    private static func generateToken(byteLength: Int) throws -> String {
         let len = max(16, byteLength)
         var bytes = [UInt8](repeating: 0, count: len)
         let rc = SecRandomCopyBytes(kSecRandomDefault, len, &bytes)
-        if rc != errSecSuccess {
-            for i in 0..<len {
-                bytes[i] = UInt8.random(in: 0...255)
-            }
+        guard rc == errSecSuccess else {
+            throw NSError(
+                domain: "net.normacore.ncmesh.local-mcp",
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: "CSPRNG failure generating MCP capability token (OSStatus \(rc))."]
+            )
         }
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func readHttpRequest(fd: Int32, maxBodyBytes: Int) -> ParsedHttpRequest? {
+    private static func readHttpRequest(
+        fd: Int32,
+        maxBodyBytes: Int
+    ) -> Result<ParsedHttpRequest, HttpReadError> {
         let maxHeaderBytes = 16_384
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -840,53 +1089,203 @@ public final class LocalMcpServer: @unchecked Sendable {
 
         while headerEndRange == nil {
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { return nil }
+            if n <= 0 {
+                return buffer.isEmpty ? .failure(.eof) : .failure(.badRequest("Incomplete HTTP headers"))
+            }
             buffer.append(contentsOf: chunk[0..<n])
             if let range = buffer.range(of: delimiter) {
                 headerEndRange = range
                 break
             }
             if buffer.count > maxHeaderBytes {
-                return nil
+                return .failure(.badRequest("HTTP headers exceed maximum size"))
             }
         }
 
-        guard let headerRange = headerEndRange else { return nil }
+        guard let headerRange = headerEndRange else {
+            return .failure(.badRequest("Malformed HTTP headers"))
+        }
         let headerData = buffer.subdata(in: buffer.startIndex..<headerRange.lowerBound)
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
+        guard let headerText = String(data: headerData, encoding: .utf8) else {
+            return .failure(.badRequest("Non-UTF-8 HTTP headers"))
+        }
         let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else {
+            return .failure(.badRequest("Missing HTTP request line"))
+        }
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else {
+            return .failure(.badRequest("Malformed HTTP request line"))
+        }
         let method = String(parts[0]).uppercased()
         let path = String(parts[1])
 
         var headers: [String: String] = [:]
+        var contentLengths: [Int] = []
+        var transferEncodingValues: [String] = []
+
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else {
+                return .failure(.badRequest("Malformed HTTP header line"))
+            }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if !key.isEmpty {
-                headers[key] = val
+            guard !key.isEmpty else {
+                return .failure(.badRequest("Empty HTTP header name"))
+            }
+            if key == "content-length" {
+                let commaParts = val.split(separator: ",", omittingEmptySubsequences: false)
+                for part in commaParts {
+                    let trimmed = part.trimmingCharacters(in: .whitespaces)
+                    guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                        return .failure(.badRequest("Invalid Content-Length header"))
+                    }
+                    guard let parsed = Int(trimmed) else {
+                        return .failure(.payloadTooLarge)
+                    }
+                    if let existing = contentLengths.first, existing != parsed {
+                        return .failure(.badRequest("Conflicting duplicate Content-Length headers"))
+                    }
+                    contentLengths.append(parsed)
+                }
+            } else if key == "transfer-encoding" {
+                transferEncodingValues.append(val)
+            }
+            headers[key] = val
+        }
+
+        if !transferEncodingValues.isEmpty && !contentLengths.isEmpty {
+            return .failure(.badRequest("Conflicting Transfer-Encoding and Content-Length headers"))
+        }
+
+        let initialBodyBytes = Data(buffer[headerRange.upperBound...])
+
+        if !transferEncodingValues.isEmpty {
+            let codings = transferEncodingValues
+                .flatMap { $0.split(separator: ",") }
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty }
+            guard codings == ["chunked"] else {
+                return .failure(.badRequest("Unsupported Transfer-Encoding"))
+            }
+            switch readChunkedBody(fd: fd, initialBuffer: initialBodyBytes, maxBodyBytes: maxBodyBytes) {
+            case .success(let decodedBody):
+                return .success(ParsedHttpRequest(method: method, path: path, headers: headers, body: decodedBody))
+            case .failure(let err):
+                return .failure(err)
             }
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? -1
-        guard contentLength >= 0, contentLength <= maxBodyBytes else { return nil }
+        let contentLength = contentLengths.first ?? 0
+        if contentLength > maxBodyBytes {
+            return .failure(.payloadTooLarge)
+        }
 
-        var body = Data(buffer[headerRange.upperBound...])
+        var body = initialBodyBytes
         while body.count < contentLength {
             let remaining = contentLength - body.count
             let toRead = min(chunk.count, remaining)
             let n = Darwin.recv(fd, &chunk, toRead, 0)
-            if n <= 0 { return nil }
+            if n <= 0 {
+                return .failure(.badRequest("Incomplete HTTP body"))
+            }
             body.append(contentsOf: chunk[0..<n])
         }
         if body.count > contentLength {
             body = body.subdata(in: 0..<contentLength)
         }
 
-        return ParsedHttpRequest(method: method, path: path, headers: headers, body: body)
+        return .success(ParsedHttpRequest(method: method, path: path, headers: headers, body: body))
+    }
+
+    private static func readChunkedBody(
+        fd: Int32,
+        initialBuffer: Data,
+        maxBodyBytes: Int
+    ) -> Result<Data, HttpReadError> {
+        var pending = initialBuffer
+        var readBuf = [UInt8](repeating: 0, count: 4096)
+        let crlf = Data([0x0d, 0x0a])
+
+        func ensureBytes(_ count: Int) -> Bool {
+            while pending.count < count {
+                let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+                if n <= 0 { return false }
+                pending.append(contentsOf: readBuf[0..<n])
+            }
+            return true
+        }
+
+        func readLineCRLF(maxLineBytes: Int) -> String? {
+            while true {
+                if let range = pending.range(of: crlf) {
+                    let lineData = pending.subdata(in: pending.startIndex..<range.lowerBound)
+                    pending.removeSubrange(pending.startIndex..<range.upperBound)
+                    return String(data: lineData, encoding: .utf8)
+                }
+                if pending.count > maxLineBytes {
+                    return nil
+                }
+                let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+                if n <= 0 { return nil }
+                pending.append(contentsOf: readBuf[0..<n])
+            }
+        }
+
+        var decoded = Data()
+        while true {
+            guard let sizeLine = readLineCRLF(maxLineBytes: 1024) else {
+                return .failure(.badRequest("Malformed chunk size line"))
+            }
+            let rawSizeToken = sizeLine
+                .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard !rawSizeToken.isEmpty,
+                  rawSizeToken.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                return .failure(.badRequest("Invalid hex chunk size"))
+            }
+            guard let chunkSizeU64 = UInt64(rawSizeToken, radix: 16) else {
+                return .failure(.payloadTooLarge)
+            }
+
+            if chunkSizeU64 == 0 {
+                // Consume optional trailer headers up to terminating empty CRLF line.
+                var trailerBytes = 0
+                while true {
+                    guard let trailerLine = readLineCRLF(maxLineBytes: 4096) else {
+                        return .failure(.badRequest("Malformed chunked trailer"))
+                    }
+                    if trailerLine.isEmpty {
+                        return .success(decoded)
+                    }
+                    trailerBytes += trailerLine.utf8.count + 2
+                    if trailerBytes > 8192 {
+                        return .failure(.badRequest("Oversized chunked trailer"))
+                    }
+                }
+            }
+
+            let remainingAllowed = maxBodyBytes - decoded.count
+            if chunkSizeU64 > UInt64(remainingAllowed) {
+                return .failure(.payloadTooLarge)
+            }
+            let chunkSize = Int(chunkSizeU64)
+            guard ensureBytes(chunkSize + 2) else {
+                return .failure(.badRequest("Truncated chunk payload"))
+            }
+            let chunkEnd = pending.index(pending.startIndex, offsetBy: chunkSize)
+            let crlfEnd = pending.index(chunkEnd, offsetBy: 2)
+            let termBytes = pending[chunkEnd..<crlfEnd]
+            guard termBytes.count == 2,
+                  termBytes[termBytes.startIndex] == 0x0d,
+                  termBytes[termBytes.index(after: termBytes.startIndex)] == 0x0a else {
+                return .failure(.badRequest("Missing CRLF after chunk payload"))
+            }
+            decoded.append(pending[pending.startIndex..<chunkEnd])
+            pending.removeSubrange(pending.startIndex..<crlfEnd)
+        }
     }
 
     private static func writeHttpResponse(
@@ -894,15 +1293,18 @@ public final class LocalMcpServer: @unchecked Sendable {
         status: Int,
         reason: String,
         extraHeaders: [String: String] = [:],
+        includeContentType: Bool = true,
         body: Data
     ) {
         var headerLines = [
-            "HTTP/1.1 \(status) \(reason)",
-            "Content-Type: application/json; charset=utf-8",
-            "Content-Length: \(body.count)",
-            "Cache-Control: no-store",
-            "Connection: close"
+            "HTTP/1.1 \(status) \(reason)"
         ]
+        if includeContentType && status != 202 {
+            headerLines.append("Content-Type: application/json; charset=utf-8")
+        }
+        headerLines.append("Content-Length: \(body.count)")
+        headerLines.append("Cache-Control: no-store")
+        headerLines.append("Connection: close")
         for (k, v) in extraHeaders {
             headerLines.append("\(k): \(v)")
         }
@@ -940,5 +1342,184 @@ public final class LocalMcpServer: @unchecked Sendable {
             ]
         ]
         return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+    }
+}
+
+// MARK: - Self-Contained Stdio-to-Loopback MCP Bridge
+
+/// Synchronous newline-delimited JSON-RPC stdio bridge used by `NcmeshApp --mcp-stdio` so
+/// MCP clients (Claude Desktop, Cursor, Windsurf, etc.) can invoke `NcmeshApp` directly
+/// without external Python/Node scripts or hardcoded capability tokens.
+public enum LocalMcpStdioBridge {
+    public enum ForwardOutcome: Equatable, Sendable {
+        case responseLine(String)
+        case acceptedNoContent
+        case unauthorized
+        case error(String)
+    }
+
+    /// Reads the loopback endpoint URL from a `local-mcp.json` discovery file.
+    public static func readDiscoveryURL(from fileURL: URL) throws -> URL {
+        let data = try Data(contentsOf: fileURL)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let urlString = obj["url"] as? String,
+              let url = validatedLoopbackEndpoint(urlString) else {
+            throw NSError(
+                domain: "net.normacore.ncmesh.local-mcp-stdio",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid or non-loopback URL in \(fileURL.lastPathComponent)."]
+            )
+        }
+        return url
+    }
+
+    /// Validates that `rawURL` is an `http://` URL targeting a strict loopback host (`127.0.0.1`, `localhost`, or `::1`).
+    public static func validatedLoopbackEndpoint(_ rawURL: String) -> URL? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "http",
+              let host = components.host?.lowercased(),
+              let port = components.port, port > 0, port <= 65535 else {
+            return nil
+        }
+        let allowedHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+        guard allowedHosts.contains(host) else {
+            return nil
+        }
+        return components.url
+    }
+
+    /// Redacts `/mcp/<token>` before emitting any diagnostic message to stderr.
+    public static func redactedEndpointDescription(_ url: URL) -> String {
+        let host = url.host ?? "127.0.0.1"
+        let port = url.port ?? 0
+        return "http://\(host):\(port)/mcp/••••"
+    }
+
+    /// Posts a single newline-delimited JSON-RPC line to the loopback MCP server synchronously.
+    public static func forwardLine(
+        _ line: String,
+        to endpointURL: URL,
+        timeoutSeconds: TimeInterval = 30.0
+    ) -> ForwardOutcome {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = max(1.0, timeoutSeconds)
+        config.timeoutIntervalForResource = max(1.0, timeoutSeconds)
+
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(line.utf8)
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let outcomeLock = OSAllocatedUnfairLock<ForwardOutcome>(initialState: .error("No response from local MCP server"))
+
+        let task = session.dataTask(with: request) { data, response, error in
+            defer { semaphore.signal() }
+            if let error {
+                outcomeLock.withLock {
+                    $0 = .error("MCP loopback request failed (\(redactedEndpointDescription(endpointURL))): \(error.localizedDescription)")
+                }
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                outcomeLock.withLock { $0 = .error("Non-HTTP response from local MCP server.") }
+                return
+            }
+            switch http.statusCode {
+            case 200:
+                let rawText = String(decoding: data ?? Data(), as: UTF8.self)
+                let cleaned = rawText
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                outcomeLock.withLock { $0 = .responseLine(cleaned) }
+            case 202:
+                outcomeLock.withLock { $0 = .acceptedNoContent }
+            case 401:
+                outcomeLock.withLock { $0 = .unauthorized }
+            default:
+                let detail = String(decoding: data ?? Data(), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                outcomeLock.withLock {
+                    $0 = .error("Local MCP server returned HTTP \(http.statusCode): \(detail)")
+                }
+            }
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + max(2.0, timeoutSeconds + 2.0))
+        return outcomeLock.withLock { $0 }
+    }
+
+    /// Runs the stdio JSON-RPC bridge loop: reads lines from `stdin`, POSTs to the loopback URL
+    /// discovered via `local-mcp.json` (or `explicitURL`), writes HTTP 200 JSON responses to `stdout`
+    /// with `fflush`, emits nothing on HTTP 202, and prints all errors strictly to `stderr`.
+    public static func run(
+        discoveryFileURL: URL? = nil,
+        explicitURL: String? = nil
+    ) -> Int32 {
+        let resolvedDiscoveryURL = discoveryFileURL ?? NcmeshSettings.standard.localMcpDiscoveryFileURL()
+        var currentEndpoint: URL
+        if let explicitURL, !explicitURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let validated = validatedLoopbackEndpoint(explicitURL) else {
+                writeStderr("ncmesh --mcp-stdio: rejected non-loopback or malformed MCP URL.\n")
+                return 1
+            }
+            currentEndpoint = validated
+        } else {
+            do {
+                currentEndpoint = try readDiscoveryURL(from: resolvedDiscoveryURL)
+            } catch {
+                writeStderr("ncmesh --mcp-stdio: could not read active MCP endpoint from \(resolvedDiscoveryURL.path): \(error.localizedDescription). Is ncmesh.app running with Local Agent MCP enabled?\n")
+                return 1
+            }
+        }
+
+        while let rawLine = readLine(strippingNewline: true) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            var outcome = forwardLine(trimmed, to: currentEndpoint)
+            if case .unauthorized = outcome, explicitURL == nil {
+                // Token may have been rotated in the running app; refresh discovery file once and retry.
+                if let refreshed = try? readDiscoveryURL(from: resolvedDiscoveryURL),
+                   refreshed != currentEndpoint {
+                    currentEndpoint = refreshed
+                    outcome = forwardLine(trimmed, to: currentEndpoint)
+                }
+            }
+
+            switch outcome {
+            case .responseLine(let responseText):
+                if !responseText.isEmpty {
+                    let lineOut = responseText + "\n"
+                    lineOut.withCString { cstr in
+                        _ = Darwin.fputs(cstr, Darwin.stdout)
+                    }
+                    _ = Darwin.fflush(Darwin.stdout)
+                }
+            case .acceptedNoContent:
+                break
+            case .unauthorized:
+                writeStderr("ncmesh --mcp-stdio: unauthorized (401) from \(redactedEndpointDescription(currentEndpoint)).\n")
+            case .error(let message):
+                writeStderr("ncmesh --mcp-stdio: \(message)\n")
+            }
+        }
+        return 0
+    }
+
+    private static func writeStderr(_ message: String) {
+        message.withCString { cstr in
+            _ = Darwin.fputs(cstr, Darwin.stderr)
+        }
+        _ = Darwin.fflush(Darwin.stderr)
     }
 }

@@ -150,6 +150,8 @@ pub(crate) fn snapshot_json_with_hub_extras(
     w.field_bool("relay_only", st.relay_only, false);
     w.field_bool("split_dns_enabled", st.split_dns_enabled, false);
     w.field_bool("cgnat_ipv4_enabled", st.cgnat_ipv4_enabled, false);
+    w.field_bool("inbound_pairing_allowed", st.inbound_pairing_allowed, false);
+    w.field_u64("revoked_peers_count", st.revoked_peers.len() as u64, false);
     w.field_bool("exit_server", st.router.exit_server(), false);
     let exit_hex = st.router.active_exit_node().map(|n| n.to_string());
     w.field_opt_str("exit_node_id", exit_hex.as_deref(), false);
@@ -466,13 +468,15 @@ pub(crate) fn diagnostics_text(
     let mut out = String::with_capacity(diag.text_initial_capacity());
     let _ = writeln!(
         out,
-        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={} · exit_server={}",
+        "ncmesh-vpn-core {} · status={} · MTU {} · overlay={} · cgnat={} · relay_only={} · inbound_pairing_allowed={} · revoked_peers={} · exit_server={}",
         env!("CARGO_PKG_VERSION"),
         if st.running { "online" } else { "offline" },
         tun.mtu(),
         plan.ipv6_prefix,
         cgnat_summary,
         st.relay_only,
+        st.inbound_pairing_allowed,
+        st.revoked_peers.len(),
         st.router.exit_server(),
     );
     let probe_source_str = if plan.probe_source_summary.is_empty() {

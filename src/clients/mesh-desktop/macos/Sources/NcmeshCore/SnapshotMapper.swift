@@ -6,6 +6,8 @@ public struct MappedLiveSnapshot: Sendable {
     public let relayOnly: Bool
     public let splitDnsEnabled: Bool
     public let cgnatIpv4Enabled: Bool
+    public let inboundPairingAllowed: Bool
+    public let revokedPeersCount: UInt64
     public let uptimeSeconds: Int
     public let rekeySecondsRemaining: Int?
     public let totalRekeys: UInt64
@@ -143,6 +145,8 @@ public enum SnapshotMapper {
             relayOnly: snap.relayOnly,
             splitDnsEnabled: snap.splitDnsEnabled,
             cgnatIpv4Enabled: snap.cgnatIpv4Enabled,
+            inboundPairingAllowed: snap.inboundPairingAllowed,
+            revokedPeersCount: snap.revokedPeersCount,
             uptimeSeconds: Int(snap.uptimeSec),
             rekeySecondsRemaining: snap.metrics.rekeyInSec.map { Int($0) },
             totalRekeys: totalRekeys,

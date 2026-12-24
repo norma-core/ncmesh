@@ -1,6 +1,7 @@
 //! `ncmesh-mcp`: Native Rust MCP server and multi-identity mesh runtime for local AI agents.
 
 pub mod allowlist;
+pub mod bridge;
 pub mod daemon;
 pub mod http;
 pub mod mcp;
@@ -10,6 +11,7 @@ pub mod tunnels;
 pub mod vpnd;
 
 pub use allowlist::{ExposeAllowlist, ExposeRule, ExposeTarget, validate_forward_bind};
+pub use bridge::{BridgeEndpoint, default_endpoint_file, resolve_bridge_endpoint, serve_bridge};
 pub use daemon::DaemonClient;
 #[cfg(unix)]
 pub use daemon::DaemonServer;

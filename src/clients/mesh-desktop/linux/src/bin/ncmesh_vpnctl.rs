@@ -92,6 +92,11 @@ enum Cmd {
         #[arg(action = clap::ArgAction::Set)]
         enabled: bool,
     },
+    /// Enable or disable accepting new inbound peer enrollments (false = paired-only).
+    InboundPairing {
+        #[arg(action = clap::ArgAction::Set)]
+        allowed: bool,
+    },
     /// Add a UDP or TCP/443 relay endpoint.
     AddRelay {
         endpoint: String,
@@ -116,6 +121,8 @@ enum Cmd {
     DnsUnbind { label: String },
     /// List custom *.mesh DNS name bindings.
     DnsList,
+    /// Disconnect an active peer session without removing or revoking the peer.
+    Disconnect { peer: String },
     /// Unpair and remove a peer (preserving anti-replay .seq/.floor files).
     Remove { peer: String },
     /// Send an E2E diagnostic ping to a connected peer.
@@ -124,7 +131,7 @@ enum Cmd {
     Wake,
     /// Export this node's identity into a cross-OS encrypted .ncmesh-id backup (or raw .crypto_seed).
     ExportIdentity {
-        /// Durable state directory (defaults to daemon default state dir).
+        /// Durable state directory (defaults to <default_state_dir>/<interface>, e.g. /var/lib/ncmesh/ncmesh0).
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Optional external .crypto_seed directory (defaults to --state-dir).
@@ -150,7 +157,7 @@ enum Cmd {
     ImportIdentity {
         /// Path to encrypted .ncmesh-id backup file (or "-" to read from stdin).
         input: PathBuf,
-        /// Target durable state directory (defaults to daemon default state dir).
+        /// Target durable state directory (defaults to <default_state_dir>/<interface>, e.g. /var/lib/ncmesh/ncmesh0).
         #[arg(long)]
         state_dir: Option<PathBuf>,
         /// Optional external .crypto_seed directory (defaults to --state-dir).
@@ -225,6 +232,13 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
             fields.push(("action", JsonValue::String("set_cgnat_ipv4".into())));
             fields.push(("enabled", JsonValue::Bool(*enabled)));
         }
+        Cmd::InboundPairing { allowed } => {
+            fields.push((
+                "action",
+                JsonValue::String("set_inbound_pairing_allowed".into()),
+            ));
+            fields.push(("allowed", JsonValue::Bool(*allowed)));
+        }
         Cmd::AddRelay { endpoint, tcp } => {
             fields.push(("action", JsonValue::String("add_relay".into())));
             fields.push(("address", JsonValue::String(endpoint.clone())));
@@ -258,6 +272,10 @@ fn build_request_json(cli: &Cli) -> Result<String, String> {
         }
         Cmd::DnsList => {
             fields.push(("action", JsonValue::String("list_dns_bindings".into())));
+        }
+        Cmd::Disconnect { peer } => {
+            fields.push(("action", JsonValue::String("disconnect_peer".into())));
+            fields.push(("peer_id", JsonValue::String(peer.clone())));
         }
         Cmd::Remove { peer } => {
             fields.push(("action", JsonValue::String("remove_peer".into())));
@@ -732,6 +750,7 @@ fn write_private_output_file(
 }
 
 struct ExportIdentityOpts<'a> {
+    interface: Option<&'a str>,
     state_dir: Option<&'a Path>,
     seed_dir: Option<&'a Path>,
     out: Option<&'a Path>,
@@ -744,6 +763,7 @@ struct ExportIdentityOpts<'a> {
 
 struct ImportIdentityOpts<'a> {
     input: &'a Path,
+    interface: Option<&'a str>,
     state_dir: Option<&'a Path>,
     seed_dir: Option<&'a Path>,
     passphrase_env: Option<&'a str>,
@@ -751,13 +771,31 @@ struct ImportIdentityOpts<'a> {
     json_mode: bool,
 }
 
+fn resolve_identity_state_dir(
+    explicit: Option<&Path>,
+    interface: Option<&str>,
+    linux_settings: &LinuxVpnSettings,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    let tunnel = linux_settings.tunnel();
+    let iface = interface
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tunnel.default_interface_name());
+    ncmesh_vpn_linux::validate_interface_name(iface, linux_settings)?;
+    Ok(PathBuf::from(linux_settings.ipc().default_state_dir()).join(iface))
+}
+
 fn run_export_identity(
     opts: &ExportIdentityOpts<'_>,
     linux_settings: &LinuxVpnSettings,
     vpn_settings: &VpnSettings,
 ) -> Result<String, String> {
-    let default_state = PathBuf::from(linux_settings.ipc().default_state_dir());
-    let effective_state = opts.state_dir.unwrap_or(&default_state);
+    let resolved_state =
+        resolve_identity_state_dir(opts.state_dir, opts.interface, linux_settings)?;
+    let effective_state = resolved_state.as_path();
     let effective_seed = opts.seed_dir.unwrap_or(effective_state);
 
     if opts.raw_seed {
@@ -838,8 +876,9 @@ fn run_import_identity(
     linux_settings: &LinuxVpnSettings,
     vpn_settings: &VpnSettings,
 ) -> Result<String, String> {
-    let default_state = PathBuf::from(linux_settings.ipc().default_state_dir());
-    let effective_state = opts.state_dir.unwrap_or(&default_state);
+    let resolved_state =
+        resolve_identity_state_dir(opts.state_dir, opts.interface, linux_settings)?;
+    let effective_state = resolved_state.as_path();
     let max_armored = vpn_settings.identity_backup().max_armored_bytes();
 
     let mut raw = Vec::new();
@@ -923,6 +962,7 @@ async fn main() -> ExitCode {
         } => {
             return match run_export_identity(
                 &ExportIdentityOpts {
+                    interface: cli.interface.as_deref(),
                     state_dir: state_dir.as_deref(),
                     seed_dir: seed_dir.as_deref(),
                     out: out.as_deref(),
@@ -958,6 +998,7 @@ async fn main() -> ExitCode {
             return match run_import_identity(
                 &ImportIdentityOpts {
                     input,
+                    interface: cli.interface.as_deref(),
                     state_dir: state_dir.as_deref(),
                     seed_dir: seed_dir.as_deref(),
                     passphrase_env: passphrase_env.as_deref(),
@@ -1095,6 +1136,7 @@ mod tests {
 
         let export_out = run_export_identity(
             &ExportIdentityOpts {
+                interface: None,
                 state_dir: Some(src_dir.path()),
                 seed_dir: None,
                 out: Some(&backup_file),
@@ -1115,6 +1157,7 @@ mod tests {
         let import_out = run_import_identity(
             &ImportIdentityOpts {
                 input: &backup_file,
+                interface: None,
                 state_dir: Some(dst_dir.path()),
                 seed_dir: None,
                 passphrase_env: None,
@@ -1137,6 +1180,7 @@ mod tests {
         // --raw-seed requires --out and copies exact 32 bytes.
         let raw_err = run_export_identity(
             &ExportIdentityOpts {
+                interface: None,
                 state_dir: Some(src_dir.path()),
                 seed_dir: None,
                 out: None,
@@ -1155,6 +1199,7 @@ mod tests {
         let raw_out_file = out_dir.path().join("raw.crypto_seed");
         let raw_out = run_export_identity(
             &ExportIdentityOpts {
+                interface: None,
                 state_dir: Some(src_dir.path()),
                 seed_dir: None,
                 out: Some(&raw_out_file),
@@ -1172,6 +1217,30 @@ mod tests {
         assert_eq!(raw_val["ok"], true);
         assert_eq!(raw_val["node_id"], export_val["node_id"]);
         assert_eq!(fs::read(&raw_out_file).unwrap(), seed_bytes);
+    }
+
+    #[test]
+    fn identity_backup_default_state_dir_matches_vpnd_interface_layout() {
+        let settings = LinuxVpnSettings::default();
+        let default_dir = resolve_identity_state_dir(None, None, &settings).unwrap();
+        assert_eq!(
+            default_dir,
+            PathBuf::from(settings.ipc().default_state_dir())
+                .join(settings.tunnel().default_interface_name())
+        );
+
+        let custom_iface = resolve_identity_state_dir(None, Some("ncmesh1"), &settings).unwrap();
+        assert_eq!(
+            custom_iface,
+            PathBuf::from(settings.ipc().default_state_dir()).join("ncmesh1")
+        );
+
+        let explicit =
+            resolve_identity_state_dir(Some(Path::new("/tmp/custom")), Some("ncmesh1"), &settings)
+                .unwrap();
+        assert_eq!(explicit, PathBuf::from("/tmp/custom"));
+
+        assert!(resolve_identity_state_dir(None, Some("../etc"), &settings).is_err());
     }
 
     #[test]

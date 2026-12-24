@@ -300,6 +300,15 @@ public actor LiveEngineActor {
         }
     }
 
+    public func setInboundPairingAllowed(_ allowed: Bool, identityId: String = "default") throws {
+        let engine = try ensureBackend()
+        if identityId == "default" {
+            try engine.setInboundPairingAllowed(allowed)
+        } else {
+            try engine.setInboundPairingAllowed(identityId: identityId, allowed: allowed)
+        }
+    }
+
     public func reprobePeer(peerNodeIdHex: String, identityId: String = "default") throws {
         let engine = try ensureBackend()
         if identityId == "default" {
@@ -333,6 +342,15 @@ public actor LiveEngineActor {
             try engine.unbindDnsName(label: label)
         } else {
             try engine.unbindDnsName(identityId: identityId, label: label)
+        }
+    }
+
+    public func disconnectPeer(peerNodeIdHex: String, identityId: String = "default") throws {
+        let engine = try ensureBackend()
+        if identityId == "default" {
+            try engine.disconnectPeer(peerNodeIdHex: peerNodeIdHex)
+        } else {
+            try engine.disconnectPeer(identityId: identityId, peerNodeIdHex: peerNodeIdHex)
         }
     }
 

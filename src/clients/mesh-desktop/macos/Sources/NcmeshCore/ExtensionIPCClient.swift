@@ -387,6 +387,13 @@ public struct ExtensionIPCClient: Sendable {
         )
     }
 
+    public func setInboundPairingAllowed(_ allowed: Bool, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "set_inbound_pairing_allowed",
+            payload: withIdentityId(["action": "set_inbound_pairing_allowed", "allowed": allowed], identityId: identityId)
+        )
+    }
+
     public func pairUri(_ uri: String, identityId: String? = nil) async throws {
         _ = try await sendAck(
             action: "pair_uri",
@@ -455,6 +462,13 @@ public struct ExtensionIPCClient: Sendable {
                 ["action": "unbind_dns_name", "label": label],
                 identityId: identityId
             )
+        )
+    }
+
+    public func disconnectPeer(peerId: String, identityId: String? = nil) async throws {
+        _ = try await sendAck(
+            action: "disconnect_peer",
+            payload: withIdentityId(["action": "disconnect_peer", "peer_id": peerId], identityId: identityId)
         )
     }
 

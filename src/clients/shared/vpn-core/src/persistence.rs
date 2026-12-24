@@ -49,9 +49,11 @@ pub struct PersistedDesktopState {
     pub relay_only: Option<bool>,
     pub split_dns_enabled: Option<bool>,
     pub cgnat_ipv4_enabled: Option<bool>,
+    pub inbound_pairing_allowed: Option<bool>,
     pub custom_relays: Vec<PersistedRelay>,
     pub removed_default_relays: Vec<PersistedRelay>,
     pub peers: Vec<PersistedPeer>,
+    pub revoked_peers: Vec<NodeId>,
     pub dns_aliases: Vec<PersistedDnsAlias>,
 }
 
@@ -266,6 +268,13 @@ fn serialize_tsv(state: &PersistedDesktopState, settings: &VpnSettings) -> io::R
     if let Some(v) = state.cgnat_ipv4_enabled {
         let _ = writeln!(out, "setting\tcgnat_ipv4\t{}", if v { 1 } else { 0 });
     }
+    if let Some(v) = state.inbound_pairing_allowed {
+        let _ = writeln!(
+            out,
+            "setting\tinbound_pairing_allowed\t{}",
+            if v { 1 } else { 0 }
+        );
+    }
 
     let mut seen_custom: HashSet<(bool, String)> = HashSet::new();
     for r in state.custom_relays.iter().take(lim.max_relays()) {
@@ -313,6 +322,14 @@ fn serialize_tsv(state: &PersistedDesktopState, settings: &VpnSettings) -> io::R
         );
     }
 
+    let mut seen_revoked: HashSet<NodeId> = HashSet::new();
+    for &node_id in state.revoked_peers.iter().take(lim.max_revoked_peers()) {
+        if node_id == NodeId::ZERO || !seen_revoked.insert(node_id) {
+            continue;
+        }
+        let _ = writeln!(out, "revoked_peer\t{node_id}");
+    }
+
     let max_aliases = settings.dns().max_dns_bindings();
     let mut seen_aliases: HashSet<String> = HashSet::new();
     for alias in state.dns_aliases.iter().take(max_aliases) {
@@ -354,6 +371,7 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
     let mut seen_custom: HashSet<(bool, String)> = HashSet::new();
     let mut seen_removed: HashSet<(bool, String)> = HashSet::new();
     let mut seen_peers: HashSet<NodeId> = HashSet::new();
+    let mut seen_revoked: HashSet<NodeId> = HashSet::new();
     let mut seen_aliases: HashSet<String> = HashSet::new();
     let max_aliases = settings.dns().max_dns_bindings();
     let mut has_active_exit = false;
@@ -385,6 +403,7 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
                         "relay_only" => state.relay_only = Some(flag),
                         "split_dns" => state.split_dns_enabled = Some(flag),
                         "cgnat_ipv4" => state.cgnat_ipv4_enabled = Some(flag),
+                        "inbound_pairing_allowed" => state.inbound_pairing_allowed = Some(flag),
                         _ => {}
                     }
                 }
@@ -436,6 +455,18 @@ fn parse_tsv(text: &str, settings: &VpnSettings) -> io::Result<PersistedDesktopS
                     can_exit,
                     is_active_exit,
                 });
+            }
+            ["revoked_peer", node_id_str] => {
+                if state.revoked_peers.len() >= lim.max_revoked_peers() {
+                    continue;
+                }
+                let Ok(node_id) = NodeId::from_b64url_or_hex(node_id_str.trim()) else {
+                    continue;
+                };
+                if node_id == NodeId::ZERO || !seen_revoked.insert(node_id) {
+                    continue;
+                }
+                state.revoked_peers.push(node_id);
             }
             ["dns_alias", raw_label, node_id_str] => {
                 if state.dns_aliases.len() >= max_aliases {

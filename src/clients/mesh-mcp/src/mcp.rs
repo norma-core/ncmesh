@@ -193,7 +193,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_unpair",
-            "description": "Unpair and close the session with a peer (preserving anti-replay .seq/.floor files).",
+            "description": "Unpair, revoke, close forward tunnels, and tear down the active session with a peer (preserving anti-replay .seq/.floor files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,6 +201,32 @@ pub fn tool_definitions() -> Value {
                     "peer": { "type": "string", "description": "Peer name, short ID, or full hex NodeId." }
                 },
                 "required": ["identity", "peer"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mesh_disconnect_peer",
+            "description": "Immediately tear down an active peer session, handshakes, and open streams via MeshStreamMux::disconnect_peer without unpairing or revoking the peer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "identity": { "type": "string" },
+                    "peer": { "type": "string", "description": "Peer name, short ID, or full hex NodeId." }
+                },
+                "required": ["identity", "peer"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mesh_set_inbound_pairing_allowed",
+            "description": "Toggle whether unknown peers are allowed to initiate inbound pairing/connections (false enables Lock Pairing / paired-only mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "identity": { "type": "string" },
+                    "allowed": { "type": "boolean" }
+                },
+                "required": ["identity", "allowed"],
                 "additionalProperties": false
             }
         },
@@ -428,6 +454,13 @@ pub async fn handle_jsonrpc_message<B: McpBackend + ?Sized>(
     };
 
     let id = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: 'jsonrpc' must be \"2.0\"",
+        ));
+    }
     let method = match obj.get("method").and_then(Value::as_str) {
         Some(m) => m,
         None => {
@@ -533,7 +566,7 @@ pub async fn handle_jsonrpc_message<B: McpBackend + ?Sized>(
                     req_id,
                     json!({ "contents": [content.to_json()] }),
                 )),
-                Err(err) => Some(jsonrpc_error(req_id, -32602, &err)),
+                Err(err) => Some(jsonrpc_error(req_id, -32002, &err)),
             }
         }
         other => Some(jsonrpc_error(
@@ -741,5 +774,41 @@ mod tests {
             lines[4]["result"]["contents"][0]["text"],
             r#"{"identities":[]}"#
         );
+    }
+
+    #[tokio::test]
+    async fn validates_jsonrpc_version_and_returns_32002_on_missing_resource() {
+        let settings = McpSettings::default();
+        let backend = DummyBackend;
+
+        // Missing jsonrpc version -> -32600
+        let missing_ver =
+            handle_jsonrpc_message(r#"{"id":1,"method":"ping"}"#, &backend, &settings)
+                .await
+                .unwrap();
+        assert_eq!(missing_ver["id"], 1);
+        assert_eq!(missing_ver["error"]["code"], -32600);
+
+        // Wrong jsonrpc version -> -32600
+        let wrong_ver = handle_jsonrpc_message(
+            r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#,
+            &backend,
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong_ver["id"], 2);
+        assert_eq!(wrong_ver["error"]["code"], -32600);
+
+        // Missing resource URI -> -32002
+        let not_found = handle_jsonrpc_message(
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ncmesh://does-not-exist"}}"#,
+            &backend,
+            &settings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_found["id"], 3);
+        assert_eq!(not_found["error"]["code"], -32002);
     }
 }

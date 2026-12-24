@@ -194,7 +194,8 @@ struct PeersView: View {
                 CopyButton(
                     label: "Copy My Pairing URI",
                     textToCopy: store.generatedShareUri,
-                    prominent: false
+                    prominent: false,
+                    concealed: true
                 )
                 .disabled(store.generatedShareUri.isEmpty)
 
@@ -598,6 +599,13 @@ struct PeersView: View {
             }
             .buttonStyle(SecondaryActionButtonStyle(compact: true))
             .disabled(!store.vpnEnabled)
+
+            Button("Disconnect") {
+                store.disconnectPeer(peerId: peer.id)
+            }
+            .buttonStyle(SecondaryActionButtonStyle(compact: true))
+            .disabled(!store.vpnEnabled || (peer.status != .connected && peer.status != .reconnecting))
+            .help("Disconnect this peer immediately without removing or revoking it")
 
             Button("Rename") {
                 peerToRename = peer

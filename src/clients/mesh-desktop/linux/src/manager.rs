@@ -50,6 +50,8 @@ pub struct TunnelSpec {
     pub relay_only: bool,
     pub split_dns: bool,
     pub cgnat_ipv4: bool,
+    /// Reject unknown inbound peer enrollments (`inbound_pairing_allowed = false` on startup).
+    pub paired_only: bool,
     /// Enable server-side Exit Node packet forwarding and OS NAT/masquerade.
     pub exit_server: bool,
     /// Generate a fresh RAM-only identity under `state_dir` (must reside on tmpfs/ramfs)
@@ -75,6 +77,7 @@ impl TunnelSpec {
             relay_only: false,
             split_dns: true,
             cgnat_ipv4: true,
+            paired_only: false,
             exit_server: false,
             ephemeral: false,
             exit_wan_interface: None,
@@ -407,6 +410,13 @@ impl DaemonManager {
                     Err(err) => encode_error(&err),
                 }
             }
+            "set_inbound_pairing_allowed" => {
+                let allowed = req.get_bool("allowed").unwrap_or(true);
+                match engine.set_inbound_pairing_allowed(allowed) {
+                    Ok(()) => encode_ok(),
+                    Err(err) => encode_error(&err.to_string()),
+                }
+            }
             "pair_uri" => {
                 let uri = req.get_str("uri").unwrap_or("");
                 match engine.pair_uri_async(uri).await {
@@ -507,6 +517,17 @@ impl DaemonManager {
             "list_dns_bindings" => {
                 let bindings = engine.list_dns_bindings();
                 encode_dns_bindings_list(&bindings)
+            }
+            "disconnect_peer" => {
+                let peer_id_raw = req.get_str("peer_id").unwrap_or("");
+                let peer_id = match engine.resolve_peer_id(peer_id_raw) {
+                    Ok(pid) => pid,
+                    Err(err) => return encode_error(&err.to_string()),
+                };
+                match engine.disconnect_peer_async(peer_id).await {
+                    Ok(()) => encode_ok(),
+                    Err(err) => encode_error(&err.to_string()),
+                }
             }
             "remove_peer" => {
                 let peer_id = req.get_str("peer_id").unwrap_or("");
@@ -698,10 +719,28 @@ async fn start_single_tunnel(
     };
     let _ = engine.set_split_dns(spec.split_dns);
     let _ = engine.set_cgnat_ipv4(spec.cgnat_ipv4);
+    if spec.paired_only
+        && let Err(err) = engine.set_inbound_pairing_allowed(false)
+    {
+        if let Some(mut eph) = ephemeral_dir.take() {
+            eph.cleanup();
+        }
+        return Err(format!(
+            "failed to apply --paired-only on '{}': {err}",
+            spec.interface
+        ));
+    }
     if !spec.exit_server
         && let Some(ref exit_id) = spec.exit_node_id
+        && let Err(err) = engine.set_exit_node(Some(exit_id))
     {
-        let _ = engine.set_exit_node(Some(exit_id));
+        if let Some(mut eph) = ephemeral_dir.take() {
+            eph.cleanup();
+        }
+        return Err(format!(
+            "failed to activate --exit-node '{exit_id}' on '{}': {err}",
+            spec.interface
+        ));
     }
 
     let tun_dev = match TunDevice::open(&spec.interface) {

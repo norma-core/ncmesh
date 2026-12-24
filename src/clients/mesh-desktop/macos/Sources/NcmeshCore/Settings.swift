@@ -273,6 +273,8 @@ public struct NcmeshSettings: Sendable, Equatable {
         public let serverName: String
         public let pathPrefix: String
         public let enabledByDefault: Bool
+        public let localMcpDiscoveryFilename: String
+        public let dispatchTimeoutSeconds: TimeInterval
 
         public init(
             defaultPort: UInt16 = 47629,
@@ -282,7 +284,9 @@ public struct NcmeshSettings: Sendable, Equatable {
             protocolVersion: String = "2025-03-26",
             serverName: String = "ncmesh-macos",
             pathPrefix: String = "/mcp",
-            enabledByDefault: Bool = true
+            enabledByDefault: Bool = true,
+            localMcpDiscoveryFilename: String = "local-mcp.json",
+            dispatchTimeoutSeconds: TimeInterval = 15.0
         ) {
             self.defaultPort = defaultPort
             self.maxRequestBytes = maxRequestBytes
@@ -292,6 +296,8 @@ public struct NcmeshSettings: Sendable, Equatable {
             self.serverName = serverName
             self.pathPrefix = pathPrefix
             self.enabledByDefault = enabledByDefault
+            self.localMcpDiscoveryFilename = localMcpDiscoveryFilename
+            self.dispatchTimeoutSeconds = dispatchTimeoutSeconds
         }
     }
 
@@ -355,5 +361,17 @@ public struct NcmeshSettings: Sendable, Equatable {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent(bundle.stateDirectoryName, isDirectory: true)
+    }
+
+    public func localMcpDiscoveryFileURL() -> URL {
+        if let overridePath = bundle.stateDirectoryOverridePath, !overridePath.isEmpty {
+            return URL(fileURLWithPath: overridePath, isDirectory: true)
+                .appendingPathComponent(localMcp.localMcpDiscoveryFilename, isDirectory: false)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("ncmesh", isDirectory: true)
+            .appendingPathComponent(localMcp.localMcpDiscoveryFilename, isDirectory: false)
     }
 }

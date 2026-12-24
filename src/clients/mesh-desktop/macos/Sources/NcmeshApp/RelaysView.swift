@@ -18,10 +18,20 @@ struct RelaysView: View {
     private var headerSection: some View {
         HStack(alignment: .center, spacing: DS.space16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Relays")
-                    .font(DS.Typography.sectionTitle)
-                    .tracking(-0.45)
-                    .foregroundStyle(DS.Colors.primaryText)
+                HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                    Text("Relays")
+                        .font(DS.Typography.sectionTitle)
+                        .tracking(-0.45)
+                        .foregroundStyle(DS.Colors.primaryText)
+
+                    SemanticPill(
+                        text: "Identity: \(store.focusedIdentityId)",
+                        tone: store.focusedIdentityId == "default" ? .neutral : .primary,
+                        isMonospaced: true,
+                        horizontalPadding: 8,
+                        verticalPadding: 3
+                    )
+                }
 
                 Text("DNS pools refresh every \(store.settings.telemetry.dnsRefreshIntervalSeconds) s. Peer-scoped relays never learn unrelated peers.")
                     .font(DS.Typography.uiBody)

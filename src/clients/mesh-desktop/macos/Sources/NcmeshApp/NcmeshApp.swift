@@ -64,6 +64,27 @@ final class NcmeshAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+struct NcmeshAppEntrypoint {
+    static func main() {
+        let args = CommandLine.arguments
+        if args.contains("--mcp-stdio") {
+            var explicitURL: String? = nil
+            var discoveryURL: URL? = nil
+            if let idx = args.firstIndex(of: "--mcp-url"), idx + 1 < args.count {
+                explicitURL = args[idx + 1]
+            }
+            if let idx = args.firstIndex(of: "--mcp-discovery"), idx + 1 < args.count {
+                discoveryURL = URL(fileURLWithPath: args[idx + 1])
+            }
+            let code = LocalMcpStdioBridge.run(discoveryFileURL: discoveryURL, explicitURL: explicitURL)
+            Foundation.exit(code)
+        }
+        MainActor.assumeIsolated {
+            NcmeshApp.main()
+        }
+    }
+}
+
 struct NcmeshApp: App {
     @NSApplicationDelegateAdaptor(NcmeshAppDelegate.self) private var appDelegate
     @State private var store = VpnStore()

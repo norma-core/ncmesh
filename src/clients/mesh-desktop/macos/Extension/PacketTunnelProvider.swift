@@ -86,6 +86,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
     private var pendingSettingsQueue: [QueuedSettingsApply] = []
     private var pendingBackgroundCandidate: AppliedRouteState?
     private var exitNodeByIdentity: [String: String] = [:]
+    private var splitDnsByIdentity: [String: Bool] = [:]
+    private var hasSyncedHubPolicies = false
 
     // MARK: - Tunnel Lifecycle
 
@@ -120,6 +122,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             self.appliedRouteState.cgnatIpv4Enabled = cgnatIpv4
             self.appliedRouteState.exitNodeId = requestedExit
             self.exitNodeByIdentity = requestedExit.map { ["default": $0] } ?? [:]
+            self.splitDnsByIdentity = ["default": splitDns]
+            self.hasSyncedHubPolicies = false
             self.pendingSettingsQueue.removeAll()
             self.pendingBackgroundCandidate = nil
             self.inFlightRouteState = nil
@@ -158,6 +162,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                 }
 
                 try ffi.start()
+                _ = self.syncHubIdentityPolicies(from: ffi)
                 let snapshotJson = try ffi.snapshotJson()
                 let snapshot = try VpnSnapshotDecoder.decode(snapshotJson)
                 let initialCandidate = self.routeState(from: snapshot)
@@ -306,6 +311,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                         ? try ffi.snapshotJson()
                         : try ffi.snapshotJson(identityId: targetIdentityId)
                     if let snap = try? VpnSnapshotDecoder.decode(json) {
+                        _ = self.syncHubIdentityPolicies(from: ffi)
                         if targetIdentityId == "default" {
                             self.syncRouteStateFromSnapshot(snap)
                         } else {
@@ -364,7 +370,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     let id = (obj["id"] as? String) ?? ""
                     try ffi.stopIdentity(id: id)
                     let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.exitNodeByIdentity.removeValue(forKey: cleanId.isEmpty ? "default" : cleanId)
+                    let key = cleanId.isEmpty ? "default" : cleanId
+                    self.exitNodeByIdentity.removeValue(forKey: key)
+                    self.splitDnsByIdentity.removeValue(forKey: key)
                     let candidate = self.candidateRouteState(from: ffi) { _ in }
                     if candidate != self.latestEffectiveRouteState() {
                         self.enqueueNetworkSettingsApply(candidate: candidate) { error in
@@ -383,6 +391,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     try ffi.deleteIdentity(id: id)
                     let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.exitNodeByIdentity.removeValue(forKey: cleanId)
+                    self.splitDnsByIdentity.removeValue(forKey: cleanId)
                     let candidate = self.candidateRouteState(from: ffi) { _ in }
                     if candidate != self.latestEffectiveRouteState() {
                         self.enqueueNetworkSettingsApply(candidate: candidate) { error in
@@ -441,8 +450,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     } else {
                         try ffi.setExitNode(identityId: targetIdentityId, peerNodeIdHex: peerId)
                     }
-                    self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId, fallbackExit: peerId)
-                    let effectiveExit = self.resolvedHubExitNodeId(defaultSnapshotExit: nil)
+                    if !self.syncHubIdentityPolicies(from: ffi) {
+                        self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId, fallbackExit: peerId)
+                    }
+                    let effectiveExit = self.resolvedHubExitNodeId()
                     let candidate = self.candidateRouteState(from: ffi) { state in
                         state.exitNodeId = effectiveExit
                     }
@@ -462,9 +473,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     } else {
                         try ffi.setPeerExitAllowed(identityId: targetIdentityId, peerNodeIdHex: peerId, allowed: allowed)
                     }
-                    self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                    if !self.syncHubIdentityPolicies(from: ffi) {
+                        self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                    }
                     let candidate = self.candidateRouteState(from: ffi) { state in
-                        state.exitNodeId = self.resolvedHubExitNodeId(defaultSnapshotExit: nil)
+                        state.exitNodeId = self.resolvedHubExitNodeId()
                     }
                     if candidate != self.latestEffectiveRouteState() {
                         self.enqueueNetworkSettingsApply(candidate: candidate) { error in
@@ -485,10 +498,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     } else {
                         try ffi.setSplitDns(identityId: targetIdentityId, enabled: enabled)
                     }
+                    if !self.syncHubIdentityPolicies(from: ffi) {
+                        self.splitDnsByIdentity[targetIdentityId] = enabled
+                    }
+                    let effectiveSplitDns = self.resolvedHubSplitDnsEnabled(fallback: enabled)
                     let candidate = self.candidateRouteState(from: ffi) { state in
-                        if targetIdentityId == "default" {
-                            state.splitDnsEnabled = enabled
-                        }
+                        state.splitDnsEnabled = effectiveSplitDns
                     }
                     self.enqueueNetworkSettingsApply(candidate: candidate) { error in
                         if let error {
@@ -517,6 +532,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                             replyBox.value?(Self.encodeJson(["ok": true]))
                         }
                     }
+
+                case "set_inbound_pairing_allowed":
+                    let allowed = (obj["allowed"] as? Bool) ?? true
+                    if targetIdentityId == "default" {
+                        try ffi.setInboundPairingAllowed(allowed)
+                    } else {
+                        try ffi.setInboundPairingAllowed(identityId: targetIdentityId, allowed: allowed)
+                    }
+                    reply?(Self.encodeJson(["ok": true]))
 
                 case "pair_uri":
                     let uri = (obj["uri"] as? String) ?? ""
@@ -608,6 +632,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     }
                     reply?(Self.encodeJson(["ok": true]))
 
+                case "disconnect_peer":
+                    let peerId = (obj["peer_id"] as? String) ?? ""
+                    if targetIdentityId == "default" {
+                        try ffi.disconnectPeer(peerNodeIdHex: peerId)
+                    } else {
+                        try ffi.disconnectPeer(identityId: targetIdentityId, peerNodeIdHex: peerId)
+                    }
+                    reply?(Self.encodeJson(["ok": true]))
+
                 case "remove_peer":
                     let peerId = (obj["peer_id"] as? String) ?? ""
                     if targetIdentityId == "default" {
@@ -615,9 +648,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     } else {
                         try ffi.removePeer(identityId: targetIdentityId, peerNodeIdHex: peerId)
                     }
-                    self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                    if !self.syncHubIdentityPolicies(from: ffi) {
+                        self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                    }
                     let candidate = self.candidateRouteState(from: ffi) { state in
-                        state.exitNodeId = self.resolvedHubExitNodeId(defaultSnapshotExit: nil)
+                        state.exitNodeId = self.resolvedHubExitNodeId()
                     }
                     if candidate != self.latestEffectiveRouteState() {
                         self.enqueueNetworkSettingsApply(candidate: candidate) { error in
@@ -649,7 +684,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
                     )
                     let parsedImport = try? VpnSnapshotDecoder.decodeIdentityImport(importJson)
                     if parsedImport?.ok == true {
-                        self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                        if !self.syncHubIdentityPolicies(from: ffi) {
+                            self.refreshTrackedExitNode(ffi: ffi, identityId: targetIdentityId)
+                        }
                         let candidate = self.candidateRouteState(from: ffi) { _ in }
                         if candidate != self.latestEffectiveRouteState() {
                             self.enqueueNetworkSettingsApply(candidate: candidate) { error in
@@ -732,6 +769,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         from ffi: VpnFFIBridge,
         fallbackMutate: (inout AppliedRouteState) -> Void
     ) -> AppliedRouteState {
+        _ = syncHubIdentityPolicies(from: ffi)
         if let json = try? ffi.snapshotJson(),
            let snap = try? VpnSnapshotDecoder.decode(json) {
             return routeState(from: snap)
@@ -834,6 +872,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
 
     private func syncUnderlayRoutesIfNeeded() {
         guard !isStopping, let ffi = bridge else { return }
+        _ = syncHubIdentityPolicies(from: ffi)
         guard let json = try? ffi.snapshotJson(),
               let snap = try? VpnSnapshotDecoder.decode(json) else {
             return
@@ -841,7 +880,27 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         syncRouteStateFromSnapshot(snap)
     }
 
+    @discardableResult
+    private func syncHubIdentityPolicies(from ffi: VpnFFIBridge) -> Bool {
+        guard let json = try? ffi.identitiesJson(),
+              let payload = try? VpnSnapshotDecoder.decodeIdentities(json) else {
+            return false
+        }
+        let resolved = TunnelRouteBuilder.resolveHubRoutingPolicy(identities: payload.identities)
+        exitNodeByIdentity = resolved.exitNodeByIdentity
+        splitDnsByIdentity = resolved.splitDnsByIdentity
+        hasSyncedHubPolicies = true
+        return true
+    }
+
     private func updateTrackedExitNode(identityId: String, from snap: VpnCoreSnapshot) {
+        guard snap.running else {
+            // Never track or re-install 0/0 or split DNS for a stopped identity.
+            exitNodeByIdentity.removeValue(forKey: identityId)
+            splitDnsByIdentity.removeValue(forKey: identityId)
+            return
+        }
+        splitDnsByIdentity[identityId] = snap.splitDnsEnabled
         let snapExit = snap.exitNodeId.flatMap { $0.isEmpty ? nil : $0 }
         if let snapExit {
             exitNodeByIdentity[identityId] = snapExit
@@ -867,14 +926,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         }
     }
 
-    private func resolvedHubExitNodeId(defaultSnapshotExit: String?) -> String? {
-        if let def = defaultSnapshotExit, !def.isEmpty {
-            return def
+    private func resolvedHubExitNodeId() -> String? {
+        TunnelRouteBuilder.resolveHubExitNodeId(exitNodeByIdentity: exitNodeByIdentity)
+    }
+
+    private func resolvedHubSplitDnsEnabled(fallback: Bool) -> Bool {
+        if hasSyncedHubPolicies {
+            return splitDnsByIdentity.values.contains(true)
         }
-        if let trackedDefault = exitNodeByIdentity["default"], !trackedDefault.isEmpty {
-            return trackedDefault
+        if !splitDnsByIdentity.isEmpty {
+            return splitDnsByIdentity.values.contains(true)
         }
-        return exitNodeByIdentity.values.first(where: { !$0.isEmpty })
+        return fallback
     }
 
     private func routeState(from snap: VpnCoreSnapshot) -> AppliedRouteState {
@@ -894,9 +957,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         state.cgnatIpv4Prefix = snap.cgnatIpv4Prefix
         state.dnsServerIpv6 = snap.overlayIpv6Dns
         state.dnsServerIpv4 = snap.cgnatIpv4Dns
-        state.splitDnsEnabled = snap.splitDnsEnabled
         updateTrackedExitNode(identityId: "default", from: snap)
-        state.exitNodeId = resolvedHubExitNodeId(defaultSnapshotExit: exitNodeByIdentity["default"])
+        state.splitDnsEnabled = resolvedHubSplitDnsEnabled(fallback: snap.running ? snap.splitDnsEnabled : false)
+        state.exitNodeId = resolvedHubExitNodeId()
         state.underlayExcludedIps = Self.canonicalUnderlayList(
             snap.underlayExcludedIps,
             overlayIpv6PrefixCidr: state.overlayIpv6Prefix,
@@ -916,7 +979,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             candidate.localCgnatIpv4Addresses = activeV4
             candidate.cgnatIpv4Enabled = !activeV4.isEmpty
         }
-        candidate.exitNodeId = resolvedHubExitNodeId(defaultSnapshotExit: nil)
+        candidate.splitDnsEnabled = resolvedHubSplitDnsEnabled(fallback: candidate.splitDnsEnabled)
+        candidate.exitNodeId = resolvedHubExitNodeId()
         candidate.underlayExcludedIps = Self.canonicalUnderlayList(
             snap.underlayExcludedIps,
             overlayIpv6PrefixCidr: candidate.overlayIpv6Prefix,
@@ -927,11 +991,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
             candidate.localOverlayIpv6Addresses != current.localOverlayIpv6Addresses
             || candidate.localCgnatIpv4Addresses != current.localCgnatIpv4Addresses
             || candidate.cgnatIpv4Enabled != current.cgnatIpv4Enabled
+            || candidate.splitDnsEnabled != current.splitDnsEnabled
             || candidate.exitNodeId != current.exitNodeId
         let exclusionsChanged = (candidate.exitNodeId != nil && candidate.underlayExcludedIps != current.underlayExcludedIps)
         if routesOrAddrsChanged || exclusionsChanged {
             logger.info(
-                "Synced multi-identity utun state (v6Count=\(candidate.localOverlayIpv6Addresses.count) v4Count=\(candidate.localCgnatIpv4Addresses.count) exitActive=\(candidate.exitNodeId != nil)) — reapplying tunnel settings"
+                "Synced multi-identity utun state (v6Count=\(candidate.localOverlayIpv6Addresses.count) v4Count=\(candidate.localCgnatIpv4Addresses.count) splitDns=\(candidate.splitDnsEnabled) exitActive=\(candidate.exitNodeId != nil)) — reapplying tunnel settings"
             )
             enqueueNetworkSettingsApply(candidate: candidate, completion: nil)
         }
@@ -1057,6 +1122,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Send
         pendingSettingsQueue.removeAll()
         pendingBackgroundCandidate = nil
         exitNodeByIdentity.removeAll()
+        splitDnsByIdentity.removeAll()
+        hasSyncedHubPolicies = false
         let cancelledError = NSError(
             domain: settings.bundle.tunnelExtensionBundleIdentifier,
             code: Int(ECANCELED),

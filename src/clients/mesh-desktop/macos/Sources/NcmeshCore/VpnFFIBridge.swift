@@ -11,6 +11,8 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
     public let relayOnly: Bool
     public let splitDnsEnabled: Bool
     public let cgnatIpv4Enabled: Bool
+    public let inboundPairingAllowed: Bool
+    public let revokedPeersCount: UInt64
     public let exitNodeId: String?
     public let uptimeSec: UInt64
     public let mtu: UInt16
@@ -36,6 +38,7 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case version, running, status, relayOnly, splitDnsEnabled, cgnatIpv4Enabled
+        case inboundPairingAllowed, revokedPeersCount
         case exitNodeId, uptimeSec, mtu, overlayIpv6Prefix, cgnatIpv4Prefix
         case overlayIpv6Dns, cgnatIpv4Dns, overlayIpv6Shifted, overlayIpv6ShiftReason
         case cgnatIpv4Shifted, cgnatIpv4ShiftReason
@@ -52,6 +55,8 @@ public struct VpnCoreSnapshot: Decodable, Sendable {
         relayOnly = try c.decode(Bool.self, forKey: .relayOnly)
         splitDnsEnabled = try c.decode(Bool.self, forKey: .splitDnsEnabled)
         cgnatIpv4Enabled = try c.decode(Bool.self, forKey: .cgnatIpv4Enabled)
+        inboundPairingAllowed = try c.decodeIfPresent(Bool.self, forKey: .inboundPairingAllowed) ?? true
+        revokedPeersCount = try c.decodeIfPresent(UInt64.self, forKey: .revokedPeersCount) ?? 0
         exitNodeId = try c.decodeIfPresent(String.self, forKey: .exitNodeId)
         uptimeSec = try c.decode(UInt64.self, forKey: .uptimeSec)
         mtu = try c.decode(UInt16.self, forKey: .mtu)
@@ -720,6 +725,15 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
         }
     }
 
+    public func setInboundPairingAllowed(_ allowed: Bool) throws {
+        try withHandle { h in
+            try checkStatus(
+                ncmesh_vpn_set_inbound_pairing_allowed(h, allowed),
+                operation: "ncmesh_vpn_set_inbound_pairing_allowed"
+            )
+        }
+    }
+
     public func pairUri(_ uri: String) throws {
         try withHandle { h in
             let code = uri.withCString { ptr in
@@ -805,6 +819,15 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
                 ncmesh_vpn_unbind_dns_name(h, labelPtr)
             }
             try checkStatus(code, operation: "ncmesh_vpn_unbind_dns_name")
+        }
+    }
+
+    public func disconnectPeer(peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = peerNodeIdHex.withCString { ptr in
+                ncmesh_vpn_disconnect_peer(h, ptr)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_disconnect_peer")
         }
     }
 
@@ -1027,6 +1050,15 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
         }
     }
 
+    public func setInboundPairingAllowed(identityId: String, allowed: Bool) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                ncmesh_vpn_identity_set_inbound_pairing_allowed(h, idPtr, allowed)
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_set_inbound_pairing_allowed")
+        }
+    }
+
     public func reprobePeer(identityId: String, peerNodeIdHex: String) throws {
         try withHandle { h in
             let code = identityId.withCString { idPtr in
@@ -1072,6 +1104,17 @@ public final class VpnFFIBridge: VpnEngineBackend, @unchecked Sendable {
                 }
             }
             try checkStatus(code, operation: "ncmesh_vpn_identity_unbind_dns_name")
+        }
+    }
+
+    public func disconnectPeer(identityId: String, peerNodeIdHex: String) throws {
+        try withHandle { h in
+            let code = identityId.withCString { idPtr in
+                peerNodeIdHex.withCString { peerPtr in
+                    ncmesh_vpn_identity_disconnect_peer(h, idPtr, peerPtr)
+                }
+            }
+            try checkStatus(code, operation: "ncmesh_vpn_identity_disconnect_peer")
         }
     }
 

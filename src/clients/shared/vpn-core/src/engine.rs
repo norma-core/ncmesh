@@ -141,6 +141,39 @@ impl std::fmt::Display for VpnError {
 
 impl std::error::Error for VpnError {}
 
+/// Shared synchronous authorization policy evaluated by `ncmesh::MeshServiceConfig::connect_hook`.
+#[derive(Debug, Clone)]
+pub(crate) struct AccessPolicy {
+    pub(crate) inbound_pairing_allowed: bool,
+    pub(crate) paired_peers: HashSet<NodeId>,
+    pub(crate) revoked_peers: HashSet<NodeId>,
+}
+
+impl AccessPolicy {
+    pub(crate) fn from_engine_state(st: &EngineState) -> Self {
+        let paired_peers = st.router.peers_ordered().map(|p| p.node_id).collect();
+        Self {
+            inbound_pairing_allowed: st.inbound_pairing_allowed,
+            paired_peers,
+            revoked_peers: st.revoked_peers.clone(),
+        }
+    }
+
+    pub(crate) fn sync_from_state(&mut self, st: &EngineState) {
+        self.inbound_pairing_allowed = st.inbound_pairing_allowed;
+        self.paired_peers.clear();
+        self.paired_peers
+            .extend(st.router.peers_ordered().map(|p| p.node_id));
+        self.revoked_peers.clear();
+        self.revoked_peers.extend(st.revoked_peers.iter().copied());
+    }
+
+    pub(crate) fn is_allowed(&self, peer_id: NodeId) -> bool {
+        !self.revoked_peers.contains(&peer_id)
+            && (self.inbound_pairing_allowed || self.paired_peers.contains(&peer_id))
+    }
+}
+
 pub(crate) struct EngineState {
     pub(crate) router: Router,
     pub(crate) running: bool,
@@ -148,6 +181,9 @@ pub(crate) struct EngineState {
     pub(crate) relay_only: bool,
     pub(crate) split_dns_enabled: bool,
     pub(crate) cgnat_ipv4_enabled: bool,
+    pub(crate) inbound_pairing_allowed: bool,
+    pub(crate) revoked_peers: HashSet<NodeId>,
+    pub(crate) revoked_order: VecDeque<NodeId>,
     pub(crate) started_at: Option<Instant>,
     pub(crate) next_dns_refresh_at: Option<Instant>,
     pub(crate) relays: Vec<RelayEntry>,
@@ -235,6 +271,20 @@ impl EngineState {
                 .as_ref()
                 .and_then(|p| p.cgnat_ipv4_enabled)
                 .unwrap_or(true);
+        let inbound_pairing_allowed = persisted
+            .as_ref()
+            .and_then(|p| p.inbound_pairing_allowed)
+            .unwrap_or(true);
+        let max_revoked = config.settings.limits().max_revoked_peers().max(1);
+        let mut revoked_peers: HashSet<NodeId> = HashSet::new();
+        let mut revoked_order: VecDeque<NodeId> = VecDeque::new();
+        if let Some(ref p) = persisted {
+            for &nid in p.revoked_peers.iter().take(max_revoked) {
+                if nid != NodeId::ZERO && revoked_peers.insert(nid) {
+                    revoked_order.push_back(nid);
+                }
+            }
+        }
         // Retain only suppressions matching current default relays (ignores obsolete 0.1.3 relay1/relay2 entries).
         let removed_default_relays: Vec<PersistedRelay> = persisted
             .as_ref()
@@ -325,9 +375,15 @@ impl EngineState {
         let mut router = Router::with_address_space(local, address_space, config.settings.clone());
         router.set_exit_server(config.exit_server);
         if let Some(ref p) = persisted {
-            router.restore_persisted_peers(&p.peers, relay_only);
+            let non_revoked: Vec<_> = p
+                .peers
+                .iter()
+                .filter(|peer| !revoked_peers.contains(&peer.node_id))
+                .cloned()
+                .collect();
+            router.restore_persisted_peers(&non_revoked, relay_only);
         }
-        hydrate_saved_peers(&config.state_dir, &mut router, relay_only);
+        hydrate_saved_peers(&config.state_dir, &mut router, relay_only, &revoked_peers);
         if let Some(ref p) = persisted {
             router.restore_persisted_dns_aliases(&p.dns_aliases);
         }
@@ -339,6 +395,9 @@ impl EngineState {
             relay_only,
             split_dns_enabled,
             cgnat_ipv4_enabled,
+            inbound_pairing_allowed,
+            revoked_peers,
+            revoked_order,
             started_at: None,
             next_dns_refresh_at: None,
             relays,
@@ -361,6 +420,35 @@ impl EngineState {
         state
     }
 
+    pub(crate) fn revoke_peer(&mut self, peer_id: NodeId, settings: &VpnSettings) {
+        if peer_id == NodeId::ZERO || self.revoked_peers.contains(&peer_id) {
+            return;
+        }
+        let cap = settings.limits().max_revoked_peers().max(1);
+        while self.revoked_peers.len() >= cap {
+            if let Some(oldest) = self.revoked_order.pop_front() {
+                self.revoked_peers.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.revoked_peers.insert(peer_id);
+        self.revoked_order.push_back(peer_id);
+    }
+
+    pub(crate) fn unrevoke_peer(&mut self, peer_id: NodeId) -> bool {
+        if self.revoked_peers.remove(&peer_id) {
+            self.revoked_order.retain(|id| *id != peer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_peer_revoked(&self, peer_id: &NodeId) -> bool {
+        self.revoked_peers.contains(peer_id)
+    }
+
     pub(crate) fn to_persisted(&self) -> PersistedDesktopState {
         let custom_relays = self
             .relays
@@ -375,9 +463,11 @@ impl EngineState {
             relay_only: Some(self.relay_only),
             split_dns_enabled: Some(self.split_dns_enabled),
             cgnat_ipv4_enabled: Some(self.cgnat_ipv4_enabled),
+            inbound_pairing_allowed: Some(self.inbound_pairing_allowed),
             custom_relays,
             removed_default_relays: self.removed_default_relays.clone(),
             peers: self.router.export_persisted_peers(),
+            revoked_peers: self.revoked_order.iter().copied().collect(),
             dns_aliases: self.router.export_persisted_dns_aliases(),
         }
     }
@@ -408,13 +498,22 @@ impl EngineState {
 }
 
 /// Hydrates saved peer names from `DurableStore::inspect_saved_peers` without
-/// overriding custom user renames already restored from `vpn_desktop_state.tsv`.
-fn hydrate_saved_peers(state_dir: &Path, router: &mut Router, global_relay_only: bool) {
+/// overriding custom user renames already restored from `vpn_desktop_state.tsv`
+/// and without re-inserting revoked peers.
+fn hydrate_saved_peers(
+    state_dir: &Path,
+    router: &mut Router,
+    global_relay_only: bool,
+    revoked_peers: &HashSet<NodeId>,
+) {
     let Ok(saved_peers) = DurableStore::inspect_saved_peers(state_dir) else {
         return;
     };
     for saved in saved_peers {
         let pid = saved.public_key.node_id();
+        if revoked_peers.contains(&pid) {
+            continue;
+        }
         let saved_name = saved.name.as_deref();
         match router.peer(&pid) {
             None => {
@@ -469,6 +568,7 @@ pub(crate) struct HubIdentityMetrics {
     pub(crate) relay_only: bool,
     pub(crate) cgnat_ipv4_enabled: bool,
     pub(crate) split_dns_enabled: bool,
+    pub(crate) inbound_pairing_allowed: bool,
     pub(crate) exit_server: bool,
     pub(crate) exit_node_id: Option<String>,
     pub(crate) exit_node_name: Option<String>,
@@ -485,6 +585,7 @@ pub(crate) struct HubIdentityMetrics {
 pub struct VpnEngine {
     config: VpnConfig,
     state: Arc<RwLock<EngineState>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     counters: Arc<HotCounters>,
     inbound_cb: Arc<Mutex<Option<InboundCallback>>>,
     active_queues: Arc<RwLock<Option<ActiveQueues>>>,
@@ -507,9 +608,11 @@ impl VpnEngine {
             .map_err(VpnError::Io)?;
         let runtime_handle = runtime.handle().clone();
         let state = EngineState::new(&config);
+        let access_policy = AccessPolicy::from_engine_state(&state);
         Ok(Self {
             config,
             state: Arc::new(RwLock::new(state)),
+            access_policy: Arc::new(RwLock::new(access_policy)),
             counters: Arc::new(HotCounters::default()),
             inbound_cb: Arc::new(Mutex::new(None)),
             active_queues: Arc::new(RwLock::new(None)),
@@ -530,9 +633,11 @@ impl VpnEngine {
         known_node_id: Option<NodeId>,
     ) -> Self {
         let state = EngineState::new_with_known_node_id(&config, known_node_id);
+        let access_policy = AccessPolicy::from_engine_state(&state);
         Self {
             config,
             state: Arc::new(RwLock::new(state)),
+            access_policy: Arc::new(RwLock::new(access_policy)),
             counters: Arc::new(HotCounters::default()),
             inbound_cb: Arc::new(Mutex::new(None)),
             active_queues: Arc::new(RwLock::new(None)),
@@ -657,7 +762,16 @@ impl VpnEngine {
             );
             st.router.set_local(local);
             let relay_only = st.relay_only;
-            hydrate_saved_peers(&self.config.state_dir, &mut st.router, relay_only);
+            let st_ref = &mut *st;
+            hydrate_saved_peers(
+                &self.config.state_dir,
+                &mut st_ref.router,
+                relay_only,
+                &st_ref.revoked_peers,
+            );
+            if let Ok(mut policy) = self.access_policy.write() {
+                policy.sync_from_state(&st);
+            }
             st.running = true;
             st.reconnecting = false;
             if st.started_at.is_none() {
@@ -727,15 +841,24 @@ impl VpnEngine {
                 .collect::<Vec<_>>()
         };
 
-        // Sync already-persisted peers from MeshService into Router.
+        // Sync already-persisted peers from MeshService into Router (never resurrecting revoked peers).
         let initial_statuses = handle.all_statuses().await;
         {
             if let Ok(mut st) = self.state.write() {
                 let relay_only = st.relay_only;
                 for status in &initial_statuses {
+                    if st.is_peer_revoked(&status.peer_id) {
+                        continue;
+                    }
+                    if st.router.peer(&status.peer_id).is_none() && !st.inbound_pairing_allowed {
+                        continue;
+                    }
                     if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
                         entry.apply_mesh_status(status, relay_only, &self.config.settings);
                     }
+                }
+                if let Ok(mut policy) = self.access_policy.write() {
+                    policy.sync_from_state(&st);
                 }
             }
         }
@@ -771,6 +894,7 @@ impl VpnEngine {
             ),
             spawn_mesh_event_task(
                 Arc::clone(&self.state),
+                Arc::clone(&self.access_policy),
                 Arc::clone(&self.counters),
                 self.config.settings.clone(),
                 Some(handle.clone()),
@@ -779,12 +903,14 @@ impl VpnEngine {
             ),
             spawn_peer_event_task(
                 Arc::clone(&self.state),
+                Arc::clone(&self.access_policy),
                 self.config.settings.clone(),
                 handle.clone(),
                 peer_events,
             ),
             spawn_status_poll_task(
                 Arc::clone(&self.state),
+                Arc::clone(&self.access_policy),
                 self.config.settings.clone(),
                 handle.clone(),
             ),
@@ -915,6 +1041,10 @@ impl VpnEngine {
         cfg.relay_only = relay_only;
         cfg.auto_upgrade_direct = !relay_only;
         cfg.use_default_relays = false; // Explicitly controlled via `state.relays` so user can remove defaults.
+        let policy = Arc::clone(&self.access_policy);
+        cfg.connect_hook = Some(Arc::new(move |pid| {
+            policy.read().map(|p| p.is_allowed(pid)).unwrap_or(false)
+        }));
 
         if !udp_specs.is_empty() || !tcp_specs.is_empty() {
             cfg.set_relays(&udp_specs, &tcp_specs)
@@ -1249,6 +1379,108 @@ impl VpnEngine {
         Ok(())
     }
 
+    /// Enables or disables accepting new inbound peer enrollments (`connect_hook` gate).
+    ///
+    /// - When `true` (default): any non-revoked peer may enroll inbound (e.g. via shared permanent URI).
+    /// - When `false` ("lock pairing" / paired-only): only already-paired, non-revoked peers may connect.
+    ///
+    /// Persisted atomically and takes effect immediately without restarting `MeshService`.
+    pub fn set_inbound_pairing_allowed(&self, allowed: bool) -> Result<(), VpnError> {
+        {
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+            st.inbound_pairing_allowed = allowed;
+            if let Ok(mut policy) = self.access_policy.write() {
+                policy.sync_from_state(&st);
+            }
+            st.push_event(
+                "security",
+                if allowed { "ok" } else { "primary" },
+                if allowed {
+                    "Inbound pairing unlocked"
+                } else {
+                    "Inbound pairing locked (paired-only)"
+                },
+                if allowed {
+                    "Accepting inbound enrollments from non-revoked peers."
+                } else {
+                    "Rejecting unknown inbound peer enrollments via connect_hook."
+                },
+                &self.config.settings,
+            );
+        }
+        self.persist_desktop_state();
+        Ok(())
+    }
+
+    /// Resolves a peer identifier (hex/b64url `NodeId`, short_id, or peer name) to a non-zero `NodeId`.
+    pub fn resolve_peer_id(&self, ident: &str) -> Result<NodeId, VpnError> {
+        let trimmed = ident.trim();
+        if trimmed.is_empty() {
+            return Err(VpnError::InvalidArgument("peer identifier cannot be empty"));
+        }
+        if let Ok(nid) = NodeId::from_b64url_or_hex(trimmed) {
+            if nid == NodeId::ZERO {
+                return Err(VpnError::InvalidArgument("peer NodeId cannot be zero"));
+            }
+            return Ok(nid);
+        }
+        let st = self
+            .state
+            .read()
+            .map_err(|_| VpnError::Internal("state lock poisoned"))?;
+        st.router
+            .find_peer_id(trimmed)
+            .ok_or(VpnError::InvalidArgument(
+                "invalid or unknown peer identifier",
+            ))
+    }
+
+    pub fn disconnect_peer_blocking(&self, peer_id: NodeId) -> Result<(), VpnError> {
+        self.runtime_handle
+            .block_on(self.disconnect_peer_async(peer_id))
+    }
+
+    /// Immediately kicks/disconnects `peer_id` (breaking active session, mid-handshake, and
+    /// pending enrollments and disabling automatic redialing) WITHOUT removing or revoking it.
+    pub async fn disconnect_peer_async(&self, peer_id: NodeId) -> Result<(), VpnError> {
+        if peer_id == NodeId::ZERO {
+            return Err(VpnError::InvalidArgument("peer NodeId cannot be zero"));
+        }
+        let handle = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.handle.clone()))
+            .ok_or(VpnError::NotStarted)?;
+
+        handle
+            .disconnect_peer(peer_id, 0)
+            .await
+            .map_err(|_| VpnError::Internal("mesh disconnect_peer failed"))?;
+
+        if let Ok(mut st) = self.state.write()
+            && let Some(peer) = st.router.peer_mut(&peer_id)
+        {
+            peer.connected = false;
+            peer.reconnecting = false;
+            peer.connected_since = None;
+            peer.pending_ping = None;
+            let fqdn = peer.fqdn(&self.config.settings);
+            st.push_event(
+                "route",
+                "warn",
+                format!("Disconnected peer {fqdn}"),
+                "Closed active mesh session and disabled redial without removing or revoking peer.",
+                &self.config.settings,
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn set_peer_exit_allowed(&self, ident: &str, allowed: bool) -> Result<(), VpnError> {
         {
             let mut st = self
@@ -1415,14 +1647,16 @@ impl VpnEngine {
         self.runtime_handle.block_on(self.remove_peer_async(ident))
     }
 
-    /// Unpairs/removes a peer, deletes ONLY `<state_dir>/peers/<node_id>.contact` and `.meta`
-    /// (preserving `.seq` and `.floor` for anti-replay safety), and restarts `MeshService` if running.
+    /// Unpairs/removes a peer, adds it to the persisted revocation denylist (enforced live by
+    /// `connect_hook`), immediately tears down active sessions/handshakes/enrolls via
+    /// `handle.disconnect_peer(peer_id, 1)`, and deletes ONLY `<state_dir>/peers/<node_id>.contact`
+    /// and `.meta` (preserving `.seq` and `.floor` for anti-replay safety).
     pub async fn remove_peer_async(&self, ident: &str) -> Result<(), VpnError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let (peer_id, fqdn) = {
-            let st = self
+            let mut st = self
                 .state
-                .read()
+                .write()
                 .map_err(|_| VpnError::Internal("state lock poisoned"))?;
             let pid = st.router.find_peer_id(ident).ok_or(VpnError::NotFound)?;
             let fqdn = st
@@ -1430,6 +1664,11 @@ impl VpnEngine {
                 .peer(&pid)
                 .map(|p| p.fqdn(&self.config.settings))
                 .unwrap_or_default();
+            st.revoke_peer(pid, &self.config.settings);
+            let _ = st.router.remove_peer(&pid.to_string());
+            if let Ok(mut policy) = self.access_policy.write() {
+                policy.sync_from_state(&st);
+            }
             (pid, fqdn)
         };
 
@@ -1441,24 +1680,18 @@ impl VpnEngine {
         let was_running = handle_opt.is_some();
 
         if let Some(handle) = handle_opt {
-            let _ = handle.close_peer(peer_id, 0).await;
-            self.stop_service_internal(false).await;
+            let _ = handle.disconnect_peer(peer_id, 1).await;
         }
 
-        {
-            let mut st = self
-                .state
-                .write()
-                .map_err(|_| VpnError::Internal("state lock poisoned"))?;
-            let _ = st.router.remove_peer(&peer_id.to_string());
+        if let Ok(mut st) = self.state.write() {
             st.push_event(
                 "security",
                 "warn",
                 format!("Removed peer {fqdn}"),
                 if was_running {
-                    "Deleted peer contact/meta (preserved .seq/.floor) and restarted mesh service."
+                    "Revoked peer via connect_hook, disconnected session/enrolls, and deleted peer contact/meta (preserved .seq/.floor)."
                 } else {
-                    "Deleted peer contact/meta (preserved .seq/.floor anti-replay state)."
+                    "Revoked peer and deleted peer contact/meta (preserved .seq/.floor anti-replay state)."
                 },
                 &self.config.settings,
             );
@@ -1466,28 +1699,11 @@ impl VpnEngine {
 
         self.persist_desktop_state_async().await;
         let state_dir = self.config.state_dir.clone();
-        let remove_res =
-            tokio::task::spawn_blocking(move || remove_peer_contact_and_meta(&state_dir, &peer_id))
-                .await
-                .map_err(|_| VpnError::Internal("peer file cleanup task failed"))
-                .and_then(|res| res.map_err(VpnError::Io));
+        tokio::task::spawn_blocking(move || remove_peer_contact_and_meta(&state_dir, &peer_id))
+            .await
+            .map_err(|_| VpnError::Internal("peer file cleanup task failed"))
+            .and_then(|res| res.map_err(VpnError::Io))?;
 
-        if was_running && let Err(restart_err) = self.start_service_internal(true).await {
-            if let Ok(mut st) = self.state.write() {
-                st.push_event(
-                    "security",
-                    "err",
-                    "Mesh service restart failed",
-                    format!(
-                        "Failed to restart mesh service after removing peer {fqdn}: {restart_err}"
-                    ),
-                    &self.config.settings,
-                );
-            }
-            return Err(remove_res.err().unwrap_or(restart_err));
-        }
-
-        remove_res?;
         Ok(())
     }
 
@@ -1572,18 +1788,117 @@ impl VpnEngine {
         let redacted = redact_uri(uri, &self.config.settings);
         let peer_id = addr.node_id;
 
-        {
+        if peer_id == NodeId::ZERO {
+            return Err(VpnError::InvalidArgument("peer NodeId cannot be zero"));
+        }
+
+        let mut handle_opt = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.handle.clone()));
+
+        // Validate peer_id != local_node_id BEFORE mutating Router, AccessPolicy, or disk.
+        let local_node_id = handle_opt
+            .as_ref()
+            .map(MeshHandle::local_node_id)
+            .or_else(|| self.state.read().ok().map(|s| s.router.local().node_id))
+            .unwrap_or(NodeId::ZERO);
+        if local_node_id != NodeId::ZERO && peer_id == local_node_id {
+            return Err(VpnError::InvalidArgument("cannot pair with own NodeId"));
+        }
+
+        // If this peer was removed earlier in the SAME run, MeshService still retains its
+        // `durable_committed == true` slot in memory while `.contact` was deleted on disk.
+        // Without evicting that stale slot, `commit_peer_if_provisional` may skip re-saving
+        // `.contact` on disk. Validate that a private invite is present and recycle the service
+        // cleanly ONLY in that same-run re-pair case so `.contact` is durably persisted.
+        if let Some(ref handle) = handle_opt {
+            let contact_path = self
+                .config
+                .state_dir
+                .join("peers")
+                .join(format!("{peer_id}.contact"));
+            let has_stale_mesh_slot =
+                handle.peer_status(peer_id).await.is_some() && !contact_path.exists();
+            if has_stale_mesh_slot {
+                if addr.invite.is_none() {
+                    return Err(VpnError::InvalidArgument(
+                        "first pairing requires a private address",
+                    ));
+                }
+                self.restart_service_if_running_locked("re-pairing previously removed peer")
+                    .await?;
+                handle_opt = self
+                    .session
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.handle.clone()));
+            }
+        }
+
+        // Snapshot prior state for atomic rollback if `connect_address` fails, then unrevoke
+        // and pre-insert into Router + AccessPolicy BEFORE calling `connect_address`.
+        let (prev_entry, was_revoked, fqdn, assigned_v6) = {
             let mut st = self
                 .state
                 .write()
                 .map_err(|_| VpnError::Internal("state lock poisoned"))?;
-            let (fqdn, assigned_v6) = {
-                let entry = st
-                    .router
-                    .upsert_peer(peer_id, addr.name.as_deref(), Some(addr.clone()))
-                    .map_err(|_| VpnError::Busy)?;
-                (entry.fqdn(&self.config.settings), entry.overlay_ipv6)
+            let prev_entry = st.router.peer(&peer_id).cloned();
+            let was_revoked = st.unrevoke_peer(peer_id);
+            let upsert_res =
+                st.router
+                    .upsert_peer(peer_id, addr.name.as_deref(), Some(addr.clone()));
+            let (fqdn, assigned_v6) = match upsert_res {
+                Ok(entry) => (entry.fqdn(&self.config.settings), entry.overlay_ipv6),
+                Err(_) => {
+                    if was_revoked {
+                        st.revoke_peer(peer_id, &self.config.settings);
+                    }
+                    return Err(VpnError::Busy);
+                }
             };
+            if let Ok(mut policy) = self.access_policy.write() {
+                policy.sync_from_state(&st);
+            }
+            (prev_entry, was_revoked, fqdn, assigned_v6)
+        };
+
+        if let Some(handle) = handle_opt
+            && let Err(err) = handle.connect_address(addr).await
+        {
+            // Roll back Router and AccessPolicy cleanly without persisting anything.
+            if let Ok(mut st) = self.state.write() {
+                match prev_entry {
+                    None => {
+                        let _ = st.router.remove_peer(&peer_id.to_string());
+                    }
+                    Some(old) => {
+                        let current_name = st.router.peer(&peer_id).map(|p| p.name.clone());
+                        if let Some(p) = st.router.peer_mut(&peer_id) {
+                            p.saved_address = old.saved_address;
+                        }
+                        if current_name.as_deref() != Some(old.name.as_str()) {
+                            let _ = st.router.rename_peer(&peer_id.to_string(), &old.name);
+                        }
+                    }
+                }
+                if was_revoked {
+                    st.revoke_peer(peer_id, &self.config.settings);
+                }
+                if let Ok(mut policy) = self.access_policy.write() {
+                    policy.sync_from_state(&st);
+                }
+            }
+            return Err(match err {
+                ncmesh::MeshError::InvalidArgument(_) => {
+                    VpnError::InvalidArgument("mesh connect_address rejected URI")
+                }
+                _ => VpnError::Internal("mesh connect_address failed"),
+            });
+        }
+
+        if let Ok(mut st) = self.state.write() {
             st.last_uri_redacted = Some(redacted);
             st.push_event(
                 "security",
@@ -1594,18 +1909,6 @@ impl VpnEngine {
             );
         }
         self.persist_desktop_state_async().await;
-
-        let handle_opt = self
-            .session
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.handle.clone()));
-        if let Some(handle) = handle_opt {
-            handle
-                .connect_address(addr)
-                .await
-                .map_err(|_| VpnError::Internal("mesh connect_address failed"))?;
-        }
         Ok(peer_id)
     }
 
@@ -2038,11 +2341,25 @@ impl VpnEngine {
                 let relay_only = st.relay_only;
                 st.reconnecting = false;
                 let mut seen_ids = HashSet::with_capacity(statuses.len());
+                let mut newly_added = false;
                 for status in &statuses {
+                    if st.is_peer_revoked(&status.peer_id) {
+                        continue;
+                    }
+                    let was_known = st.router.peer(&status.peer_id).is_some();
+                    if !was_known && !st.inbound_pairing_allowed {
+                        continue;
+                    }
                     seen_ids.insert(status.peer_id);
                     if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
+                        if !was_known {
+                            newly_added = true;
+                        }
                         entry.apply_mesh_status(status, relay_only, &self.config.settings);
                     }
+                }
+                if newly_added && let Ok(mut policy) = self.access_policy.write() {
+                    policy.sync_from_state(&st);
                 }
                 for peer in st.router.peers_mut() {
                     if !seen_ids.contains(&peer.node_id) {
@@ -2148,6 +2465,7 @@ impl VpnEngine {
             relay_only: st.relay_only,
             cgnat_ipv4_enabled: st.cgnat_ipv4_enabled,
             split_dns_enabled: st.split_dns_enabled,
+            inbound_pairing_allowed: st.inbound_pairing_allowed,
             exit_server: st.router.exit_server(),
             exit_node_id,
             exit_node_name,
@@ -2298,6 +2616,7 @@ mod tests {
         let (rx_tx, mut rx_rx) = mpsc::channel::<(Vec<u8>, u8)>(16);
         let task = spawn_mesh_event_task(
             Arc::clone(&eng.state),
+            Arc::clone(&eng.access_policy),
             Arc::clone(&eng.counters),
             eng.config.settings.clone(),
             None,
@@ -2493,6 +2812,7 @@ mod tests {
         let (rx_tx, _rx_rx) = mpsc::channel::<(Vec<u8>, u8)>(8);
         let task = spawn_mesh_event_task_with_pong_sem(
             Arc::clone(&eng.state),
+            Arc::clone(&eng.access_policy),
             Arc::clone(&eng.counters),
             eng.config.settings.clone(),
             Some(handle),
@@ -2583,6 +2903,7 @@ mod tests {
         let (rx_tx, mut rx_rx) = mpsc::channel::<(Vec<u8>, u8)>(16);
         let task = spawn_mesh_event_task(
             Arc::clone(&eng.state),
+            Arc::clone(&eng.access_policy),
             Arc::clone(&eng.counters),
             eng.config.settings.clone(),
             None,

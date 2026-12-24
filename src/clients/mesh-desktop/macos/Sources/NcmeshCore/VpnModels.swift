@@ -735,6 +735,8 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     public let ephemeral: Bool
     public let running: Bool
     public let relayOnly: Bool
+    public let splitDnsEnabled: Bool
+    public let inboundPairingAllowed: Bool
     public let exitNodeId: String?
     public let exitNodeName: String?
     public let nodeId: String
@@ -754,6 +756,8 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         ephemeral: Bool = false,
         running: Bool = false,
         relayOnly: Bool = false,
+        splitDnsEnabled: Bool = true,
+        inboundPairingAllowed: Bool = true,
         exitNodeId: String? = nil,
         exitNodeName: String? = nil,
         nodeId: String,
@@ -772,6 +776,8 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         self.ephemeral = ephemeral
         self.running = running
         self.relayOnly = relayOnly
+        self.splitDnsEnabled = splitDnsEnabled
+        self.inboundPairingAllowed = inboundPairingAllowed
         self.exitNodeId = exitNodeId
         self.exitNodeName = exitNodeName
         self.nodeId = nodeId
@@ -786,7 +792,9 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, generation, ephemeral, running, relayOnly, exitNodeId, exitNodeName
+        case id, kind, generation, ephemeral, running, relayOnly
+        case splitDnsEnabled, inboundPairingAllowed
+        case exitNodeId, exitNodeName
         case nodeId, shortId, overlayIpv6, cgnatIpv4
         case peersOnline, peersTotal, rxMbps, txMbps, dnsBindingsCount
     }
@@ -799,6 +807,8 @@ public struct LocalIdentitySummary: Identifiable, Hashable, Equatable, Decodable
         ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral) ?? false
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         relayOnly = try c.decodeIfPresent(Bool.self, forKey: .relayOnly) ?? false
+        splitDnsEnabled = try c.decodeIfPresent(Bool.self, forKey: .splitDnsEnabled) ?? true
+        inboundPairingAllowed = try c.decodeIfPresent(Bool.self, forKey: .inboundPairingAllowed) ?? true
         let rawExitId = try c.decodeIfPresent(String.self, forKey: .exitNodeId)
         exitNodeId = (rawExitId?.isEmpty == false) ? rawExitId : nil
         let rawExitName = try c.decodeIfPresent(String.self, forKey: .exitNodeName)
@@ -1077,51 +1087,57 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
 
     public static func friendlyFfiErrorMessage(code: Int32, operation: String) -> String {
         switch (operation, code) {
-        case ("ncmesh_vpn_add_relay", -1):
+        case ("ncmesh_vpn_add_relay", -1), ("ncmesh_vpn_identity_add_relay", -1):
             return "Invalid relay address. Enter host or host:port (e.g. mesh.normacore.dev:443 for UDP or TCP)."
-        case ("ncmesh_vpn_add_relay", -4):
+        case ("ncmesh_vpn_add_relay", -4), ("ncmesh_vpn_identity_add_relay", -4):
             return "Relay list is full. Remove an existing relay before adding another."
-        case ("ncmesh_vpn_add_relay", -6):
+        case ("ncmesh_vpn_add_relay", -6), ("ncmesh_vpn_identity_add_relay", -6):
             return "Unable to apply relay configuration due to a network or socket error."
-        case ("ncmesh_vpn_remove_relay", -1):
+        case ("ncmesh_vpn_remove_relay", -1), ("ncmesh_vpn_identity_remove_relay", -1):
             return "Invalid relay address."
-        case ("ncmesh_vpn_remove_relay", -5):
+        case ("ncmesh_vpn_remove_relay", -5), ("ncmesh_vpn_identity_remove_relay", -5):
             return "Relay was not found in the active relay list."
-        case ("ncmesh_vpn_restore_default_relays", -6):
+        case ("ncmesh_vpn_restore_default_relays", -6), ("ncmesh_vpn_identity_restore_default_relays", -6):
             return "Unable to restore default relays due to a network or socket error."
-        case ("ncmesh_vpn_pair_uri", -1):
+        case ("ncmesh_vpn_pair_uri", -1), ("ncmesh_vpn_identity_pair_uri", -1):
             return "Invalid pairing URI. Paste a complete ncmesh:// link from your peer."
-        case ("ncmesh_vpn_pair_uri", -4):
+        case ("ncmesh_vpn_pair_uri", -4), ("ncmesh_vpn_identity_pair_uri", -4):
             return "Peer table is full. Remove an existing peer before pairing another."
-        case ("ncmesh_vpn_set_exit_node", -1):
+        case ("ncmesh_vpn_set_exit_node", -1), ("ncmesh_vpn_identity_set_exit_node", -1):
             return "This peer is not authorized as an exit node. Enable exit permission for the peer first."
-        case ("ncmesh_vpn_set_exit_node", -5):
+        case ("ncmesh_vpn_set_exit_node", -5), ("ncmesh_vpn_identity_set_exit_node", -5):
             return "Selected exit node peer could not be found."
-        case ("ncmesh_vpn_set_peer_exit_allowed", -5):
+        case ("ncmesh_vpn_set_peer_exit_allowed", -5), ("ncmesh_vpn_identity_set_peer_exit_allowed", -5):
             return "Peer could not be found."
-        case ("ncmesh_vpn_reprobe_peer", -5):
+        case ("ncmesh_vpn_set_inbound_pairing_allowed", -6), ("ncmesh_vpn_identity_set_inbound_pairing_allowed", -6):
+            return "Unable to save inbound pairing setting to disk."
+        case ("ncmesh_vpn_reprobe_peer", -5), ("ncmesh_vpn_identity_reprobe_peer", -5):
             return "Peer could not be found for path re-probing."
-        case ("ncmesh_vpn_rename_peer", -1):
+        case ("ncmesh_vpn_rename_peer", -1), ("ncmesh_vpn_identity_rename_peer", -1):
             return "Invalid peer name. Enter a short hostname label (letters, digits, hyphens, underscores)."
-        case ("ncmesh_vpn_rename_peer", -5):
+        case ("ncmesh_vpn_rename_peer", -5), ("ncmesh_vpn_identity_rename_peer", -5):
             return "Peer could not be found to rename."
-        case ("ncmesh_vpn_bind_dns_name", -1):
+        case ("ncmesh_vpn_bind_dns_name", -1), ("ncmesh_vpn_identity_bind_dns_name", -1):
             return "Invalid *.mesh DNS name or collision with an existing hostname."
-        case ("ncmesh_vpn_bind_dns_name", -4):
+        case ("ncmesh_vpn_bind_dns_name", -4), ("ncmesh_vpn_identity_bind_dns_name", -4):
             return "DNS binding limit reached. Remove an existing binding before adding another."
-        case ("ncmesh_vpn_bind_dns_name", -5):
+        case ("ncmesh_vpn_bind_dns_name", -5), ("ncmesh_vpn_identity_bind_dns_name", -5):
             return "Peer could not be found for DNS name binding."
-        case ("ncmesh_vpn_unbind_dns_name", -1):
+        case ("ncmesh_vpn_unbind_dns_name", -1), ("ncmesh_vpn_identity_unbind_dns_name", -1):
             return "Invalid *.mesh DNS name."
-        case ("ncmesh_vpn_unbind_dns_name", -5):
+        case ("ncmesh_vpn_unbind_dns_name", -5), ("ncmesh_vpn_identity_unbind_dns_name", -5):
             return "DNS name binding was not found."
-        case ("ncmesh_vpn_remove_peer", -5):
+        case ("ncmesh_vpn_disconnect_peer", -1), ("ncmesh_vpn_identity_disconnect_peer", -1):
+            return "Invalid peer identifier."
+        case ("ncmesh_vpn_disconnect_peer", -5), ("ncmesh_vpn_identity_disconnect_peer", -5):
+            return "Peer could not be found to disconnect."
+        case ("ncmesh_vpn_remove_peer", -5), ("ncmesh_vpn_identity_remove_peer", -5):
             return "Peer could not be found to unpair."
-        case ("ncmesh_vpn_ping_peer", -2):
+        case ("ncmesh_vpn_ping_peer", -2), ("ncmesh_vpn_identity_ping_peer", -2):
             return "Start the VPN engine before pinging a peer."
-        case ("ncmesh_vpn_ping_peer", -5):
+        case ("ncmesh_vpn_ping_peer", -5), ("ncmesh_vpn_identity_ping_peer", -5):
             return "Peer could not be found for diagnostic ping."
-        case ("ncmesh_vpn_start", -6):
+        case ("ncmesh_vpn_start", -6), ("ncmesh_vpn_identity_start", -6):
             return "Failed to start the VPN engine. Check that the local UDP port is available."
         case ("ncmesh_vpn_share_uri", -2), ("ncmesh_vpn_identity_share_uri", -2):
             return "Start the VPN engine before generating a shareable pairing URI."
@@ -1137,22 +1153,17 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
             return "Identity could not be found to start."
         case ("ncmesh_vpn_identity_stop", -5):
             return "Identity could not be found to stop."
-        case ("ncmesh_vpn_identity_add_relay", -1):
-            return "Invalid relay address. Enter host or host:port (e.g. mesh.normacore.dev:443 for UDP or TCP)."
-        case ("ncmesh_vpn_identity_add_relay", -4):
-            return "Relay list is full. Remove an existing relay before adding another."
-        case ("ncmesh_vpn_identity_pair_uri", -1):
-            return "Invalid pairing URI. Paste a complete ncmesh:// link from your peer."
-        case ("ncmesh_vpn_identity_bind_dns_name", -1):
-            return "Invalid *.mesh DNS name or collision with an existing hostname."
-        case ("ncmesh_vpn_identity_bind_dns_name", -4):
-            return "DNS binding limit reached. Remove an existing binding before adding another."
-        case ("ncmesh_vpn_identity_bind_dns_name", -5):
-            return "Peer could not be found for DNS name binding."
-        case ("ncmesh_vpn_identity_unbind_dns_name", -1):
-            return "Invalid *.mesh DNS name."
-        case ("ncmesh_vpn_identity_unbind_dns_name", -5):
-            return "DNS name binding was not found."
+        case ("ncmesh_vpn_identity_snapshot_json", -5),
+             ("ncmesh_vpn_identity_diagnostics_text", -5),
+             ("ncmesh_vpn_identity_share_uri", -5),
+             ("ncmesh_vpn_identity_set_relay_only", -5),
+             ("ncmesh_vpn_identity_set_split_dns", -5),
+             ("ncmesh_vpn_identity_set_cgnat_ipv4", -5),
+             ("ncmesh_vpn_identity_set_inbound_pairing_allowed", -5),
+             ("ncmesh_vpn_identity_restore_default_relays", -5),
+             ("ncmesh_vpn_identity_export_backup_json", -5),
+             ("ncmesh_vpn_identity_import_backup_json", -5):
+            return "The requested local identity could not be found."
         default:
             break
         }
@@ -1189,6 +1200,7 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_set_peer_exit_allowed": return "updating exit node permission"
         case "ncmesh_vpn_set_split_dns": return "updating split DNS"
         case "ncmesh_vpn_set_cgnat_ipv4": return "updating IPv4 CGNAT mapping"
+        case "ncmesh_vpn_set_inbound_pairing_allowed": return "updating inbound pairing policy"
         case "ncmesh_vpn_pair_uri": return "pairing with a peer"
         case "ncmesh_vpn_share_uri": return "generating a shareable URI"
         case "ncmesh_vpn_add_relay": return "adding a relay"
@@ -1198,14 +1210,18 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_rename_peer": return "renaming a peer"
         case "ncmesh_vpn_bind_dns_name": return "binding a *.mesh DNS name"
         case "ncmesh_vpn_unbind_dns_name": return "removing a *.mesh DNS name binding"
+        case "ncmesh_vpn_disconnect_peer": return "disconnecting a peer"
         case "ncmesh_vpn_remove_peer": return "removing a peer"
         case "ncmesh_vpn_ping_peer": return "pinging a peer"
         case "ncmesh_vpn_notify_wake": return "recovering after wake"
         case "ncmesh_vpn_snapshot_json": return "reading engine status"
         case "ncmesh_vpn_diagnostics_text": return "collecting diagnostics"
+        case "ncmesh_vpn_parse_uri_preview_json": return "parsing a pairing URI"
         case "ncmesh_vpn_inject_outbound_packet": return "sending a tunnel packet"
         case "ncmesh_vpn_set_inbound_callback", "ncmesh_vpn_set_inbound_callback(nil)":
             return "configuring tunnel packet delivery"
+        case "ncmesh_vpn_export_identity_backup_json": return "exporting an identity backup"
+        case "ncmesh_vpn_import_identity_backup_json": return "importing an identity backup"
         case "ncmesh_vpn_identities_json": return "listing local identities"
         case "ncmesh_vpn_identity_create": return "creating a local identity"
         case "ncmesh_vpn_identity_start": return "starting a local identity"
@@ -1223,10 +1239,12 @@ public enum VpnBridgeError: Error, LocalizedError, Sendable {
         case "ncmesh_vpn_identity_set_peer_exit_allowed": return "updating exit node permission"
         case "ncmesh_vpn_identity_set_split_dns": return "updating split DNS"
         case "ncmesh_vpn_identity_set_cgnat_ipv4": return "updating IPv4 CGNAT mapping"
+        case "ncmesh_vpn_identity_set_inbound_pairing_allowed": return "updating inbound pairing policy"
         case "ncmesh_vpn_identity_reprobe_peer": return "re-probing peer paths"
         case "ncmesh_vpn_identity_rename_peer": return "renaming a peer"
         case "ncmesh_vpn_identity_bind_dns_name": return "binding a *.mesh DNS name"
         case "ncmesh_vpn_identity_unbind_dns_name": return "removing a *.mesh DNS name binding"
+        case "ncmesh_vpn_identity_disconnect_peer": return "disconnecting a peer"
         case "ncmesh_vpn_identity_remove_peer": return "removing a peer"
         case "ncmesh_vpn_identity_ping_peer": return "pinging a peer"
         case "ncmesh_vpn_identity_export_backup_json": return "exporting an identity backup"
@@ -1246,6 +1264,7 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func setPeerExitAllowed(peerNodeIdHex: String, allowed: Bool) throws
     func setSplitDns(_ enabled: Bool) throws
     func setCgnatIpv4(_ enabled: Bool) throws
+    func setInboundPairingAllowed(_ allowed: Bool) throws
     func pairUri(_ uri: String) throws
     func shareUri(options: ShareUriOptions) throws -> String
     func addRelay(address: String, proto: RelayProtocol) throws
@@ -1255,6 +1274,7 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func renamePeer(peerNodeIdHex: String, newName: String) throws
     func bindDnsName(label: String, peerNodeIdHex: String) throws
     func unbindDnsName(label: String) throws
+    func disconnectPeer(peerNodeIdHex: String) throws
     func removePeer(peerNodeIdHex: String) throws
     func pingPeer(peerNodeIdHex: String) throws
     func notifyWake() throws
@@ -1281,10 +1301,12 @@ public protocol VpnEngineBackend: AnyObject, Sendable {
     func setPeerExitAllowed(identityId: String, peerNodeIdHex: String, allowed: Bool) throws
     func setSplitDns(identityId: String, enabled: Bool) throws
     func setCgnatIpv4(identityId: String, enabled: Bool) throws
+    func setInboundPairingAllowed(identityId: String, allowed: Bool) throws
     func reprobePeer(identityId: String, peerNodeIdHex: String) throws
     func renamePeer(identityId: String, peerNodeIdHex: String, newName: String) throws
     func bindDnsName(identityId: String, label: String, peerNodeIdHex: String) throws
     func unbindDnsName(identityId: String, label: String) throws
+    func disconnectPeer(identityId: String, peerNodeIdHex: String) throws
     func removePeer(identityId: String, peerNodeIdHex: String) throws
     func pingPeer(identityId: String, peerNodeIdHex: String) throws
     func exportIdentityBackupJson(identityId: String, passphrase: String) throws -> String
@@ -1374,6 +1396,14 @@ public extension VpnEngineBackend {
         try setCgnatIpv4(enabled)
     }
 
+    func setInboundPairingAllowed(_ allowed: Bool) throws {
+        throw VpnBridgeError.engineUnavailable("Inbound pairing lock is not supported by this backend.")
+    }
+
+    func setInboundPairingAllowed(identityId: String, allowed: Bool) throws {
+        try setInboundPairingAllowed(allowed)
+    }
+
     func reprobePeer(identityId: String, peerNodeIdHex: String) throws {
         try reprobePeer(peerNodeIdHex: peerNodeIdHex)
     }
@@ -1388,6 +1418,14 @@ public extension VpnEngineBackend {
 
     func unbindDnsName(identityId: String, label: String) throws {
         try unbindDnsName(label: label)
+    }
+
+    func disconnectPeer(peerNodeIdHex: String) throws {
+        throw VpnBridgeError.engineUnavailable("Disconnect peer is not supported by this backend.")
+    }
+
+    func disconnectPeer(identityId: String, peerNodeIdHex: String) throws {
+        try disconnectPeer(peerNodeIdHex: peerNodeIdHex)
     }
 
     func removePeer(identityId: String, peerNodeIdHex: String) throws {

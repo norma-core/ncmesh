@@ -161,7 +161,11 @@ struct IdentitiesView: View {
                 beginImportFilePicker()
             }
             .buttonStyle(SecondaryActionButtonStyle())
-            .disabled(store.engineMode == .preview || store.isIdentityBackupInFlight)
+            .disabled(
+                store.engineMode == .preview
+                    || store.isIdentityBackupInFlight
+                    || (store.engineMode == .systemExtension && store.extensionConnectionStatus != .connected)
+            )
             .help("Import an encrypted .ncmesh-id backup into an existing or new local identity slot")
 
             Button("+ New Identity") {

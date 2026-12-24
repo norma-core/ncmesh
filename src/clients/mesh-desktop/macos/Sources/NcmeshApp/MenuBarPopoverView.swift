@@ -176,7 +176,8 @@ struct MenuBarPopoverView: View {
                         label: "URI",
                         textToCopy: store.generatedShareUri,
                         isMonospaced: false,
-                        compact: true
+                        compact: true,
+                        concealed: true
                     )
                     .disabled(store.generatedShareUri.isEmpty)
                 }
@@ -283,7 +284,8 @@ struct MenuBarPopoverView: View {
                     label: "Copy MCP URL",
                     textToCopy: endpointUrl,
                     isMonospaced: false,
-                    compact: true
+                    compact: true,
+                    concealed: true
                 )
                 .help("Copy local MCP Streamable HTTP URL to give to an AI agent")
             } else {

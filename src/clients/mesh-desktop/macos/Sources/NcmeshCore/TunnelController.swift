@@ -433,6 +433,10 @@ public final class TunnelController {
         try await ipcClient.setCgnatIpv4(enabled, identityId: identityId)
     }
 
+    public func setInboundPairingAllowed(_ allowed: Bool, identityId: String? = nil) async throws {
+        try await ipcClient.setInboundPairingAllowed(allowed, identityId: identityId)
+    }
+
     public func pairUri(_ uri: String, identityId: String? = nil) async throws {
         try await ipcClient.pairUri(uri, identityId: identityId)
     }
@@ -463,6 +467,10 @@ public final class TunnelController {
 
     public func unbindDnsName(label: String, identityId: String? = nil) async throws {
         try await ipcClient.unbindDnsName(label: label, identityId: identityId)
+    }
+
+    public func disconnectPeer(peerId: String, identityId: String? = nil) async throws {
+        try await ipcClient.disconnectPeer(peerId: peerId, identityId: identityId)
     }
 
     public func removePeer(peerId: String, identityId: String? = nil) async throws {

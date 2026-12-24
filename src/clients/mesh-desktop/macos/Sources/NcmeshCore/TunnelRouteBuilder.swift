@@ -118,6 +118,48 @@ public struct TunnelRoutePlan: Equatable, Sendable {
 /// Pure helper that constructs macOS `utun` IPv6, IPv4, split-DNS, and dynamic underlay loop-guard
 /// `excludedRoutes` for both mesh-only and full-tunnel exit-node modes.
 public enum TunnelRouteBuilder {
+    // MARK: - Multi-Identity Hub Policy Resolution
+
+    /// Resolves the effective hub exit node ID for `NEPacketTunnelNetworkSettings` (`0.0.0.0/0` + `::/0`)
+    /// from running identities' exit map:
+    /// - `"default"` wins unbound default routes when running with an active exit node.
+    /// - A single running non-default identity with an active exit node owns `0/0`.
+    /// - Zero exits OR `>= 2` non-default running identities with exit nodes (`.ambiguous`) returns `nil`
+    ///   so `0/0` is omitted instead of blackholing unbound macOS traffic.
+    public static func resolveHubExitNodeId(exitNodeByIdentity: [String: String]) -> String? {
+        if let trackedDefault = exitNodeByIdentity["default"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trackedDefault.isEmpty {
+            return trackedDefault
+        }
+        let nonDefaultExits = exitNodeByIdentity.compactMap { (key, value) -> String? in
+            guard key != "default" else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard nonDefaultExits.count == 1 else {
+            return nil
+        }
+        return nonDefaultExits[0]
+    }
+
+    /// Resolves effective hub exit node and split-DNS state across all identities, strictly filtering
+    /// to `running == true` so stopped identities never install `0/0` or `NEDNSSettings`.
+    public static func resolveHubRoutingPolicy(
+        identities: [LocalIdentitySummary]
+    ) -> (exitNodeId: String?, splitDnsEnabled: Bool, exitNodeByIdentity: [String: String], splitDnsByIdentity: [String: Bool]) {
+        var exits: [String: String] = [:]
+        var splitDns: [String: Bool] = [:]
+        for item in identities where item.running {
+            splitDns[item.id] = item.splitDnsEnabled
+            if let exit = item.exitNodeId?.trimmingCharacters(in: .whitespacesAndNewlines), !exit.isEmpty {
+                exits[item.id] = exit
+            }
+        }
+        let resolvedExit = resolveHubExitNodeId(exitNodeByIdentity: exits)
+        let resolvedSplitDns = splitDns.values.contains(true)
+        return (resolvedExit, resolvedSplitDns, exits, splitDns)
+    }
+
     // MARK: - Pure CIDR Parsing Helpers
 
     /// Parses an IPv6 CIDR string (e.g. `"fd00::/16"`, `"fd6e::/16"`) into a canonical `IPv6RouteSpec`.

@@ -12,7 +12,7 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::diag_ping::{DiagFrame, decode_frame, encode_pong};
-use crate::engine::{EngineState, InboundCallback};
+use crate::engine::{AccessPolicy, EngineState, InboundCallback};
 use crate::packet::{
     AntiSpoofVerdict, IpVersion, parse_ip_packet, translate_ipv4_packet, translate_ipv6_packet,
     validate_inbound_destination, validate_inbound_source,
@@ -214,6 +214,7 @@ pub(crate) fn spawn_tx_task(
 
 pub(crate) fn spawn_mesh_event_task(
     state: Arc<RwLock<EngineState>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     counters: Arc<HotCounters>,
     settings: VpnSettings,
     handle: Option<MeshHandle>,
@@ -225,6 +226,7 @@ pub(crate) fn spawn_mesh_event_task(
     ));
     spawn_mesh_event_task_with_pong_sem(
         state,
+        access_policy,
         counters,
         settings,
         handle,
@@ -234,8 +236,10 @@ pub(crate) fn spawn_mesh_event_task(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_mesh_event_task_with_pong_sem(
     state: Arc<RwLock<EngineState>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     counters: Arc<HotCounters>,
     settings: VpnSettings,
     handle: Option<MeshHandle>,
@@ -262,17 +266,49 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                                 nonce,
                                 timestamp_ms,
                             } => {
-                                if let Ok(mut st) = state.write() {
-                                    if st.router.peer(&peer_id).is_none() {
-                                        let _ = st.router.upsert_peer(peer_id, None, None);
-                                    }
-                                    if let Some(p_mut) = st.router.peer_mut(&peer_id) {
-                                        p_mut.last_rx_at = Some(now);
-                                        if let Some((seq, num)) = record_order {
-                                            p_mut.last_record_seq = Some(seq);
-                                            p_mut.last_record_num = Some(num);
+                                let allowed = if let Ok(mut st) = state.write() {
+                                    if st.is_peer_revoked(&peer_id) {
+                                        false
+                                    } else {
+                                        let was_known = st.router.peer(&peer_id).is_some();
+                                        if !was_known {
+                                            if !st.inbound_pairing_allowed {
+                                                false
+                                            } else {
+                                                let inserted = st
+                                                    .router
+                                                    .upsert_peer(peer_id, None, None)
+                                                    .is_ok();
+                                                if inserted
+                                                    && let Ok(mut policy) = access_policy.write()
+                                                {
+                                                    policy.paired_peers.insert(peer_id);
+                                                }
+                                                if let Some(p_mut) = st.router.peer_mut(&peer_id) {
+                                                    p_mut.last_rx_at = Some(now);
+                                                    if let Some((seq, num)) = record_order {
+                                                        p_mut.last_record_seq = Some(seq);
+                                                        p_mut.last_record_num = Some(num);
+                                                    }
+                                                }
+                                                inserted
+                                            }
+                                        } else {
+                                            if let Some(p_mut) = st.router.peer_mut(&peer_id) {
+                                                p_mut.last_rx_at = Some(now);
+                                                if let Some((seq, num)) = record_order {
+                                                    p_mut.last_record_seq = Some(seq);
+                                                    p_mut.last_record_num = Some(num);
+                                                }
+                                            }
+                                            true
                                         }
                                     }
+                                } else {
+                                    false
+                                };
+                                if !allowed {
+                                    continue;
                                 }
                                 if let Some(ref h) = handle {
                                     match Arc::clone(&pong_sem).try_acquire_owned() {
@@ -298,6 +334,7 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                             }
                             DiagFrame::Pong { nonce, .. } => {
                                 if let Ok(mut st) = state.write()
+                                    && !st.is_peer_revoked(&peer_id)
                                     && let Some(p_mut) = st.router.peer_mut(&peer_id)
                                 {
                                     p_mut.last_rx_at = Some(now);
@@ -349,8 +386,18 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                         let Ok(mut st) = state.write() else {
                             continue;
                         };
+                        if st.is_peer_revoked(&peer_id) {
+                            continue;
+                        }
                         if st.router.peer(&peer_id).is_none() {
-                            let _ = st.router.upsert_peer(peer_id, None, None);
+                            if !st.inbound_pairing_allowed {
+                                continue;
+                            }
+                            if st.router.upsert_peer(peer_id, None, None).is_ok()
+                                && let Ok(mut policy) = access_policy.write()
+                            {
+                                policy.paired_peers.insert(peer_id);
+                            }
                         }
                         if let Some(p_mut) = st.router.peer_mut(&peer_id) {
                             p_mut.rx_messages = p_mut.rx_messages.saturating_add(1);
@@ -529,8 +576,18 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                 }
                 MeshEvent::PeerConnected { peer_id, transport } => {
                     if let Ok(mut st) = state.write() {
+                        if st.is_peer_revoked(&peer_id) {
+                            continue;
+                        }
+                        let was_known = st.router.peer(&peer_id).is_some();
+                        if !was_known && !st.inbound_pairing_allowed {
+                            continue;
+                        }
                         let relay_only = st.relay_only;
                         if let Ok(entry) = st.router.upsert_peer(peer_id, None, None) {
+                            if !was_known && let Ok(mut policy) = access_policy.write() {
+                                policy.paired_peers.insert(peer_id);
+                            }
                             entry.connected = true;
                             entry.reconnecting = false;
                             entry.relay_only = relay_only;
@@ -552,21 +609,31 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
                     }
                 }
                 MeshEvent::PeerMigrated { peer_id, transport } => {
-                    if let Ok(mut st) = state.write()
-                        && let Ok(entry) = st.router.upsert_peer(peer_id, None, None)
-                    {
-                        let prev_transport = entry.transport.clone();
-                        entry.connected = true;
-                        entry.reconnecting = false;
-                        entry.transport = Some(transport.clone());
-                        if entry.connected_since.is_none() {
-                            entry.connected_since = Some(Instant::now());
+                    if let Ok(mut st) = state.write() {
+                        if st.is_peer_revoked(&peer_id) {
+                            continue;
                         }
-                        entry.migrations_total = entry.migrations_total.saturating_add(1);
-                        let fqdn = entry.fqdn(&settings);
-                        let (tone, title, detail) =
-                            describe_migration(&fqdn, prev_transport.as_ref(), &transport);
-                        st.push_event("route", tone, title, detail, &settings);
+                        let was_known = st.router.peer(&peer_id).is_some();
+                        if !was_known && !st.inbound_pairing_allowed {
+                            continue;
+                        }
+                        if let Ok(entry) = st.router.upsert_peer(peer_id, None, None) {
+                            if !was_known && let Ok(mut policy) = access_policy.write() {
+                                policy.paired_peers.insert(peer_id);
+                            }
+                            let prev_transport = entry.transport.clone();
+                            entry.connected = true;
+                            entry.reconnecting = false;
+                            entry.transport = Some(transport.clone());
+                            if entry.connected_since.is_none() {
+                                entry.connected_since = Some(Instant::now());
+                            }
+                            entry.migrations_total = entry.migrations_total.saturating_add(1);
+                            let fqdn = entry.fqdn(&settings);
+                            let (tone, title, detail) =
+                                describe_migration(&fqdn, prev_transport.as_ref(), &transport);
+                            st.push_event("route", tone, title, detail, &settings);
+                        }
                     }
                 }
                 MeshEvent::PeerClosed { peer_id, reason } => {
@@ -596,6 +663,7 @@ pub(crate) fn spawn_mesh_event_task_with_pong_sem(
 
 pub(crate) fn spawn_peer_event_task(
     state: Arc<RwLock<EngineState>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     settings: VpnSettings,
     handle: MeshHandle,
     mut peer_events: mpsc::Receiver<PeerEvent>,
@@ -605,8 +673,18 @@ pub(crate) fn spawn_peer_event_task(
             match ev {
                 PeerEvent::Active(status) => {
                     if let Ok(mut st) = state.write() {
+                        if st.is_peer_revoked(&status.peer_id) {
+                            continue;
+                        }
+                        let was_known = st.router.peer(&status.peer_id).is_some();
+                        if !was_known && !st.inbound_pairing_allowed {
+                            continue;
+                        }
                         let relay_only = st.relay_only;
                         if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
+                            if !was_known && let Ok(mut policy) = access_policy.write() {
+                                policy.paired_peers.insert(status.peer_id);
+                            }
                             let was_connected = entry.connected;
                             let prev_transport = entry.transport.clone();
                             let prev_trace = entry.relay_trace;
@@ -715,10 +793,24 @@ pub(crate) fn spawn_peer_event_task(
         let statuses = handle.all_statuses().await;
         if let Ok(mut st) = state.write() {
             let relay_only = st.relay_only;
+            let mut newly_added = false;
             for status in &statuses {
+                if st.is_peer_revoked(&status.peer_id) {
+                    continue;
+                }
+                let was_known = st.router.peer(&status.peer_id).is_some();
+                if !was_known && !st.inbound_pairing_allowed {
+                    continue;
+                }
                 if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
+                    if !was_known {
+                        newly_added = true;
+                    }
                     entry.apply_mesh_status(status, relay_only, &settings);
                 }
+            }
+            if newly_added && let Ok(mut policy) = access_policy.write() {
+                policy.sync_from_state(&st);
             }
         }
     })
@@ -726,6 +818,7 @@ pub(crate) fn spawn_peer_event_task(
 
 pub(crate) fn spawn_status_poll_task(
     state: Arc<RwLock<EngineState>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     settings: VpnSettings,
     handle: MeshHandle,
 ) -> JoinHandle<()> {
@@ -745,12 +838,26 @@ pub(crate) fn spawn_status_poll_task(
             if let Ok(mut st) = state.write() {
                 let relay_only = st.relay_only;
                 let mut rekey_notices: Vec<(String, u64)> = Vec::new();
+                let mut newly_added = false;
                 for status in &statuses {
-                    if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None)
-                        && entry.apply_mesh_status(status, relay_only, &settings)
-                    {
-                        rekey_notices.push((entry.fqdn(&settings), status.floor));
+                    if st.is_peer_revoked(&status.peer_id) {
+                        continue;
                     }
+                    let was_known = st.router.peer(&status.peer_id).is_some();
+                    if !was_known && !st.inbound_pairing_allowed {
+                        continue;
+                    }
+                    if let Ok(entry) = st.router.upsert_peer(status.peer_id, None, None) {
+                        if !was_known {
+                            newly_added = true;
+                        }
+                        if entry.apply_mesh_status(status, relay_only, &settings) {
+                            rekey_notices.push((entry.fqdn(&settings), status.floor));
+                        }
+                    }
+                }
+                if newly_added && let Ok(mut policy) = access_policy.write() {
+                    policy.sync_from_state(&st);
                 }
                 for (fqdn, floor) in rekey_notices {
                     st.push_event(

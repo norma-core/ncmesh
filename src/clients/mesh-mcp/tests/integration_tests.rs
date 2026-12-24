@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ncmesh_mcp::allowlist::ExposeAllowlist;
+use ncmesh_mcp::bridge::{resolve_bridge_endpoint, serve_bridge};
+use ncmesh_mcp::http::HttpServer;
 use ncmesh_mcp::mcp::{McpBackend, serve_stdio};
 use ncmesh_mcp::pool::{IdentityPool, PoolConfig};
 use ncmesh_mcp::settings::McpSettings;
@@ -745,4 +747,377 @@ async fn single_master_key_registry_persistence_wrapped_import_and_dns_reload() 
     assert_eq!(started_copy["identity"]["running"], true);
 
     pool2.shutdown_all().await;
+}
+
+async fn share_direct_permanent_uri(pool: &IdentityPool, identity: &str) -> String {
+    let status = pool.identity_status(identity).await.unwrap();
+    let listen_addr: SocketAddr = status["listen_addr"]
+        .as_str()
+        .expect("identity must be running with listen_addr")
+        .parse()
+        .unwrap();
+    let raw = pool.mesh_share_uri(identity, false, true).await.unwrap()["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ncmesh::MeshAddress::parse(&raw)
+        .unwrap()
+        .with_direct_addrs([listen_addr])
+        .to_uri()
+}
+
+async fn wait_peer_connected_in_status(
+    pool: &IdentityPool,
+    identity: &str,
+    peer_name: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(st) = pool.identity_status(identity).await
+            && let Some(peers) = st["peers"].as_array()
+            && peers
+                .iter()
+                .any(|p| p["name"] == peer_name && p["connected"] == true)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn unpair_tears_down_forward_tunnel_and_session_blocks_reconnect_and_allows_repair() {
+    // Spawn local loopback TCP echo server.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let pool = make_pool(&dir, &[echo_addr.to_string()]);
+    pool.identity_create("alice", false, true, false, Some(false))
+        .await
+        .unwrap();
+    pool.identity_create("bob", false, true, false, Some(false))
+        .await
+        .unwrap();
+    let paired = pool.mesh_pair_local("alice", "bob", true).await.unwrap();
+    assert_eq!(paired["connected"], true);
+
+    // Expose echo on bob and open a forward_tcp tunnel on alice -> bob.
+    pool.tunnel_expose_tcp("bob", 7100, &echo_addr.to_string())
+        .await
+        .unwrap();
+    let fwd = pool
+        .tunnel_forward_tcp("alice", "bob", 7100, None)
+        .await
+        .unwrap();
+    let fwd_bind = fwd["tunnel"]["local_bind"].as_str().unwrap().to_string();
+
+    // Open a live TCP connection through the forward tunnel and verify echo works.
+    let mut live_tcp = tokio::net::TcpStream::connect(&fwd_bind).await.unwrap();
+    let probe = b"revocation-live-stream-check";
+    live_tcp.write_all(probe).await.unwrap();
+    let mut reply = vec![0u8; probe.len()];
+    tokio::time::timeout(Duration::from_secs(5), live_tcp.read_exact(&mut reply))
+        .await
+        .expect("initial echo timed out")
+        .expect("initial echo read failed");
+    assert_eq!(&reply, probe);
+
+    // Capture alice's direct loopback permanent URI before unpair so bob can actively try to reconnect.
+    let alice_uri = share_direct_permanent_uri(&pool, "alice").await;
+
+    // Unpair bob from alice: must close forward tunnel, disconnect session/streams, and revoke bob.
+    let unpair_res = pool.mesh_unpair("alice", "bob").await.unwrap();
+    assert_eq!(unpair_res["ok"], true);
+    assert_eq!(unpair_res["closed_tunnels"], 1);
+
+    // Forward tunnel listener must be closed and removed from alice's tunnel list.
+    let alice_tunnels = pool.tunnel_list(Some("alice")).await.unwrap();
+    assert!(alice_tunnels["tunnels"].as_array().unwrap().is_empty());
+    assert!(
+        tokio::net::TcpStream::connect(&fwd_bind).await.is_err(),
+        "forward_tcp listener should be closed after mesh_unpair"
+    );
+
+    // The already-open TCP stream must terminate promptly due to mux.disconnect_peer.
+    let mut eof_buf = [0u8; 16];
+    let stream_closed = tokio::time::timeout(Duration::from_secs(3), live_tcp.read(&mut eof_buf))
+        .await
+        .expect("active proxied stream did not close after mesh_unpair");
+    assert!(
+        matches!(stream_closed, Ok(0) | Err(_)),
+        "expected EOF or error on torn-down stream, got {stream_closed:?}"
+    );
+    drop(live_tcp);
+
+    // Revoked peer bob attempts to reconnect via URI and send a message -> MUST be blocked!
+    let _ = pool.mesh_pair_uri("bob", &alice_uri).await;
+    let _ = pool
+        .mesh_send_message("bob", "alice", "blocked-after-revocation")
+        .await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    let alice_status = pool.identity_status("alice").await.unwrap();
+    assert!(
+        alice_status["peers"].as_array().unwrap().is_empty(),
+        "revoked peer must never be re-inserted into alice's router"
+    );
+    assert_eq!(alice_status["revoked_peer_count"], 1);
+    let alice_inbox = pool
+        .mesh_read_messages("alice", Some(10), false)
+        .await
+        .unwrap();
+    assert!(
+        alice_inbox["messages"].as_array().unwrap().is_empty(),
+        "revoked peer must never deliver messages to alice"
+    );
+
+    // Explicit re-pair via mesh_pair_local clears revocation and restores connectivity.
+    let repaired_local = pool.mesh_pair_local("alice", "bob", true).await.unwrap();
+    assert_eq!(repaired_local["connected"], true);
+    let alice_status_after = pool.identity_status("alice").await.unwrap();
+    assert_eq!(alice_status_after["revoked_peer_count"], 0);
+    let ping_after_local = pool.mesh_ping("alice", "bob").await.unwrap();
+    assert_eq!(ping_after_local["ok"], true);
+
+    // Unpair again, then explicitly re-pair via mesh_pair_uri (removing bob from revoked_peers).
+    pool.mesh_unpair("alice", "bob").await.unwrap();
+    assert_eq!(
+        pool.identity_status("alice").await.unwrap()["revoked_peer_count"],
+        1
+    );
+    let bob_uri = share_direct_permanent_uri(&pool, "bob").await;
+    let repaired_uri = pool.mesh_pair_uri("alice", &bob_uri).await.unwrap();
+    assert_eq!(repaired_uri["ok"], true);
+    assert_eq!(
+        pool.identity_status("alice").await.unwrap()["revoked_peer_count"],
+        0
+    );
+
+    // Wait for PQ handshake to re-establish via URI and verify ping succeeds.
+    assert!(
+        wait_peer_connected_in_status(&pool, "alice", "bob", Duration::from_secs(5)).await,
+        "explicit re-pair via mesh_pair_uri should reconnect"
+    );
+    assert_eq!(pool.mesh_ping("alice", "bob").await.unwrap()["ok"], true);
+
+    pool.shutdown_all().await;
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn inbound_pairing_lock_blocks_unknown_peers_permits_paired_and_persists() {
+    let dir = TempDir::new().unwrap();
+    let pool = make_pool(&dir, &[]);
+    pool.identity_create("alice", false, true, false, Some(false))
+        .await
+        .unwrap();
+    pool.identity_create("bob", false, true, false, Some(false))
+        .await
+        .unwrap();
+    pool.identity_create("charlie", false, true, false, Some(false))
+        .await
+        .unwrap();
+
+    // Pair alice & bob first.
+    let paired = pool.mesh_pair_local("alice", "bob", true).await.unwrap();
+    assert_eq!(paired["connected"], true);
+    assert_eq!(pool.mesh_ping("alice", "bob").await.unwrap()["ok"], true);
+
+    // Enable Lock Pairing (inbound_pairing_allowed = false) via MCP tool dispatch.
+    let locked = pool
+        .call_tool(
+            "mesh_set_inbound_pairing_allowed",
+            json!({ "identity": "alice", "allowed": false }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked["inbound_pairing_allowed"], false);
+    assert_eq!(
+        pool.identity_status("alice").await.unwrap()["inbound_pairing_allowed"],
+        false
+    );
+
+    // Unknown peer charlie attempts inbound pairing via alice's direct loopback URI -> MUST be blocked.
+    let alice_uri = share_direct_permanent_uri(&pool, "alice").await;
+    let _ = pool.mesh_pair_uri("charlie", &alice_uri).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let alice_status = pool.identity_status("alice").await.unwrap();
+    let alice_peers = alice_status["peers"].as_array().unwrap();
+    assert_eq!(
+        alice_peers.len(),
+        1,
+        "unknown peer charlie must be blocked when inbound_pairing_allowed is false"
+    );
+    assert_eq!(alice_peers[0]["name"], "bob");
+
+    let charlie_status = pool.identity_status("charlie").await.unwrap();
+    assert!(
+        charlie_status["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["connected"] == false),
+        "charlie must not achieve an active session with locked alice"
+    );
+
+    // Kick paired peer bob via mesh_disconnect_peer (without revoking) -> bob remains paired
+    // and can reconnect even while alice has inbound_pairing_allowed = false.
+    let kicked = pool
+        .call_tool(
+            "mesh_disconnect_peer",
+            json!({ "identity": "alice", "peer": "bob" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kicked["ok"], true);
+    assert_eq!(
+        pool.identity_status("alice").await.unwrap()["revoked_peer_count"],
+        0
+    );
+
+    // Bob reconnects to locked alice (allowed because bob is already in paired_peers).
+    pool.mesh_pair_uri("bob", &alice_uri).await.unwrap();
+    assert!(
+        wait_peer_connected_in_status(&pool, "bob", "alice", Duration::from_secs(5)).await,
+        "paired peer bob must remain permitted when inbound_pairing_allowed is false"
+    );
+    assert_eq!(pool.mesh_ping("bob", "alice").await.unwrap()["ok"], true);
+
+    // Explicit local pairing by alice with charlie while locked must still succeed
+    // because mesh_pair_local pre-inserts peer_id into paired_peers before connect_address.
+    let explicit_pair = pool
+        .mesh_pair_local("alice", "charlie", true)
+        .await
+        .unwrap();
+    assert_eq!(explicit_pair["connected"], true);
+    assert_eq!(
+        pool.mesh_ping("alice", "charlie").await.unwrap()["ok"],
+        true
+    );
+
+    // Verify AccessPolicy persists across pool reload.
+    pool.shutdown_all().await;
+    drop(pool);
+    let pool2 = make_pool(&dir, &[]);
+    assert_eq!(
+        pool2.identity_status("alice").await.unwrap()["inbound_pairing_allowed"],
+        false
+    );
+    pool2.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn bridge_stdio_to_http_server_end_to_end_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let pool = make_pool(&dir, &[]);
+    let settings = test_settings();
+
+    let server = HttpServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        settings.clone(),
+    )
+    .await
+    .unwrap();
+    let endpoint_url = server.endpoint_url();
+
+    // Write local-mcp.json endpoint file and resolve via resolve_bridge_endpoint.
+    let endpoint_file = dir.path().join("local-mcp.json");
+    std::fs::write(
+        &endpoint_file,
+        serde_json::to_string(&json!({ "url": endpoint_url })).unwrap(),
+    )
+    .unwrap();
+    let endpoint = resolve_bridge_endpoint(None, Some(&endpoint_file)).unwrap();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let backend: Arc<dyn McpBackend> = Arc::clone(&pool) as Arc<dyn McpBackend>;
+    let server_task = tokio::spawn(async move {
+        server
+            .run(backend, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let script = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"identity_create","arguments":{"name":"bridged-agent","auto_start":false}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"identity_list","arguments":{}}}"#,
+        "\n"
+    );
+
+    let mut out = Vec::new();
+    serve_bridge(
+        tokio::io::BufReader::new(script.as_bytes()),
+        &mut out,
+        &endpoint,
+        &settings,
+    )
+    .await
+    .unwrap();
+
+    let text = String::from_utf8(out).unwrap();
+    let responses: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    // 4 requests + 1 silent 202 notification -> exactly 4 JSON-RPC response lines.
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(responses[0]["result"]["serverInfo"]["name"], "ncmesh-mcp");
+
+    assert_eq!(responses[1]["id"], 2);
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|t| t["name"] == "mesh_disconnect_peer"),
+        "tools/list must include mesh_disconnect_peer"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "mesh_set_inbound_pairing_allowed"),
+        "tools/list must include mesh_set_inbound_pairing_allowed"
+    );
+
+    assert_eq!(responses[2]["id"], 3);
+    assert_eq!(responses[2]["result"]["isError"], false);
+
+    assert_eq!(responses[3]["id"], 4);
+    assert_eq!(responses[3]["result"]["isError"], false);
+    let list_text = responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(list_text.contains("bridged-agent"));
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+    pool.shutdown_all().await;
 }

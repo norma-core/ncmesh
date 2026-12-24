@@ -403,12 +403,30 @@ impl TunnelManager {
         let Some(entry) = self.tunnels.remove(tunnel_id) else {
             return Err(format!("tunnel '{tunnel_id}' not found"));
         };
-        let _ = entry.cancel_tx.send(true);
         let timeout = settings.tunnels().stream_shutdown_timeout();
-        if tokio::time::timeout(timeout, entry.task).await.is_err() {
-            warn!("tunnel '{tunnel_id}' did not finish within shutdown timeout");
-        }
+        stop_tunnel_entry(entry, timeout).await;
         Ok(())
+    }
+
+    /// Closes all `ForwardTcp` tunnels targeting `peer_id` and returns how many were closed.
+    pub async fn close_for_peer(&mut self, peer_id: NodeId, settings: &McpSettings) -> usize {
+        let matching_ids: Vec<String> = self
+            .tunnels
+            .iter()
+            .filter_map(|(id, entry)| match &entry.spec {
+                TunnelSpec::ForwardTcp { peer_id: pid, .. } if *pid == peer_id => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let timeout = settings.tunnels().stream_shutdown_timeout();
+        let mut closed = 0usize;
+        for id in matching_ids {
+            if let Some(entry) = self.tunnels.remove(&id) {
+                stop_tunnel_entry(entry, timeout).await;
+                closed = closed.saturating_add(1);
+            }
+        }
+        closed
     }
 
     /// Closes all active tunnels on this identity cleanly.
@@ -416,8 +434,21 @@ impl TunnelManager {
         let drained: Vec<ActiveTunnel> = std::mem::take(&mut self.tunnels).into_values().collect();
         let timeout = settings.tunnels().stream_shutdown_timeout();
         for entry in drained {
-            let _ = entry.cancel_tx.send(true);
-            let _ = tokio::time::timeout(timeout, entry.task).await;
+            stop_tunnel_entry(entry, timeout).await;
         }
+    }
+}
+
+async fn stop_tunnel_entry(mut entry: ActiveTunnel, timeout: std::time::Duration) {
+    let _ = entry.cancel_tx.send(true);
+    if tokio::time::timeout(timeout, &mut entry.task)
+        .await
+        .is_err()
+    {
+        warn!(
+            "tunnel '{}' did not finish within shutdown timeout; aborting task",
+            entry.id
+        );
+        entry.task.abort();
     }
 }

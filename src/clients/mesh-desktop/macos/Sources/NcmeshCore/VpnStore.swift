@@ -79,6 +79,8 @@ public final class VpnStore {
     private let biometricAuthorizer: any BiometricAuthorizing
     private let hostAppVersionsProvider: @Sendable () -> (shortVersion: String?, bundleVersion: String?)
     private var detectedTunnelInfo: TunnelRuntimeInfo? = nil
+    private let persistLocalMcpPreference: Bool
+    private static let localMcpEnabledDefaultsKey = "net.normacore.ncmesh.localMcpEnabled"
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -111,6 +113,8 @@ public final class VpnStore {
     public var exitNodeId: String? = nil
     public var splitDnsEnabled: Bool = true
     public var ipv4CgnatEnabled: Bool = true
+    public var inboundPairingAllowed: Bool = true
+    public var revokedPeersCount: UInt64 = 0
 
     public var selectedPeerId: String? = nil {
         didSet {
@@ -213,6 +217,11 @@ public final class VpnStore {
         self.tunnelController = tunnelController ?? TunnelController(settings: settings)
         self.shouldAutoDetectSystemExtension = autoDetectSystemExtension
             ?? (initialMode == .liveLocal && backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
+        self.persistLocalMcpPreference = (
+            autoStartLocalMcp == nil
+            && backendFactory == nil
+            && settings.bundle.stateDirectoryOverridePath == nil
+        )
         self.engineMode = initialMode
         self.dnsRefreshSecondsRemaining = settings.telemetry.dnsRefreshIntervalSeconds
 
@@ -273,8 +282,18 @@ public final class VpnStore {
             startHeartbeat()
         }
 
-        let shouldStartMcp = autoStartLocalMcp
-            ?? (settings.localMcp.enabledByDefault && backendFactory == nil && settings.bundle.stateDirectoryOverridePath == nil)
+        let shouldStartMcp: Bool
+        if let explicit = autoStartLocalMcp {
+            shouldStartMcp = explicit
+        } else if persistLocalMcpPreference {
+            if UserDefaults.standard.object(forKey: Self.localMcpEnabledDefaultsKey) != nil {
+                shouldStartMcp = UserDefaults.standard.bool(forKey: Self.localMcpEnabledDefaultsKey)
+            } else {
+                shouldStartMcp = settings.localMcp.enabledByDefault
+            }
+        } else {
+            shouldStartMcp = false
+        }
         if shouldStartMcp {
             setLocalMcpEnabled(true)
         }
@@ -1021,6 +1040,8 @@ public final class VpnStore {
         selectedPeerId = nil
         selectedHopIndex = nil
         exitNodeId = nil
+        inboundPairingAllowed = true
+        revokedPeersCount = 0
         peerSearchQuery = ""
         newRelayAddress = ""
         eventFilter = .all
@@ -1417,6 +1438,64 @@ public final class VpnStore {
                 rollback: { [weak self] in self?.ipv4CgnatEnabled = previous }
             ) { controller in
                 try await controller.setCgnatIpv4(enabled, identityId: targetIdentity)
+            }
+        }
+    }
+
+    public func setInboundPairingAllowed(_ allowed: Bool) {
+        let previous = inboundPairingAllowed
+        inboundPairingAllowed = allowed
+        switch engineMode {
+        case .preview:
+            if let idx = identities.firstIndex(where: { $0.id == focusedIdentityId }) {
+                let cur = identities[idx]
+                identities[idx] = LocalIdentitySummary(
+                    id: cur.id,
+                    kind: cur.kind,
+                    generation: cur.generation,
+                    ephemeral: cur.ephemeral,
+                    running: cur.running,
+                    relayOnly: cur.relayOnly,
+                    splitDnsEnabled: cur.splitDnsEnabled,
+                    inboundPairingAllowed: allowed,
+                    exitNodeId: cur.exitNodeId,
+                    exitNodeName: cur.exitNodeName,
+                    nodeId: cur.nodeId,
+                    shortId: cur.shortId,
+                    overlayIpv6: cur.overlayIpv6,
+                    cgnatIpv4: cur.cgnatIpv4,
+                    peersOnline: cur.peersOnline,
+                    peersTotal: cur.peersTotal,
+                    rxMbps: cur.rxMbps,
+                    txMbps: cur.txMbps,
+                    dnsBindingsCount: cur.dnsBindingsCount
+                )
+            }
+            logEvent(
+                kind: .security,
+                title: allowed ? "Inbound pairing unlocked" : "Pairing locked (paired only)",
+                detail: allowed
+                    ? "Accepting new inbound peer enrollments on '\(focusedIdentityId)'."
+                    : "Rejecting new unknown inbound enrollments on '\(focusedIdentityId)'.",
+                tone: allowed ? .primary : .ok
+            )
+
+        case .liveLocal:
+            let targetIdentity = focusedIdentityId
+            enqueueLiveMutation(
+                op: "setInboundPairingAllowed",
+                rollback: { [weak self] in self?.inboundPairingAllowed = previous }
+            ) { engine in
+                try await engine.setInboundPairingAllowed(allowed, identityId: targetIdentity)
+            }
+
+        case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(
+                op: "setInboundPairingAllowed",
+                rollback: { [weak self] in self?.inboundPairingAllowed = previous }
+            ) { controller in
+                try await controller.setInboundPairingAllowed(allowed, identityId: targetIdentity)
             }
         }
     }
@@ -1897,6 +1976,40 @@ public final class VpnStore {
             let targetIdentity = extensionIdentityIdParam
             enqueueExtensionMutation(op: "unbindDnsName") { controller in
                 try await controller.unbindDnsName(label: trimmedLabel, identityId: targetIdentity)
+            }
+        }
+    }
+
+    public func disconnectPeer(peerId: String) {
+        guard let idx = peerIndex(for: peerId) else { return }
+        let peer = peers[idx]
+
+        switch engineMode {
+        case .preview:
+            peers[idx].status = .offline
+            peers[idx].transport = "Offline"
+            peers[idx].rttMs = nil
+            peers[idx].lossPct = nil
+            peers[idx].rxMbps = 0.0
+            peers[idx].txMbps = 0.0
+            syncDerivedPreviewCounts()
+            logEvent(
+                kind: .security,
+                title: "Disconnected \(peer.name)",
+                detail: "Closed active session without removing or revoking peer.",
+                tone: .warn
+            )
+
+        case .liveLocal:
+            let targetIdentity = focusedIdentityId
+            enqueueLiveMutation(op: "disconnectPeer") { engine in
+                try await engine.disconnectPeer(peerNodeIdHex: peer.nodeIdHex, identityId: targetIdentity)
+            }
+
+        case .systemExtension:
+            let targetIdentity = extensionIdentityIdParam
+            enqueueExtensionMutation(op: "disconnectPeer") { controller in
+                try await controller.disconnectPeer(peerId: peer.nodeIdHex, identityId: targetIdentity)
             }
         }
     }
@@ -2993,6 +3106,8 @@ public final class VpnStore {
         relayOnly = mapped.relayOnly
         splitDnsEnabled = mapped.splitDnsEnabled
         ipv4CgnatEnabled = mapped.cgnatIpv4Enabled
+        inboundPairingAllowed = mapped.inboundPairingAllowed
+        revokedPeersCount = mapped.revokedPeersCount
         uptimeSeconds = mapped.uptimeSeconds
         rekeySecondsRemaining = mapped.rekeySecondsRemaining
         totalRekeys = mapped.totalRekeys
@@ -3143,10 +3258,12 @@ public final class VpnStore {
         case "setPeerExitAllowed": return "Could not update exit permission"
         case "setSplitDns": return "Could not update split DNS"
         case "setCgnatIpv4": return "Could not update IPv4 CGNAT map"
+        case "setInboundPairingAllowed": return "Could not update pairing lock"
         case "reprobePeer": return "Could not re-probe peer"
         case "renamePeer": return "Could not rename peer"
         case "bindDnsName": return "Could not bind *.mesh DNS name"
         case "unbindDnsName": return "Could not remove *.mesh DNS name"
+        case "disconnectPeer": return "Could not disconnect peer"
         case "removePeer": return "Could not unpair peer"
         case "pingPeer": return "Could not ping peer"
         case "notifyWake": return "Wake recovery failed"
@@ -3164,8 +3281,44 @@ public final class VpnStore {
 
     // MARK: - Local Loopback MCP Server Controls
 
+    /// Ready-to-paste JSON snippet configuring an MCP client (Claude Desktop, Cursor, etc.) to
+    /// talk to the running `ncmesh.app` via its built-in `--mcp-stdio` bridge without hardcoding tokens.
+    public var localMcpStdioConfigJson: String {
+        let commandPath: String = {
+            if let exe = Bundle.main.executablePath,
+               exe.contains(".app/Contents/MacOS/") {
+                return exe
+            }
+            return "/Applications/ncmesh.app/Contents/MacOS/NcmeshApp"
+        }()
+        let payload: [String: Any] = [
+            "mcpServers": [
+                "ncmesh": [
+                    "command": commandPath,
+                    "args": ["--mcp-stdio"]
+                ]
+            ]
+        ]
+        if let data = try? JSONSerialization.data(
+            withJSONObject: payload,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ),
+           let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return #"{"mcpServers":{"ncmesh":{"command":"/Applications/ncmesh.app/Contents/MacOS/NcmeshApp","args":["--mcp-stdio"]}}}"#
+    }
+
+    /// Location of the `0600` loopback MCP discovery file when running.
+    public var localMcpDiscoveryFileURL: URL? {
+        localMcpServer?.discoveryFileURL
+    }
+
     /// Starts or stops the built-in loopback-only MCP Streamable HTTP server (`127.0.0.1:<port>/mcp/<token>`).
     public func setLocalMcpEnabled(_ enabled: Bool, preferredPort: UInt16? = nil) {
+        if persistLocalMcpPreference {
+            UserDefaults.standard.set(enabled, forKey: Self.localMcpEnabledDefaultsKey)
+        }
         if enabled {
             if let existing = localMcpServer, existing.isRunning {
                 localMcpEnabled = true
@@ -3175,7 +3328,11 @@ public final class VpnStore {
                 return
             }
             let bridge = VpnStoreMcpBridge(store: self)
-            let server = LocalMcpServer(settings: settings, handler: bridge)
+            let server = LocalMcpServer(
+                settings: settings,
+                handler: bridge,
+                discoveryFileURL: settings.localMcpDiscoveryFileURL()
+            )
             do {
                 let port = try server.start(preferredPort: preferredPort)
                 localMcpServer = server
@@ -3210,15 +3367,20 @@ public final class VpnStore {
     /// Immediately rotates the 128-bit capability token for the running loopback MCP server.
     public func rotateLocalMcpToken() {
         guard let server = localMcpServer, server.isRunning else { return }
-        _ = server.rotateToken()
-        localMcpEndpointURL = server.endpointURLString
-        localMcpMaskedEndpoint = server.maskedEndpointDisplay
-        logEvent(
-            kind: .security,
-            title: "Rotated local MCP capability token",
-            detail: "Previous MCP URL invalidated immediately.",
-            tone: .ok
-        )
+        do {
+            _ = try server.rotateToken()
+            localMcpEndpointURL = server.endpointURLString
+            localMcpMaskedEndpoint = server.maskedEndpointDisplay
+            localMcpError = nil
+            logEvent(
+                kind: .security,
+                title: "Rotated local MCP capability token",
+                detail: "Previous MCP URL invalidated immediately.",
+                tone: .ok
+            )
+        } catch {
+            localMcpError = error.localizedDescription
+        }
     }
 
     private func stopLocalMcpServerInternal() {
@@ -3227,6 +3389,119 @@ public final class VpnStore {
         localMcpEnabled = false
         localMcpEndpointURL = nil
         localMcpMaskedEndpoint = nil
+    }
+
+    private func fetchFreshIdentitiesPayload() async throws -> HubIdentitiesPayload {
+        switch engineMode {
+        case .liveLocal:
+            let raw = try await liveEngine.identitiesJson()
+            return try VpnSnapshotDecoder.decodeIdentities(raw)
+        case .systemExtension:
+            return try await tunnelController.requestIdentities()
+        case .preview:
+            let running = identities.filter(\.running)
+            return HubIdentitiesPayload(
+                identities: identities,
+                activeLocalIpv6Addrs: running.map(\.overlayIpv6).filter { !$0.isEmpty },
+                activeLocalIpv4Addrs: running.map(\.cgnatIpv4).filter { !$0.isEmpty }
+            )
+        }
+    }
+
+    private func buildSystemExitStatusDict(from items: [LocalIdentitySummary]) -> [String: Any] {
+        var activeExits: [(identityId: String, peerId: String, peerName: String)] = []
+        for item in items where item.running {
+            if let exitId = item.exitNodeId, !exitId.isEmpty {
+                let peerName = item.exitDisplayName ?? String(exitId.prefix(8))
+                activeExits.append((item.id, exitId, peerName))
+            }
+        }
+
+        let stateStr: String
+        let owningIdentity: Any
+        let peerId: Any
+        let peerName: Any
+        let conflicting: [String]
+
+        switch activeExits.count {
+        case 0:
+            stateStr = "none"
+            owningIdentity = NSNull()
+            peerId = NSNull()
+            peerName = NSNull()
+            conflicting = []
+        case 1:
+            let only = activeExits[0]
+            stateStr = "active"
+            owningIdentity = only.identityId
+            peerId = only.peerId
+            peerName = only.peerName
+            conflicting = []
+        default:
+            if let def = activeExits.first(where: { $0.identityId == "default" }) {
+                stateStr = "default_precedence"
+                owningIdentity = "default"
+                peerId = def.peerId
+                peerName = def.peerName
+                conflicting = activeExits.filter { $0.identityId != "default" }.map(\.identityId)
+            } else {
+                stateStr = "ambiguous"
+                owningIdentity = NSNull()
+                peerId = NSNull()
+                peerName = NSNull()
+                conflicting = activeExits.map(\.identityId)
+            }
+        }
+
+        let activeExitRows: [[String: Any]] = activeExits.map { entry in
+            [
+                "identity": entry.identityId,
+                "peer_id": entry.peerId,
+                "peer_name": entry.peerName
+            ]
+        }
+
+        return [
+            "state": stateStr,
+            "owning_identity": owningIdentity,
+            "peer_id": peerId,
+            "peer_name": peerName,
+            "conflicting_identities": conflicting,
+            "active_exits": activeExitRows
+        ]
+    }
+
+    private func buildUnifiedIdentityListDict(payload: HubIdentitiesPayload) -> [String: Any] {
+        let rows: [[String: Any]] = payload.identities.map { item in
+            [
+                "id": item.id,
+                "kind": item.kind,
+                "generation": item.generation,
+                "ephemeral": item.ephemeral,
+                "running": item.running,
+                "relay_only": item.relayOnly,
+                "split_dns_enabled": item.splitDnsEnabled,
+                "inbound_pairing_allowed": item.inboundPairingAllowed,
+                "exit_node_id": item.exitNodeId.map { $0 as Any } ?? NSNull(),
+                "exit_node_name": item.exitNodeName.map { $0 as Any } ?? NSNull(),
+                "node_id": item.nodeId,
+                "short_id": item.shortId,
+                "overlay_ipv6": item.overlayIpv6,
+                "cgnat_ipv4": item.cgnatIpv4,
+                "peers_online": item.peersOnline,
+                "peers_total": item.peersTotal,
+                "rx_mbps": item.rxMbps,
+                "tx_mbps": item.txMbps,
+                "dns_bindings_count": item.dnsBindingsCount
+            ]
+        }
+        return [
+            "focused_identity": focusedIdentityId,
+            "system_exit": buildSystemExitStatusDict(from: payload.identities),
+            "identities": rows,
+            "active_local_ipv6_addrs": payload.activeLocalIpv6Addrs,
+            "active_local_ipv4_addrs": payload.activeLocalIpv4Addrs
+        ]
     }
 
     /// Dispatches a live MCP tool invocation from `LocalMcpServer` directly against the active backend.
@@ -3243,51 +3518,8 @@ public final class VpnStore {
         do {
             switch name {
             case "identity_list":
-                let jsonText: String
-                switch engineMode {
-                case .liveLocal:
-                    jsonText = try await liveEngine.identitiesJson()
-                case .systemExtension:
-                    let payload = try await tunnelController.requestIdentities()
-                    let rows: [[String: Any]] = payload.identities.map { item in
-                        [
-                            "id": item.id,
-                            "kind": item.kind,
-                            "generation": item.generation,
-                            "ephemeral": item.ephemeral,
-                            "running": item.running,
-                            "relay_only": item.relayOnly,
-                            "exit_node_id": item.exitNodeId ?? "",
-                            "exit_node_name": item.exitNodeName ?? "",
-                            "node_id": item.nodeId,
-                            "short_id": item.shortId,
-                            "overlay_ipv6": item.overlayIpv6,
-                            "cgnat_ipv4": item.cgnatIpv4,
-                            "peers_online": item.peersOnline,
-                            "peers_total": item.peersTotal,
-                            "dns_bindings_count": item.dnsBindingsCount
-                        ]
-                    }
-                    return LocalMcpToolResult.json([
-                        "focused_identity": focusedIdentityId,
-                        "identities": rows,
-                        "active_local_ipv6_addrs": payload.activeLocalIpv6Addrs,
-                        "active_local_ipv4_addrs": payload.activeLocalIpv4Addrs
-                    ])
-                case .preview:
-                    let rows: [[String: Any]] = identities.map { item in
-                        [
-                            "id": item.id,
-                            "kind": item.kind,
-                            "running": item.running,
-                            "short_id": item.shortId,
-                            "overlay_ipv6": item.overlayIpv6,
-                            "cgnat_ipv4": item.cgnatIpv4
-                        ]
-                    }
-                    return LocalMcpToolResult.json(["focused_identity": focusedIdentityId, "identities": rows])
-                }
-                return LocalMcpToolResult(text: jsonText, isError: false)
+                let payload = try await fetchFreshIdentitiesPayload()
+                return LocalMcpToolResult.json(buildUnifiedIdentityListDict(payload: payload))
 
             case "identity_create":
                 guard let idName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3559,7 +3791,123 @@ public final class VpnStore {
                 case .preview:
                     return LocalMcpToolResult(text: "Cannot change exit node in Demo Scenarios mode.", isError: true)
                 }
-                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "exit_node": peer as Any])
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "exit_node": peer.map { $0 as Any } ?? NSNull()])
+
+            case "mesh_set_peer_exit_allowed":
+                let rawPeerId = ((args["peer_id"] as? String) ?? (args["peer"] as? String))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let peerId = rawPeerId, !peerId.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer_id' argument.", isError: true)
+                }
+                guard let allowed = args["allowed"] as? Bool else {
+                    return LocalMcpToolResult(text: "Missing required boolean 'allowed' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.setPeerExitAllowed(peerNodeIdHex: peerId, allowed: allowed, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.setPeerExitAllowed(peerId: peerId, allowed: allowed, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot change exit permission in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "peer_id": peerId, "allowed": allowed])
+
+            case "mesh_system_exit_status":
+                let payload = try await fetchFreshIdentitiesPayload()
+                return LocalMcpToolResult.json(buildSystemExitStatusDict(from: payload.identities))
+
+            case "mesh_clear_system_exit":
+                let payload = try await fetchFreshIdentitiesPayload()
+                let idsWithExit = payload.identities
+                    .filter { !($0.exitNodeId?.isEmpty ?? true) }
+                    .map(\.id)
+                switch engineMode {
+                case .liveLocal:
+                    for id in idsWithExit {
+                        try await liveEngine.setExitNode(nil, identityId: id)
+                    }
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    for id in idsWithExit {
+                        let extId: String? = (id == "default") ? nil : id
+                        try await tunnelController.setExitNode(nil, identityId: extId)
+                    }
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    exitNodeId = nil
+                }
+                return LocalMcpToolResult.json(["ok": true, "cleared_identities": idsWithExit])
+
+            case "mesh_pair_local":
+                guard let idA = (args["a"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let idB = (args["b"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !idA.isEmpty, !idB.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'a' or 'b' identity argument.", isError: true)
+                }
+                guard idA != idB else {
+                    return LocalMcpToolResult(text: "Cannot pair an identity with itself ('\(idA)').", isError: true)
+                }
+                let localPairOptions = ShareUriOptions(
+                    permanentPrivate: true,
+                    embedOperatorRelays: true,
+                    includeDirectLanHint: true
+                )
+                switch engineMode {
+                case .liveLocal:
+                    let uriA = try await liveEngine.shareUri(options: localPairOptions, identityId: idA)
+                    let uriB = try await liveEngine.shareUri(options: localPairOptions, identityId: idB)
+                    try await liveEngine.pairUri(uriA, identityId: idB)
+                    try await liveEngine.pairUri(uriB, identityId: idA)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    let paramA: String? = (idA == "default") ? nil : idA
+                    let paramB: String? = (idB == "default") ? nil : idB
+                    let uriA = try await tunnelController.requestShareUri(options: localPairOptions, identityId: paramA)
+                    let uriB = try await tunnelController.requestShareUri(options: localPairOptions, identityId: paramB)
+                    try await tunnelController.pairUri(uriA, identityId: paramB)
+                    try await tunnelController.pairUri(uriB, identityId: paramA)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot pair local identities in Demo Scenarios mode.", isError: true)
+                }
+                // Never include either private ncmesh:// URI in tool output.
+                return LocalMcpToolResult.json(["ok": true, "a": idA, "b": idB, "paired": true])
+
+            case "mesh_disconnect_peer":
+                let rawPeerId = ((args["peer_id"] as? String) ?? (args["peer"] as? String))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let peerId = rawPeerId, !peerId.isEmpty else {
+                    return LocalMcpToolResult(text: "Missing required 'peer_id' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.disconnectPeer(peerNodeIdHex: peerId, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.disconnectPeer(peerId: peerId, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot disconnect real peers in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "peer_id": peerId, "disconnected": true])
+
+            case "mesh_set_inbound_pairing_allowed":
+                guard let allowed = args["allowed"] as? Bool else {
+                    return LocalMcpToolResult(text: "Missing required boolean 'allowed' argument.", isError: true)
+                }
+                switch engineMode {
+                case .liveLocal:
+                    try await liveEngine.setInboundPairingAllowed(allowed, identityId: targetId)
+                    await pollLiveBackendSnapshotAsync(forceShareUri: false)
+                case .systemExtension:
+                    try await tunnelController.setInboundPairingAllowed(allowed, identityId: targetId)
+                    await pollSystemExtensionStatusAsync(forceShareUri: false, surfaceSessionErrors: true)
+                case .preview:
+                    return LocalMcpToolResult(text: "Cannot change inbound pairing lock in Demo Scenarios mode.", isError: true)
+                }
+                return LocalMcpToolResult.json(["ok": true, "identity": targetId, "inbound_pairing_allowed": allowed])
 
             case "dns_list":
                 switch engineMode {

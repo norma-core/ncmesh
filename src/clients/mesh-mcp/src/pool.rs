@@ -122,6 +122,38 @@ struct IdentityEvent {
 
 type PendingPings = Arc<Mutex<HashMap<(NodeId, u64), (Instant, oneshot::Sender<u64>)>>>;
 
+/// Per-identity peer admission & revocation policy enforced by PR #70 `connect_hook`,
+/// `peer_task`, and `event_task`.
+#[derive(Debug, Clone)]
+struct AccessPolicy {
+    revoked_peers: HashSet<NodeId>,
+    paired_peers: HashSet<NodeId>,
+    inbound_pairing_allowed: bool,
+}
+
+impl Default for AccessPolicy {
+    fn default() -> Self {
+        Self {
+            revoked_peers: HashSet::new(),
+            paired_peers: HashSet::new(),
+            inbound_pairing_allowed: true,
+        }
+    }
+}
+
+impl AccessPolicy {
+    fn allows_peer(&self, peer_id: NodeId) -> bool {
+        if self.revoked_peers.contains(&peer_id) {
+            return false;
+        }
+        if self.inbound_pairing_allowed {
+            true
+        } else {
+            self.paired_peers.contains(&peer_id)
+        }
+    }
+}
+
 struct RunningMesh {
     /// Keeps transient `<seed_dir>/.crypto_seed` hydrated while running and securely
     /// zero-overwrites + deletes it on drop for all non-default identities.
@@ -143,6 +175,7 @@ struct IdentitySlot {
     udp_relays: Vec<String>,
     tcp_relays: Vec<String>,
     router: Arc<RwLock<Router>>,
+    access_policy: Arc<RwLock<AccessPolicy>>,
     paired_peers: Arc<RwLock<HashSet<NodeId>>>,
     inbox: Arc<Mutex<VecDeque<InboxMessage>>>,
     next_msg_seq: Arc<AtomicU64>,
@@ -181,20 +214,132 @@ impl IdentitySlot {
     }
 
     fn sync_paired_peers(&self) {
-        if let (Ok(router), Ok(mut set)) = (self.router.read(), self.paired_peers.write()) {
+        if let (Ok(router), Ok(mut policy), Ok(mut set)) = (
+            self.router.read(),
+            self.access_policy.write(),
+            self.paired_peers.write(),
+        ) {
+            policy.paired_peers.clear();
             set.clear();
             for peer in router.peers_ordered() {
-                set.insert(peer.node_id);
+                if !policy.revoked_peers.contains(&peer.node_id) {
+                    policy.paired_peers.insert(peer.node_id);
+                    set.insert(peer.node_id);
+                }
+            }
+        }
+    }
+
+    fn load_access_policy(&self, settings: &McpSettings) {
+        let path = self
+            .state_dir()
+            .join(settings.pool().access_policy_filename());
+        let Ok(bytes) = read_regular_file_bounded(&path, settings.daemon().max_ipc_request_bytes())
+        else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        if let Ok(mut policy) = self.access_policy.write() {
+            for line in text.lines() {
+                let mut parts = line.split('\t');
+                match parts.next() {
+                    Some("inbound_pairing_allowed") => {
+                        if let Some(val) = parts.next() {
+                            match val.trim() {
+                                "true" => policy.inbound_pairing_allowed = true,
+                                "false" => policy.inbound_pairing_allowed = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some("revoked") => {
+                        if let Some(nid_hex) = parts.next()
+                            && let Ok(nid) = NodeId::from_hex(nid_hex.trim())
+                        {
+                            policy.revoked_peers.insert(nid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn persist_access_policy(&self, settings: &McpSettings) -> Result<(), String> {
+        let (inbound_pairing_allowed, mut revoked): (bool, Vec<NodeId>) = self
+            .access_policy
+            .read()
+            .map(|p| {
+                (
+                    p.inbound_pairing_allowed,
+                    p.revoked_peers.iter().copied().collect(),
+                )
+            })
+            .map_err(|_| "access policy lock poisoned".to_string())?;
+        revoked.sort();
+
+        let mut body = String::new();
+        let _ = writeln!(body, "inbound_pairing_allowed\t{inbound_pairing_allowed}");
+        for pid in &revoked {
+            let _ = writeln!(body, "revoked\t{pid}");
+        }
+        ensure_private_dir(self.state_dir(), settings.daemon().state_dir_mode())
+            .map_err(|err| format!("failed to prepare state dir for access policy: {err}"))?;
+        write_file_atomic_mode(
+            &self
+                .state_dir()
+                .join(settings.pool().access_policy_filename()),
+            body.as_bytes(),
+            settings.daemon().file_mode(),
+        )
+        .map_err(|err| format!("failed to persist access policy: {err}"))
+    }
+
+    /// Removes `peer_id` from `revoked_peers` and pre-inserts it into `paired_peers`
+    /// BEFORE calling `connect_address`, returning `(was_revoked, was_paired)` for rollback.
+    fn pre_authorize_peer(&self, peer_id: NodeId) -> (bool, bool) {
+        if let (Ok(mut policy), Ok(mut set)) =
+            (self.access_policy.write(), self.paired_peers.write())
+        {
+            let was_revoked = policy.revoked_peers.remove(&peer_id);
+            let was_paired = !policy.paired_peers.insert(peer_id);
+            set.insert(peer_id);
+            (was_revoked, was_paired)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn rollback_pre_authorize_peer(&self, peer_id: NodeId, was_revoked: bool, was_paired: bool) {
+        if let (Ok(mut policy), Ok(mut set)) =
+            (self.access_policy.write(), self.paired_peers.write())
+        {
+            if was_revoked {
+                policy.revoked_peers.insert(peer_id);
+            }
+            if !was_paired {
+                policy.paired_peers.remove(&peer_id);
+                set.remove(&peer_id);
             }
         }
     }
 
     fn hydrate_saved_peers_and_dns(&self, settings: &McpSettings, vpn_settings: &VpnSettings) {
+        let revoked_snapshot: HashSet<NodeId> = self
+            .access_policy
+            .read()
+            .map(|p| p.revoked_peers.clone())
+            .unwrap_or_default();
         if let Ok(saved) = DurableStore::inspect_saved_peers(self.state_dir())
             && let Ok(mut router) = self.router.write()
         {
             for p in saved {
                 let pid = p.public_key.node_id();
+                if revoked_snapshot.contains(&pid) {
+                    continue;
+                }
                 if let Ok(entry) = router.upsert_peer(pid, p.name.as_deref(), None) {
                     entry.relay_only = self.relay_only;
                 }
@@ -296,6 +441,13 @@ impl IdentitySlot {
             cfg.set_relays(&self.udp_relays, &self.tcp_relays)
                 .map_err(|err| format!("invalid relay list: {err}"))?;
         }
+        let policy_hook = Arc::clone(&self.access_policy);
+        cfg.connect_hook = Some(Arc::new(move |peer_id| {
+            policy_hook
+                .read()
+                .map(|p| p.allows_peer(peer_id))
+                .unwrap_or(false)
+        }));
 
         let (handle, mesh_events, mut peer_events, service_task) =
             MeshService::start_observed(cfg).await.map_err(|err| {
@@ -318,6 +470,7 @@ impl IdentitySlot {
         let pending_pings: PendingPings = Arc::new(Mutex::new(HashMap::new()));
 
         let router_ev = Arc::clone(&self.router);
+        let policy_ev = Arc::clone(&self.access_policy);
         let inbox_ev = Arc::clone(&self.inbox);
         let msg_seq_ev = Arc::clone(&self.next_msg_seq);
         let pings_ev = Arc::clone(&pending_pings);
@@ -335,6 +488,13 @@ impl IdentitySlot {
                     peer_id, payload, ..
                 } = ev
                 {
+                    let allowed = policy_ev
+                        .read()
+                        .map(|p| p.allows_peer(peer_id))
+                        .unwrap_or(false);
+                    if !allowed {
+                        continue;
+                    }
                     if let Some(frame) = decode_frame(&payload, &vpn_settings_ev) {
                         match frame {
                             DiagFrame::Ping {
@@ -396,6 +556,7 @@ impl IdentitySlot {
         });
 
         let router_peer = Arc::clone(&self.router);
+        let policy_peer = Arc::clone(&self.access_policy);
         let paired_peer = Arc::clone(&self.paired_peers);
         let events_peer = Arc::clone(&self.events);
         let event_seq_peer = Arc::clone(&self.next_event_seq);
@@ -407,20 +568,33 @@ impl IdentitySlot {
             while let Some(ev) = peer_events.recv().await {
                 match ev {
                     PeerEvent::Active(status) => {
-                        if let Ok(mut router) = router_peer.write() {
-                            if router.peer(&status.peer_id).is_none() {
-                                let _ = router.upsert_peer(status.peer_id, None, None);
+                        let accepted = if let (Ok(mut router), Ok(mut policy), Ok(mut set)) = (
+                            router_peer.write(),
+                            policy_peer.write(),
+                            paired_peer.write(),
+                        ) {
+                            if !policy.allows_peer(status.peer_id) {
+                                false
+                            } else {
+                                if router.peer(&status.peer_id).is_none() {
+                                    let _ = router.upsert_peer(status.peer_id, None, None);
+                                }
+                                if let Some(entry) = router.peer_mut(&status.peer_id) {
+                                    entry.apply_mesh_status(
+                                        &status,
+                                        peer_relay_only,
+                                        &vpn_settings_peer,
+                                    );
+                                }
+                                policy.paired_peers.insert(status.peer_id);
+                                set.insert(status.peer_id);
+                                true
                             }
-                            if let Some(entry) = router.peer_mut(&status.peer_id) {
-                                entry.apply_mesh_status(
-                                    &status,
-                                    peer_relay_only,
-                                    &vpn_settings_peer,
-                                );
-                            }
-                        }
-                        if let Ok(mut set) = paired_peer.write() {
-                            set.insert(status.peer_id);
+                        } else {
+                            false
+                        };
+                        if !accepted {
+                            continue;
                         }
                         let seq = event_seq_peer.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut log) = events_peer.lock() {
@@ -493,14 +667,15 @@ impl IdentitySlot {
             let _ = tokio::time::timeout(timeout, run.handle.shutdown()).await;
             run.event_task.abort();
             run.peer_task.abort();
-            if tokio::time::timeout(timeout, run.service_task)
+            if tokio::time::timeout(timeout, &mut run.service_task)
                 .await
                 .is_err()
             {
                 warn!(
-                    "MeshService task for '{}' timed out on shutdown",
+                    "MeshService task for '{}' timed out on shutdown; aborting task",
                     self.record.id
                 );
+                run.service_task.abort();
             }
             // Dropping `run._hydrated_seed` here zero-overwrites and unlinks transient `.crypto_seed`.
             drop(run._hydrated_seed);
@@ -587,6 +762,11 @@ impl IdentitySlot {
 
         let dns_bindings = self.dns_bindings_json();
         let inbox_count = self.inbox.lock().map(|q| q.len()).unwrap_or(0);
+        let (inbound_pairing_allowed, revoked_peer_count) = self
+            .access_policy
+            .read()
+            .map(|p| (p.inbound_pairing_allowed, p.revoked_peers.len()))
+            .unwrap_or((true, 0));
         let uptime_sec = self
             .running
             .as_ref()
@@ -606,6 +786,8 @@ impl IdentitySlot {
             "cgnat_ipv4": local.as_ref().map(|l| l.cgnat_ipv4.to_string()).unwrap_or_default(),
             "listen_addr": self.running.as_ref().map(|r| r.handle.local_addr().to_string()),
             "relay_only": self.relay_only,
+            "inbound_pairing_allowed": inbound_pairing_allowed,
+            "revoked_peer_count": revoked_peer_count,
             "use_default_relays": self.use_default_relays,
             "udp_relays": self.udp_relays,
             "tcp_relays": self.tcp_relays,
@@ -640,6 +822,14 @@ impl IdentitySlot {
             let _ = writeln!(out, "cgnat_ipv4: {}", l.cgnat_ipv4);
         }
         let _ = writeln!(out, "relay_only: {}", self.relay_only);
+        if let Ok(policy) = self.access_policy.read() {
+            let _ = writeln!(
+                out,
+                "inbound_pairing_allowed: {}",
+                policy.inbound_pairing_allowed
+            );
+            let _ = writeln!(out, "revoked_peers: {}", policy.revoked_peers.len());
+        }
         let _ = writeln!(out, "use_default_relays: {}", self.use_default_relays);
         let _ = writeln!(out, "udp_relays: {:?}", self.udp_relays);
         let _ = writeln!(out, "tcp_relays: {:?}", self.tcp_relays);
@@ -1041,17 +1231,32 @@ impl IdentityPool {
             addr_b = addr_b.with_name(gb.name());
         }
 
+        // Pre-authorize both peers before connect_address so inbound_pairing_allowed = false
+        // or prior revocation never blocks explicit local pairing; roll back on error.
+        let (a_was_revoked, a_was_paired) = ga.pre_authorize_peer(node_b);
+        let (b_was_revoked, b_was_paired) = gb.pre_authorize_peer(node_a);
+
         // Exchange private contacts strictly in memory; drop immediately without logging.
-        run_a
-            .handle
-            .connect_address(addr_b)
-            .await
-            .map_err(|err| format!("failed to pair '{a}' -> '{b}': {err}"))?;
-        run_b
-            .handle
-            .connect_address(addr_a)
-            .await
-            .map_err(|err| format!("failed to pair '{b}' -> '{a}': {err}"))?;
+        if let Err(err) = run_a.handle.connect_address(addr_b).await {
+            ga.rollback_pre_authorize_peer(node_b, a_was_revoked, a_was_paired);
+            gb.rollback_pre_authorize_peer(node_a, b_was_revoked, b_was_paired);
+            return Err(format!("failed to pair '{a}' -> '{b}': {err}"));
+        }
+        if let Err(err) = run_b.handle.connect_address(addr_a).await {
+            if !a_was_paired {
+                let _ = run_a.mux.disconnect_peer(node_b, 0).await;
+            }
+            ga.rollback_pre_authorize_peer(node_b, a_was_revoked, a_was_paired);
+            gb.rollback_pre_authorize_peer(node_a, b_was_revoked, b_was_paired);
+            return Err(format!("failed to pair '{b}' -> '{a}': {err}"));
+        }
+
+        if a_was_revoked {
+            let _ = ga.persist_access_policy(&self.settings);
+        }
+        if b_was_revoked {
+            let _ = gb.persist_access_policy(&self.settings);
+        }
 
         if let Ok(mut ra) = ga.router.write()
             && let Ok(entry) = ra.upsert_peer(node_b, Some(gb.name()), None)
@@ -1113,6 +1318,7 @@ impl IdentityPool {
         }
         let parsed = parse_mesh_uri(uri, &self.vpn_settings)
             .map_err(|err| format!("invalid ncmesh:// URI: {err}"))?;
+        let target_peer_id = parsed.node_id;
         let peer_name_hint = parsed.name.clone();
         let redacted = redact_uri(uri, &self.vpn_settings);
 
@@ -1122,11 +1328,25 @@ impl IdentityPool {
             .running
             .as_ref()
             .ok_or_else(|| format!("identity '{identity}' is not running"))?;
-        let peer_id = run
-            .handle
-            .connect_address(parsed)
-            .await
-            .map_err(|err| format!("failed to pair URI: {err}"))?;
+
+        // Pre-authorize target_peer_id before connect_address so inbound_pairing_allowed = false
+        // or prior revocation never breaks explicit pairing; roll back on error.
+        let (was_revoked, was_paired) = guard.pre_authorize_peer(target_peer_id);
+        let peer_id = match run.handle.connect_address(parsed).await {
+            Ok(pid) => pid,
+            Err(err) => {
+                guard.rollback_pre_authorize_peer(target_peer_id, was_revoked, was_paired);
+                return Err(format!("failed to pair URI: {err}"));
+            }
+        };
+        let extra_unrevoked = if peer_id != target_peer_id {
+            guard.pre_authorize_peer(peer_id).0
+        } else {
+            false
+        };
+        if was_revoked || extra_unrevoked {
+            let _ = guard.persist_access_policy(&self.settings);
+        }
 
         if let Ok(mut router) = guard.router.write()
             && let Ok(entry) = router.upsert_peer(peer_id, peer_name_hint.as_deref(), None)
@@ -1195,24 +1415,38 @@ impl IdentityPool {
             return self.vpnd.unpair(peer).await;
         }
         let slot = self.get_slot(identity).await?;
-        let guard = slot.lock().await;
+        let mut guard = slot.lock().await;
         let (peer_id, peer_name) = guard.resolve_peer(peer)?;
-        if let Some(run) = guard.running.as_ref() {
-            let _ = run.handle.close_peer(peer_id, 0).await;
+
+        // Atomically revoke peer and purge from router + paired_peers BEFORE disconnecting so
+        // connect_hook, peer_task, event_task, and expose_tcp reject any reconnect/in-flight frame.
+        if let (Ok(mut router), Ok(mut policy), Ok(mut set)) = (
+            guard.router.write(),
+            guard.access_policy.write(),
+            guard.paired_peers.write(),
+        ) {
+            policy.revoked_peers.insert(peer_id);
+            policy.paired_peers.remove(&peer_id);
+            set.remove(&peer_id);
+            // Router::remove_peer also cleans up all DNS aliases pointing to this peer.
+            let _ = router.remove_peer(&peer_id.to_string());
+        }
+        guard.persist_access_policy(&self.settings)?;
+        let _ = guard.persist_dns_bindings(&self.settings);
+
+        let mut closed_tunnels = 0usize;
+        if let Some(run) = guard.running.as_mut() {
+            closed_tunnels = run.tunnels.close_for_peer(peer_id, &self.settings).await;
+            let _ = run.mux.disconnect_peer(peer_id, 0).await;
         }
         // Preserve `.seq` and `.floor` anti-replay files; delete ONLY `.contact` and `.meta`.
         remove_peer_contact_and_meta(guard.state_dir(), &peer_id)
             .map_err(|err| format!("failed to remove peer contact files: {err}"))?;
-        if let Ok(mut router) = guard.router.write() {
-            // Router::remove_peer also cleans up all DNS aliases pointing to this peer.
-            let _ = router.remove_peer(&peer_id.to_string());
-        }
-        let _ = guard.persist_dns_bindings(&self.settings);
         guard.sync_paired_peers();
         guard.push_event(
             "unpair",
             format!(
-                "unpaired peer '{peer_name}' ({})",
+                "unpaired and revoked peer '{peer_name}' ({}, closed {closed_tunnels} forward tunnel(s))",
                 short_node_id(&peer_id, &self.vpn_settings)
             ),
             &self.settings,
@@ -1222,6 +1456,77 @@ impl IdentityPool {
             "identity": identity,
             "removed_peer_id": peer_id.to_string(),
             "removed_peer_name": peer_name,
+            "closed_tunnels": closed_tunnels,
+        }))
+    }
+
+    pub async fn mesh_disconnect_peer(&self, identity: &str, peer: &str) -> Result<Value, String> {
+        if self.vpnd.is_vpnd_target(identity) {
+            return Err("mesh_disconnect_peer is not supported on 'vpnd' passthrough".to_string());
+        }
+        let slot = self.get_slot(identity).await?;
+        let guard = slot.lock().await;
+        let (peer_id, peer_name) = guard.resolve_peer(peer)?;
+        let run = guard
+            .running
+            .as_ref()
+            .ok_or_else(|| format!("identity '{identity}' is not running"))?;
+        run.mux
+            .disconnect_peer(peer_id, 0)
+            .await
+            .map_err(|err| format!("failed to disconnect peer '{peer_name}': {err}"))?;
+        if let Ok(mut router) = guard.router.write()
+            && let Some(entry) = router.peer_mut(&peer_id)
+        {
+            entry.connected = false;
+            entry.transport = None;
+        }
+        guard.push_event(
+            "disconnect_peer",
+            format!(
+                "disconnected peer '{peer_name}' ({}) without unpairing",
+                short_node_id(&peer_id, &self.vpn_settings)
+            ),
+            &self.settings,
+        );
+        Ok(json!({
+            "ok": true,
+            "identity": identity,
+            "peer_id": peer_id.to_string(),
+            "peer_name": peer_name,
+        }))
+    }
+
+    pub async fn mesh_set_inbound_pairing_allowed(
+        &self,
+        identity: &str,
+        allowed: bool,
+    ) -> Result<Value, String> {
+        if self.vpnd.is_vpnd_target(identity) {
+            return Err(
+                "mesh_set_inbound_pairing_allowed is not supported on 'vpnd' passthrough"
+                    .to_string(),
+            );
+        }
+        let slot = self.get_slot(identity).await?;
+        let guard = slot.lock().await;
+        {
+            let mut policy = guard
+                .access_policy
+                .write()
+                .map_err(|_| "access policy lock poisoned".to_string())?;
+            policy.inbound_pairing_allowed = allowed;
+        }
+        guard.persist_access_policy(&self.settings)?;
+        guard.push_event(
+            "access_policy",
+            format!("inbound_pairing_allowed set to {allowed}"),
+            &self.settings,
+        );
+        Ok(json!({
+            "ok": true,
+            "identity": identity,
+            "inbound_pairing_allowed": allowed,
         }))
     }
 
@@ -1863,6 +2168,17 @@ impl McpBackend for IdentityPool {
                     let peer = req_str(&arguments, "peer")?;
                     self.mesh_unpair(identity, peer).await
                 }
+                "mesh_disconnect_peer" => {
+                    let identity = req_str(&arguments, "identity")?;
+                    let peer = req_str(&arguments, "peer")?;
+                    self.mesh_disconnect_peer(identity, peer).await
+                }
+                "mesh_set_inbound_pairing_allowed" => {
+                    let identity = req_str(&arguments, "identity")?;
+                    let allowed = req_bool(&arguments, "allowed")?;
+                    self.mesh_set_inbound_pairing_allowed(identity, allowed)
+                        .await
+                }
                 "mesh_ping" => {
                     let identity = req_str(&arguments, "identity")?;
                     let peer = req_str(&arguments, "peer")?;
@@ -2076,6 +2392,7 @@ fn build_slot(
         udp_relays: Vec::new(),
         tcp_relays: Vec::new(),
         router: Arc::new(RwLock::new(router)),
+        access_policy: Arc::new(RwLock::new(AccessPolicy::default())),
         paired_peers: Arc::new(RwLock::new(HashSet::new())),
         inbox: Arc::new(Mutex::new(VecDeque::with_capacity(
             settings.messages().inbox_capacity(),
@@ -2087,6 +2404,7 @@ fn build_slot(
         next_event_seq: Arc::new(AtomicU64::new(1)),
         running: None,
     };
+    slot.load_access_policy(settings);
     slot.hydrate_saved_peers_and_dns(settings, vpn_settings);
     slot
 }

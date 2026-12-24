@@ -20,10 +20,20 @@ struct PairShareView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.space28) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Pair & Share")
-                    .font(DS.Typography.sectionTitle)
-                    .tracking(-0.45)
-                    .foregroundStyle(DS.Colors.primaryText)
+                HStack(alignment: .firstTextBaseline, spacing: DS.space12) {
+                    Text("Pair & Share")
+                        .font(DS.Typography.sectionTitle)
+                        .tracking(-0.45)
+                        .foregroundStyle(DS.Colors.primaryText)
+
+                    SemanticPill(
+                        text: "Identity: \(store.focusedIdentityId)",
+                        tone: store.focusedIdentityId == "default" ? .neutral : .primary,
+                        isMonospaced: true,
+                        horizontalPadding: 8,
+                        verticalPadding: 3
+                    )
+                }
 
                 (
                     Text("Permanent private pairing (")
@@ -134,7 +144,8 @@ struct PairShareView: View {
                 label: "Copy Pairing URI",
                 textToCopy: store.generatedShareUri,
                 prominent: true,
-                fullWidth: true
+                fullWidth: true,
+                concealed: true
             )
             .disabled(store.generatedShareUri.isEmpty)
         }
