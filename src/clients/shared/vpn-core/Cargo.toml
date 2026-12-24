@@ -1,0 +1,19 @@
+[package]
+name = "ncmesh-vpn-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ncmesh_vpn_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+bytes = { workspace = true }
+log = { workspace = true }
+ncmesh = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

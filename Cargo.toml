@@ -8,6 +8,10 @@ members = [
   "src/bindings/mesh-napi",
   "src/bindings/mesh-wasm",
   "src/bindings/python",
+  "src/clients/mesh-desktop/app",
+  "src/clients/mesh-desktop/linux",
+  "src/clients/mesh-mcp",
+  "src/clients/shared/vpn-core",
   "src/shared/mesh",
   "src/sim/netlab",
 ]

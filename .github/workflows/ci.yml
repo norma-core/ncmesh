@@ -110,13 +110,33 @@ jobs:
 
       - name: Rust, Go and protobuf checks
         if: matrix.runner == 'ubuntu-24.04'
-        run: make lint
+        run: |
+          make lint
+          cmp -s src/clients/shared/vpn-core/include/ncmesh_vpn.h src/clients/mesh-desktop/macos/Sources/CNcmeshVpn/ncmesh_vpn.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h
 
       - name: Rust and pure Go peers, Python and Node bindings
         env:
           # These runners ship Chrome. Elsewhere the browser test may skip.
           MESH_BROWSER_REQUIRED: ${{ matrix.runner == 'ubuntu-24.04' && '1' || '' }}
         run: make test
+
+      - name: macOS desktop client tests and Extension typecheck
+        if: runner.os == 'macOS'
+        run: |
+          cmp -s src/clients/shared/vpn-core/include/ncmesh_vpn.h src/clients/mesh-desktop/macos/Sources/CNcmeshVpn/ncmesh_vpn.h
+          clang -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only src/clients/shared/vpn-core/include/ncmesh_vpn.h
+          rm -f target/release/libncmesh_vpn_core.a
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked -p ncmesh-vpn-core
+          cd src/clients/mesh-desktop/macos
+          swift test --disable-sandbox
+          BIN_DIR="$(swift build --disable-sandbox --show-bin-path)"
+          swiftc -typecheck -swift-version 6 -warnings-as-errors \
+            -sdk "$(xcrun --show-sdk-path)" \
+            -target "$(uname -m)-apple-macos14.0" \
+            -I "$BIN_DIR" -I "$BIN_DIR/Modules" -I Sources/CNcmeshVpn \
+            Extension/main.swift Extension/PacketTunnelProvider.swift
+          plutil -lint AppResources/Info.plist Extension/Info.plist
 
       - name: Go race detector and C interoperability
         if: matrix.runner == 'ubuntu-24.04'
@@ -545,7 +565,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and test ncmesh and mesh-relay on FreeBSD 15
+      - name: Build and test ncmesh, mesh-relay, and headless VPN daemon on FreeBSD 15
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         with:
           release: "15"
@@ -553,13 +573,18 @@ jobs:
           prepare: |
             set -e
             pkg install -y curl cmake ninja nasm llvm
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy
             export PATH="$HOME/.cargo/bin:$PATH"
             pkg install -y rust-bindgen-cli || cargo install --locked bindgen-cli
           run: |
             set -e
             export PATH="$HOME/.cargo/bin:$PATH"
             export LIBCLANG_PATH="$(dirname "$(find /usr/local -name 'libclang.so' -print -quit)")"
-            cargo build --locked -p mesh-node -p mesh-relay
+            kldload -n if_tuntap || true
+            cargo build --locked -p mesh-node -p mesh-relay -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-mcp
+            cargo clippy --locked -p ncmesh-vpn-core -p ncmesh-vpn-linux -p ncmesh-mcp --all-targets -- -D warnings
             cargo test --locked --no-fail-fast -p ncmesh --lib
             cargo test --locked --no-fail-fast -p mesh-relay
+            cargo test --locked --no-fail-fast -p ncmesh-vpn-core
+            cargo test --locked --no-fail-fast -p ncmesh-vpn-linux
+            cargo test --locked --no-fail-fast -p ncmesh-mcp
