@@ -44,6 +44,7 @@ that the peers switch to direct UDP. To run them yourself, start
 
 - [Protocol, security and proofs](src/shared/mesh/README.md)
 - [Running a relay](src/bin/mesh-relay/README.md)
+- [Browser voice rooms example](examples/browser-voice/README.md)
 - [macOS desktop VPN client (WIP)](src/clients/mesh-desktop/macos/README.md)
 - [Shared VPN core (WIP)](src/clients/shared/vpn-core/README.md)
 - [Development and tests](CONTRIBUTING.md)

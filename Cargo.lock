@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "aws-lc-sys",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-napi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ncmesh",
  "serde",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-netlab"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-node"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-relay"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-test"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-wasm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "js-sys",
  "ncmesh",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aws-lc-sys",
  "cc",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "eframe",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-mcp"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "env_logger",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-python"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ncmesh",
  "pyo3",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-vpn-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "log",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "ncmesh-vpn-linux"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "env_logger",
