@@ -425,6 +425,11 @@ enum Command {
     AllStatuses {
         resp: oneshot::Sender<Vec<PeerStatus>>,
     },
+    #[cfg(target_family = "wasm")]
+    ResolveDisplayUrl {
+        addr: SocketAddr,
+        resp: oneshot::Sender<Option<String>>,
+    },
     Shutdown {
         resp: oneshot::Sender<()>,
     },
@@ -683,6 +688,16 @@ impl MeshHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub async fn display_relay_url(&self, addr: SocketAddr) -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::ResolveDisplayUrl { addr, resp: tx })
+            .await
+            .ok()?;
+        rx.await.ok()?
     }
 
     pub async fn shutdown(&self) {
@@ -6938,6 +6953,15 @@ impl MeshService {
                 self.poll_all_peers(now).await;
                 let out = (0..self.peers.len()).map(|idx| self.status(idx)).collect();
                 let _ = resp.send(out);
+                false
+            }
+            #[cfg(target_family = "wasm")]
+            Command::ResolveDisplayUrl { addr, resp } => {
+                let url = self
+                    .community_wss_urls
+                    .get(&canonicalize_socket_addr(addr))
+                    .cloned();
+                let _ = resp.send(url);
                 false
             }
             Command::Shutdown { resp } => {

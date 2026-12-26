@@ -273,7 +273,12 @@ export class MeshPeer {
       try {
         if (event.type === 'connect') this.onconnect?.(event.peer);
         if (event.type === 'close') this.ondisconnect?.(event.peer, event.data);
-        if (event.type === 'duplicate') this.onduplicate?.(event.peer, event.data);
+        if (event.type === 'duplicate') {
+          this.onduplicate?.(event.peer, {
+            active: this.#host.displayRelay(event.data.active),
+            conflicting: this.#host.displayRelay(event.data.conflicting),
+          });
+        }
         if (event.type === 'message') this.onmessage?.(event.peer, event.data);
       } catch (err) {
         // As for any event handler: report it and carry on.

@@ -2527,6 +2527,7 @@ impl FederationEngine {
         };
         if !self.may_take_path(sender_id, ep, now_ms) {
             if let Some(active) = self.neighbors.get(&sender_id)
+                && active.tier == RelayTier::Core
                 && !active.expired(now_ms)
                 && active.ep != ep
             {
@@ -2756,6 +2757,7 @@ impl FederationEngine {
         }
         if !self.may_take_path(p.relay_id, ep, now_ms) {
             if let Some(active) = self.neighbors.get(&p.relay_id)
+                && active.tier == RelayTier::Core
                 && !active.expired(now_ms)
                 && active.ep != ep
             {
@@ -7151,5 +7153,110 @@ mod routing_tests {
         );
         assert_eq!(core1.total_volunteer_presence, vol_slots);
         assert_eq!(core1.total_presence_records, cached.len());
+    }
+
+    #[test]
+    fn volunteer_duplicate_endpoint_is_rejected_without_flooding_core_duplicate_events() {
+        let mut core2_a = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x33; 32]),
+            Some("198.51.100.10:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut core2_b = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x33; 32]),
+            Some("198.51.100.11:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut vol_a = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x44; 32]),
+            Some("203.0.113.10:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let mut vol_b = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x44; 32]),
+            Some("203.0.113.11:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Restrict Core tier to core2's ID and enable volunteer intake.
+        let c2_id = core2_a.local_id;
+        let hook: PeerConnectHook = std::sync::Arc::new(move |id| id == c2_id);
+        let mut core = FederationEngine::new(
+            SigningSeed::derive_from_root(&[0x11; 32]),
+            Some("198.51.100.1:47620".parse().unwrap()),
+            None,
+            &[],
+            &[],
+            Some(hook),
+            false,
+        )
+        .unwrap();
+        core.set_volunteer_policy(VolunteerPolicy {
+            enabled: true,
+            allow_non_global: true,
+            require_canary: false,
+        });
+
+        let vol_ep1 = udp_endpoint("203.0.113.10:47620");
+        let vol_ep2 = udp_endpoint("203.0.113.11:47620");
+        let core2_ep1 = udp_endpoint("198.51.100.10:47620");
+        let core2_ep2 = udp_endpoint("198.51.100.11:47620");
+
+        // Volunteer connects from vol_ep1; same-seed volunteer dialing from vol_ep2 is
+        // deterministically rejected without emitting a Core duplicate alert.
+        assert!(handshake(&mut vol_a, &mut core, vol_ep1, 10));
+        assert_eq!(core.neighbor_id(vol_ep1), Some(vol_a.local_id));
+        assert!(core.drain_duplicate_events().is_empty());
+
+        vol_b.start_handshake(vol_ep2, 20);
+        deliver(&mut vol_b, &mut core, vol_ep2, 20);
+        deliver(&mut core, &mut vol_b, vol_ep2, 20);
+        deliver(&mut vol_b, &mut core, vol_ep2, 20);
+        assert!(core.drain_outbox().is_empty());
+        assert_eq!(core.neighbor_id(vol_ep1), Some(vol_a.local_id));
+        assert!(core.neighbor_id(vol_ep2).is_none());
+        assert!(
+            core.drain_duplicate_events().is_empty(),
+            "untrusted volunteer endpoint conflict must not spam Core duplicate_events"
+        );
+
+        // A genuine Core relay duplicate still records DuplicateRelayEndpoint.
+        assert!(handshake(&mut core2_a, &mut core, core2_ep1, 30));
+        assert!(core.drain_duplicate_events().is_empty());
+        core2_b.start_handshake(core2_ep2, 40);
+        deliver(&mut core2_b, &mut core, core2_ep2, 40);
+        deliver(&mut core, &mut core2_b, core2_ep2, 40);
+        deliver(&mut core2_b, &mut core, core2_ep2, 40);
+        assert!(core.drain_outbox().is_empty());
+        assert_eq!(core.neighbor_id(core2_ep1), Some(core2_a.local_id));
+        assert!(core.neighbor_id(core2_ep2).is_none());
+        assert_eq!(
+            core.drain_duplicate_events(),
+            vec![RelayDuplicateEvent::DuplicateRelayEndpoint {
+                relay_id: core2_a.local_id,
+                active_endpoint: core2_ep1.addr,
+                conflicting_endpoint: core2_ep2.addr,
+            }]
+        );
     }
 }
