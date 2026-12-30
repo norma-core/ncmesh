@@ -2,6 +2,7 @@ package ncmesh
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"testing"
 	"testing/synctest"
@@ -78,4 +79,91 @@ func TestStreamWindowProgress(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStreamStopsResendingOnceRoundTripIsKnown(t *testing.T) {
+	const (
+		segments  = 16 * window
+		changeAt  = 4 * window
+		settledAt = 8 * window
+	)
+	for _, test := range []struct {
+		name       string
+		start, end time.Duration
+	}{
+		{"fast route", 70 * time.Millisecond, 70 * time.Millisecond},
+		{"slow route", 370 * time.Millisecond, 370 * time.Millisecond},
+		{"fast route turns slow", 70 * time.Millisecond, 370 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), tcp: true}
+				link := make(chan []byte, 4*window)
+				e := &Endpoint{changed: make(chan struct{}), relays: map[route]*relay{path: {route: path, out: link}}}
+				if err := e.timers.defaults(); err != nil {
+					t.Fatal(err)
+				}
+				root, sid := random(48), random(16)
+				p := &peer{primary: path, current: newSession(root, sid, true), streams: make(map[uint64]*Conn), closed: make(map[uint64]closedStream)}
+				remote := newSession(root, sid, false)
+				s := e.newConn(p, 1, 1, true)
+				s.open = true
+				written := make(chan error, 1)
+				go func() { _, err := s.Write(make([]byte, segments*segmentSize)); written <- err }()
+
+				type reply struct {
+					at   time.Time
+					next uint32
+				}
+				var replies []reply
+				sends := make(map[uint32]int)
+				received, acknowledged, record := uint32(1), uint32(1), uint64(0)
+				for acknowledged <= segments {
+					synctest.Wait()
+					for len(link) > 0 {
+						raw := <-link
+						sealed := packet(raw).Record
+						plain, ok := remote.open(sealed, raw)
+						if !ok {
+							t.Fatal("receiver could not open a record")
+						}
+						v := readSegment(remote.join(sealed.Number, plain))
+						sends[v.Sequence]++
+						received = max(received, v.Sequence+1)
+						roundTrip := test.start
+						if v.Sequence > changeAt {
+							roundTrip = test.end
+						}
+						replies = append(replies, reply{time.Now().Add(roundTrip), received})
+					}
+					<-time.After(e.timers.TickInterval)
+					e.mu.Lock()
+					for len(replies) > 0 && !time.Now().Before(replies[0].at) {
+						acknowledged = replies[0].next
+						s.acknowledge(&w.Stream{AckNext: acknowledged, Window: window}, p.current, record)
+						record++
+						replies = replies[1:]
+					}
+					s.tick(time.Now())
+					err := s.err
+					e.mu.Unlock()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := <-written; err != nil {
+					t.Fatal(err)
+				}
+				resent := 0
+				for sequence, count := range sends {
+					if sequence > settledAt && count > 1 {
+						resent++
+					}
+				}
+				if resent != 0 {
+					t.Errorf("resent %d of %d packets on a loss-free link after the round trip settled at %v", resent, segments-settledAt, test.end)
+				}
+			})
+		})
+	}
 }
