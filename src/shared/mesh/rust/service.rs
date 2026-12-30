@@ -2614,7 +2614,8 @@ impl MeshService {
         let mut dns = Dns::new(config.host.clone());
         dns.track([&config.relay_hosts]);
 
-        let (tcp_in_tx, tcp_in_rx) = mpsc::channel::<InboundTcpRelayFrame>(512);
+        let (tcp_in_tx, tcp_in_rx) =
+            mpsc::channel::<InboundTcpRelayFrame>(settings::service_event_capacity());
         #[cfg(not(target_family = "wasm"))]
         let (udp_rebind_tx, udp_rebind_rx) =
             mpsc::channel::<UdpRebindEvent>(UdpRelay::inbound_capacity());
@@ -2844,7 +2845,7 @@ impl MeshService {
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
-        let (event_tx, event_rx) = mpsc::channel(512);
+        let (event_tx, event_rx) = mpsc::channel(settings::service_event_capacity());
         // A restart can reconnect before the remote session expires. Avoid
         // allocating IDs that still belong to its streams from our last run.
         let mut stream_seed = [0; 8];

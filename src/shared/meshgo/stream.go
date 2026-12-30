@@ -13,18 +13,19 @@ import (
 )
 
 const (
-	protocol    = 0x4e435301
-	syn         = 1
-	synACK      = 2
-	dataFlag    = 4
-	ack         = 8
-	fin         = 16
-	rst         = 32
-	probe       = 64
-	segmentSize = 984
-	window      = 64
-	maxSegments = 1 << 30
-	maxStreams  = 32
+	protocol        = 0x4e435301
+	syn             = 1
+	synACK          = 2
+	dataFlag        = 4
+	ack             = 8
+	fin             = 16
+	rst             = 32
+	probe           = 64
+	segmentSize     = 983
+	sendSegmentSize = 936
+	window          = 512
+	maxSegments     = 1 << 30
+	maxStreams      = 32
 )
 
 func readSegment(data []byte) *w.Stream {
@@ -144,8 +145,8 @@ type segment struct {
 	attempts int
 }
 
-// Conn implements net.Conn. Each direction has an independent 64 segment
-// selective-acknowledgment window. The endpoint lock protects all fields.
+// Conn implements net.Conn. Each direction has an independent 512-segment
+// window with a 64-bit selective-acknowledgment bitmap. The endpoint lock protects all fields.
 type Conn struct {
 	cwnd                                     uint32
 	srtt, rto                                time.Duration
@@ -171,7 +172,7 @@ type Conn struct {
 }
 
 func (e *Endpoint) newConn(p *peer, id uint64, port uint16, dial bool) *Conn {
-	s := &Conn{cwnd: 16, rto: 120 * time.Millisecond, lastProgress: time.Now(), e: e, p: p, id: id, port: port, sendNext: 1, recvNext: 1, peerWindow: window, peerACK: 1,
+	s := &Conn{cwnd: 32, rto: 120 * time.Millisecond, lastProgress: time.Now(), e: e, p: p, id: id, port: port, sendNext: 1, recvNext: 1, peerWindow: window, peerACK: 1,
 		sent: make(map[uint32]*segment), reorder: make(map[uint32]*w.Stream), openTime: time.Now()}
 	if !dial {
 		s.listener = e.listeners[port]
@@ -286,7 +287,7 @@ func (s *Conn) Write(data []byte) (int, error) {
 			s.e.wait(s.writeDeadline)
 			continue
 		}
-		count := min(len(data)-n, segmentSize)
+		count := min(len(data)-n, sendSegmentSize)
 		s.queueSegment(dataFlag|ack, append([]byte(nil), data[n:n+count]...))
 		n += count
 	}
@@ -415,7 +416,9 @@ func (s *Conn) send(flags, seq uint32, data []byte) {
 	var sack uint64
 	for n := range s.reorder {
 		if n > s.recvNext {
-			sack |= 1 << (n - s.recvNext - 1)
+			if bit := n - s.recvNext - 1; bit < 64 {
+				sack |= 1 << bit
+			}
 		}
 	}
 	s.e.sendSegment(s.p, &w.Stream{StreamId: s.id, Flags: flags, Sequence: seq, AckNext: s.recvNext, Sack: sack, Window: s.window(), Payload: data})
@@ -507,7 +510,7 @@ func (s *Conn) acknowledge(v *w.Stream, source *session, number uint64) {
 			}
 			s.cwnd = min(window, s.cwnd+1)
 			delete(s.sent, n)
-		} else if n > v.AckNext && v.Sack&(1<<(n-v.AckNext-1)) != 0 {
+		} else if n > v.AckNext && n-v.AckNext-1 < 64 && v.Sack&(1<<(n-v.AckNext-1)) != 0 {
 			highest = max(highest, n)
 			delete(s.sent, n)
 		}
