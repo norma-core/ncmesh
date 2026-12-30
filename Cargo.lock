@@ -2558,6 +2558,7 @@ dependencies = [
  "env_logger",
  "libc",
  "log",
+ "ncmesh",
  "ncmesh-vpn-core",
  "serde_json",
  "tempfile",
