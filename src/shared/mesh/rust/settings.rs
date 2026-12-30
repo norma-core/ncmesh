@@ -6,12 +6,6 @@ pub(crate) const fn peer_event_capacity() -> usize {
     512
 }
 
-/// Capacity of the `MeshService` inbound event channel feeding `MeshStreamMux`
-/// and application consumers (2x the 512-segment stream window).
-pub(crate) const fn service_event_capacity() -> usize {
-    1024
-}
-
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct SeedStore;
 
@@ -288,7 +282,7 @@ impl Stream {
     }
 
     pub(crate) const fn initial_cwnd_segs() -> u32 {
-        32
+        16
     }
 
     pub(crate) const fn min_cwnd_segs() -> u32 {
@@ -296,12 +290,7 @@ impl Stream {
     }
 
     pub(crate) const fn max_burst_per_flush() -> usize {
-        64
-    }
-
-    /// Maximum additional inbound events drained per `MuxWorker` wakeup before flushing.
-    pub(crate) const fn max_event_drain_batch() -> usize {
-        127
+        32
     }
 
     /// Per-peer inbound `SYN` burst cap (paired with `syn_refill_interval_ms`).
@@ -315,11 +304,11 @@ impl Stream {
     }
 
     pub(crate) const fn rx_buf_cap() -> usize {
-        512 * 1024
+        128 * 1024
     }
 
     pub(crate) const fn tx_buf_cap() -> usize {
-        512 * 1024
+        128 * 1024
     }
 
     pub(crate) const fn max_total_rx_bytes() -> usize {
@@ -499,7 +488,7 @@ impl UdpRelay {
 
     /// Bounded channel capacity for inbound frames from rebound UDP relay sockets.
     pub(crate) const fn inbound_capacity() -> usize {
-        1024
+        512
     }
 }
 
@@ -511,7 +500,7 @@ impl TcpRelay {
     }
 
     pub(crate) const fn queue_capacity() -> usize {
-        512
+        64
     }
 
     /// How long a TCP relay whose connection stalled is a last resort only.

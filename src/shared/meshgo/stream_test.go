@@ -2,6 +2,7 @@ package ncmesh
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"testing"
 	"testing/synctest"
@@ -80,8 +81,8 @@ func TestStreamWindowProgress(t *testing.T) {
 	})
 }
 
-func TestStreamLargeWindowAndTrunkSegmentSize(t *testing.T) {
-	if window != 512 || sendSegmentSize != 936 || segmentSize != 983 {
+func TestStreamTrunkSegmentSize(t *testing.T) {
+	if window != 64 || sendSegmentSize != 936 || segmentSize != 984 {
 		t.Fatalf("unexpected stream limits: window=%d send=%d max=%d", window, sendSegmentSize, segmentSize)
 	}
 	e := &Endpoint{changed: make(chan struct{})}
@@ -89,40 +90,8 @@ func TestStreamLargeWindowAndTrunkSegmentSize(t *testing.T) {
 	s := e.newConn(p, 1, 1, true)
 	s.open = true
 
-	// Out-of-order segments past offset 64 stay buffered up to window (512),
-	// and SACK generation safely covers the first 64 without shift overflow.
-	const oooCount = 130
-	for seq := uint32(2); seq <= oooCount; seq++ {
-		e.receiveSegment(p, &w.Stream{
-			StreamId: 1,
-			Flags:    dataFlag | ack,
-			Sequence: seq,
-			AckNext:  1,
-			Window:   window,
-			Payload:  []byte{byte(seq)},
-		}, p.current, uint64(seq))
-	}
-	if s.recvNext != 1 || len(s.reorder) != oooCount-1 {
-		t.Fatalf("unexpected ooo state: recvNext=%d reorder=%d", s.recvNext, len(s.reorder))
-	}
-	if s.window() != window-(oooCount-1) {
-		t.Fatalf("unexpected remaining window: got %d want %d", s.window(), window-(oooCount-1))
-	}
-
-	// Head segment drains all buffered out-of-order segments in one shot.
-	e.receiveSegment(p, &w.Stream{
-		StreamId: 1,
-		Flags:    dataFlag | ack,
-		Sequence: 1,
-		AckNext:  1,
-		Window:   window,
-		Payload:  []byte{1},
-	}, p.current, oooCount+1)
-	if s.recvNext != oooCount+1 || len(s.reorder) != 0 || len(s.queue) != oooCount {
-		t.Fatalf("failed to drain ooo burst: recvNext=%d reorder=%d queue=%d", s.recvNext, len(s.reorder), len(s.queue))
-	}
-
-	// Outbound write splits into trunk-fitting 936-byte segments.
+	// Outbound write splits into trunk-fitting 936-byte segments while keeping
+	// the 64-segment 0.4.0-compatible wire window intact.
 	s.peerWindow = window
 	s.cwnd = window
 	payload := make([]byte, sendSegmentSize*3+17)
@@ -140,5 +109,92 @@ func TestStreamLargeWindowAndTrunkSegmentSize(t *testing.T) {
 	}
 	if len(s.sent[4].data) != 17 {
 		t.Fatalf("final segment len=%d want 17", len(s.sent[4].data))
+	}
+}
+
+func TestStreamStopsResendingOnceRoundTripIsKnown(t *testing.T) {
+	const (
+		segments  = 16 * window
+		changeAt  = 4 * window
+		settledAt = 8 * window
+	)
+	for _, test := range []struct {
+		name       string
+		start, end time.Duration
+	}{
+		{"fast route", 70 * time.Millisecond, 70 * time.Millisecond},
+		{"slow route", 370 * time.Millisecond, 370 * time.Millisecond},
+		{"fast route turns slow", 70 * time.Millisecond, 370 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := route{addr: netip.MustParseAddrPort("192.0.2.1:443"), tcp: true}
+				link := make(chan []byte, 4*window)
+				e := &Endpoint{changed: make(chan struct{}), relays: map[route]*relay{path: {route: path, out: link}}}
+				if err := e.timers.defaults(); err != nil {
+					t.Fatal(err)
+				}
+				root, sid := random(48), random(16)
+				p := &peer{primary: path, current: newSession(root, sid, true), streams: make(map[uint64]*Conn), closed: make(map[uint64]closedStream)}
+				remote := newSession(root, sid, false)
+				s := e.newConn(p, 1, 1, true)
+				s.open = true
+				written := make(chan error, 1)
+				go func() { _, err := s.Write(make([]byte, segments*sendSegmentSize)); written <- err }()
+
+				type reply struct {
+					at   time.Time
+					next uint32
+				}
+				var replies []reply
+				sends := make(map[uint32]int)
+				received, acknowledged, record := uint32(1), uint32(1), uint64(0)
+				for acknowledged <= segments {
+					synctest.Wait()
+					for len(link) > 0 {
+						raw := <-link
+						sealed := packet(raw).Record
+						plain, ok := remote.open(sealed, raw)
+						if !ok {
+							t.Fatal("receiver could not open a record")
+						}
+						v := readSegment(remote.join(sealed.Number, plain))
+						sends[v.Sequence]++
+						received = max(received, v.Sequence+1)
+						roundTrip := test.start
+						if v.Sequence > changeAt {
+							roundTrip = test.end
+						}
+						replies = append(replies, reply{time.Now().Add(roundTrip), received})
+					}
+					<-time.After(e.timers.TickInterval)
+					e.mu.Lock()
+					for len(replies) > 0 && !time.Now().Before(replies[0].at) {
+						acknowledged = replies[0].next
+						s.acknowledge(&w.Stream{AckNext: acknowledged, Window: window}, p.current, record)
+						record++
+						replies = replies[1:]
+					}
+					s.tick(time.Now())
+					err := s.err
+					e.mu.Unlock()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := <-written; err != nil {
+					t.Fatal(err)
+				}
+				resent := 0
+				for sequence, count := range sends {
+					if sequence > settledAt && count > 1 {
+						resent++
+					}
+				}
+				if resent != 0 {
+					t.Errorf("resent %d of %d packets on a loss-free link after the round trip settled at %v", resent, segments-settledAt, test.end)
+				}
+			})
+		})
 	}
 }

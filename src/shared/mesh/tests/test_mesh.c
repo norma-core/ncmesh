@@ -3101,7 +3101,7 @@ static void test_stream(void)
     CHECK(mesh_stream_header_decode(buf, encoded, &out_h, &offset) == MESH_OK);
     CHECK(out_h.flags == (MESH_STREAM_FLAG_ACK | MESH_STREAM_FLAG_WIN_PROBE));
 
-    /* DATA | ACK (max single-chunk payload 983 B => 1,024 B wire chunk) */
+    /* DATA | ACK (max single-chunk payload 984 B => 1,024 B wire chunk) */
     h = (mesh_stream_header){
         MESH_STREAM_FLAG_DATA | MESH_STREAM_FLAG_ACK, 0, 9,
         MESH_STREAM_MAX_SEGS - 1u, MESH_STREAM_MAX_SEGS, UINT64_MAX,

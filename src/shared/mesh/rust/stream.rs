@@ -38,7 +38,7 @@ const FLAG_FIN: u8 = sys::MESH_STREAM_FLAG_FIN;
 const FLAG_RST: u8 = sys::MESH_STREAM_FLAG_RST;
 const FLAG_WIN_PROBE: u8 = sys::MESH_STREAM_FLAG_WIN_PROBE;
 
-const MAX_WINDOW_SEGS: u32 = sys::MESH_STREAM_MAX_WINDOW; // 512
+const MAX_WINDOW_SEGS: u32 = sys::MESH_STREAM_MAX_WINDOW; // 64
 const MAX_STREAM_SEGS: u32 = sys::MESH_STREAM_MAX_SEGS; // 2^30
 
 /// Checks the stream protocol identifier inside the protobuf message.
@@ -818,7 +818,7 @@ impl MuxWorker {
                         break;
                     };
                     self.on_mesh_event(ev);
-                    for _ in 0..settings::Stream::max_event_drain_batch() {
+                    for _ in 0..63 {
                         match self.event_rx.try_recv() {
                             Ok(next_ev) => self.on_mesh_event(next_ev),
                             Err(_) => break,
@@ -1496,6 +1496,10 @@ impl MuxWorker {
                 }
             }
             if rto_fired {
+                st.rto_ms = st
+                    .rto_ms
+                    .saturating_mul(2)
+                    .min(settings::Stream::max_rto_ms());
                 st.cwnd_segs = (st.cwnd_segs / 2).max(settings::Stream::min_cwnd_segs());
                 st.recovery_until = st.snd_nxt;
             }
@@ -3202,78 +3206,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn window_grows_above_64_sends_trunk_sized_segments_and_buffers_512_ooo() {
+    async fn sends_trunk_sized_segments_and_backs_off_rto_on_timeout() {
         let (_dir, task, mut m, mut writer, mut seg) = connected_test_stream(MAX_WINDOW_SEGS).await;
         let peer_id = writer.peer_id;
         let key = (peer_id, writer.stream_id);
         let mut orders = (1..).map(|n| (1, n));
 
-        // 1. Fresh receiver advertises full 512-segment window.
-        assert_eq!(
-            m.streams[&key]
-                .shared
-                .lock()
-                .unwrap()
-                .current_rwnd_segs(m.streams[&key].ooo_bytes),
-            MAX_WINDOW_SEGS
-        );
-        assert_eq!(MAX_WINDOW_SEGS, 512);
-
-        // 2. Outbound writes chunk at send_payload_cap() (936 B) so every segment fits in
-        //    one inter-relay trunk frame, and cwnd grows cleanly past 64 up to 512.
+        // 1. Outbound writes chunk at send_payload_cap() (936 B) so every segment fits in
+        //    one inter-relay trunk frame while the 64-segment window remains intact.
         let seg_cap = settings::Stream::send_payload_cap();
         assert_eq!(seg_cap, sys::MESH_STREAM_TRUNK_PAYLOAD);
-        let total_segs = 100usize;
+        assert_eq!(MAX_WINDOW_SEGS, 64);
         writer
-            .write_all(&vec![0xab; seg_cap * total_segs])
+            .write_all(&vec![0xab; seg_cap * 3 + 17])
             .await
             .unwrap();
-        while m.streams[&key].snd_una <= total_segs as u32 {
-            while m.flush_all() {}
-            let st = &m.streams[&key];
-            for inf in st.tx_inflight.values() {
-                assert_eq!(inf.payload.len(), seg_cap);
-            }
-            let next_ack = st.snd_nxt;
-            seg.flags = FLAG_ACK;
-            seg.seq = 1;
-            seg.ack_next = next_ack;
-            seg.sack_bits = 0;
-            seg.rwnd_segs = MAX_WINDOW_SEGS;
-            seg.payload.clear();
-            m.on_wire_segment(peer_id, seg.clone(), orders.next());
+        while m.flush_all() {}
+        let st = &m.streams[&key];
+        assert_eq!(st.tx_inflight.len(), 4);
+        for seq in 1..=3 {
+            assert_eq!(st.tx_inflight[&seq].payload.len(), seg_cap);
         }
-        assert!(
-            m.streams[&key].cwnd_segs > 64,
-            "cwnd must grow past the legacy 64-segment limit (got {})",
-            m.streams[&key].cwnd_segs
+        assert_eq!(st.tx_inflight[&4].payload.len(), 17);
+
+        // 2. RTO doubles on timeout (RFC 6298 section 5) so slow routes settle cleanly.
+        let rto_before = st.rto_ms;
+        m.handle.clock().advance_by_ms(rto_before);
+        m.on_tick();
+        assert_eq!(
+            m.streams[&key].rto_ms,
+            (rto_before * 2).min(settings::Stream::max_rto_ms())
         );
 
-        // 3. Out-of-order receive buffers segments beyond offset 64 (up to 512) while
-        //    the 64-bit SACK bitmap covers the first 64 without overflow, and drains all
-        //    segments once the missing head arrives.
-        let ooo_count = 130u32;
-        for s in 2..=ooo_count {
-            seg.flags = FLAG_DATA | FLAG_ACK;
-            seg.seq = s;
-            seg.ack_next = m.streams[&key].snd_nxt;
-            seg.sack_bits = 0;
-            seg.rwnd_segs = MAX_WINDOW_SEGS;
-            seg.payload = vec![(s & 0xff) as u8; 16];
-            m.on_wire_segment(peer_id, seg.clone(), orders.next());
-        }
-        assert_eq!(m.streams[&key].rcv_nxt, 1);
-        assert_eq!(m.streams[&key].ooo_rx.len(), (ooo_count - 1) as usize);
-        assert_eq!(m.streams[&key].sack_bitmap(), u64::MAX);
-
+        // 3. Fresh un-retransmitted ACK resets srtt/rto cleanly.
+        while m.flush_all() {}
+        seg.flags = FLAG_ACK;
         seg.seq = 1;
-        seg.payload = vec![1; 16];
+        seg.ack_next = 5;
+        seg.sack_bits = 0;
+        seg.rwnd_segs = MAX_WINDOW_SEGS;
+        seg.payload.clear();
         m.on_wire_segment(peer_id, seg, orders.next());
-        assert_eq!(m.streams[&key].rcv_nxt, ooo_count + 1);
-        assert!(m.streams[&key].ooo_rx.is_empty());
-
-        let mut drained = vec![0u8; ooo_count as usize * 16];
-        writer.read_exact(&mut drained).await.unwrap();
+        assert!(m.streams[&key].tx_inflight.is_empty());
 
         m.handle.shutdown().await;
         task.await.unwrap();

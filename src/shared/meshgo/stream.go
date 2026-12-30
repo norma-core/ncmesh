@@ -21,9 +21,9 @@ const (
 	fin             = 16
 	rst             = 32
 	probe           = 64
-	segmentSize     = 983
+	segmentSize     = 984
 	sendSegmentSize = 936
-	window          = 512
+	window          = 64
 	maxSegments     = 1 << 30
 	maxStreams      = 32
 )
@@ -145,8 +145,8 @@ type segment struct {
 	attempts int
 }
 
-// Conn implements net.Conn. Each direction has an independent 512-segment
-// window with a 64-bit selective-acknowledgment bitmap. The endpoint lock protects all fields.
+// Conn implements net.Conn. Each direction has an independent 64 segment
+// selective-acknowledgment window. The endpoint lock protects all fields.
 type Conn struct {
 	cwnd                                     uint32
 	srtt, rto                                time.Duration
@@ -172,7 +172,7 @@ type Conn struct {
 }
 
 func (e *Endpoint) newConn(p *peer, id uint64, port uint16, dial bool) *Conn {
-	s := &Conn{cwnd: 32, rto: 120 * time.Millisecond, lastProgress: time.Now(), e: e, p: p, id: id, port: port, sendNext: 1, recvNext: 1, peerWindow: window, peerACK: 1,
+	s := &Conn{cwnd: 16, rto: 120 * time.Millisecond, lastProgress: time.Now(), e: e, p: p, id: id, port: port, sendNext: 1, recvNext: 1, peerWindow: window, peerACK: 1,
 		sent: make(map[uint32]*segment), reorder: make(map[uint32]*w.Stream), openTime: time.Now()}
 	if !dial {
 		s.listener = e.listeners[port]
@@ -462,18 +462,24 @@ func (s *Conn) tick(now time.Time) {
 		s.sendProbe(now)
 		return
 	}
-	timedOut := false
+	// Retransmit only the oldest expired segment per tick and double RTO
+	// (RFC 6298 section 5) so slow routes settle cleanly without Go-Back-N bursts.
+	var oldest uint32
 	for n, seg := range s.sent {
 		delay := min(2*time.Second, s.rto<<min(seg.attempts-1, 6))
 		if now.Sub(seg.sent) < delay {
 			continue
 		}
-		timedOut = true
+		if oldest == 0 || n < oldest {
+			oldest = n
+		}
+	}
+	if oldest != 0 {
+		seg := s.sent[oldest]
 		seg.sent = now
 		seg.attempts++
-		s.send(seg.flags, n, seg.data)
-	}
-	if timedOut {
+		s.send(seg.flags, oldest, seg.data)
+		s.rto = min(2*time.Second, 2*s.rto)
 		s.cwnd = max(4, s.cwnd/2)
 	}
 }

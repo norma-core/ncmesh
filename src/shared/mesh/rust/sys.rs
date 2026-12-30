@@ -95,10 +95,10 @@ pub const MESH_INTRO_PART_SIZE: usize = MESH_INTRO_SIZE / MESH_INTRO_PARTS;
 pub const MESH_INTRO_PUSH_SIZE: usize = 1035;
 pub const MESH_INVITE_SECRET_SIZE: usize = 32;
 
-pub const MESH_STREAM_HEADER_SIZE: usize = 41;
-pub const MESH_STREAM_MAX_PAYLOAD: usize = 983;
+pub const MESH_STREAM_HEADER_SIZE: usize = 40;
+pub const MESH_STREAM_MAX_PAYLOAD: usize = 984;
 pub const MESH_STREAM_TRUNK_PAYLOAD: usize = 936;
-pub const MESH_STREAM_MAX_WINDOW: u32 = 512;
+pub const MESH_STREAM_MAX_WINDOW: u32 = 64;
 pub const MESH_STREAM_MAX_SEGS: u32 = 1_073_741_824;
 
 pub const MESH_STREAM_FLAG_SYN: u8 = 0x01;
