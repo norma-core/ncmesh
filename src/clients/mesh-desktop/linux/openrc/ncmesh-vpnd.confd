@@ -1,0 +1,24 @@
+# Configuration for /etc/init.d/ncmesh-vpnd (OpenRC)
+# For symlinked instances (/etc/init.d/ncmesh-vpnd.<name>), copy to
+# /etc/conf.d/ncmesh-vpnd.<name> to override per-interface settings.
+
+# Binary path
+# NCMESH_BIN="/usr/local/bin/ncmesh-vpnd"
+
+# TUN interface name (defaults to "ncmesh0", or <name> for symlinked instances)
+# NCMESH_IFACE="ncmesh0"
+
+# Durable state directory (0700)
+# NCMESH_STATE_DIR="/var/lib/ncmesh/ncmesh0"
+
+# Unix domain socket for ncmesh-vpnctl (default /run/ncmesh/vpnd.sock for main service)
+NCMESH_SOCKET="/run/ncmesh/vpnd.sock"
+
+# Optional node name advertised in pairing URIs (defaults to system hostname)
+# NCMESH_NODE_NAME="ab-rpi5"
+
+# Optional UDP listen address (defaults to [::]:0)
+# NCMESH_LISTEN="[::]:0"
+
+# Extra flags passed to ncmesh-vpnd (e.g. "--relay-only" or "--no-dns")
+NCMESH_EXTRA_ARGS=""

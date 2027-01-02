@@ -1,0 +1,30 @@
+[package]
+name = "ncmesh-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "ncmesh_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ncmesh-desktop"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+env_logger.workspace = true
+log.workspace = true
+ncmesh-vpn-core = { path = "../../shared/vpn-core" }
+ncmesh-vpn-linux = { path = "../linux" }
+qrcode = { version = "0.14", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

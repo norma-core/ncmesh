@@ -1,0 +1,112 @@
+name: NcmeshDesktop
+options:
+  bundleIdPrefix: net.normacore.ncmesh
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    MARKETING_VERSION: "0.3.2"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  NcmeshCore:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/NcmeshCore
+    preBuildScripts:
+      - name: Build Rust ncmesh-vpn-core staticlib
+        basedOnDependencyAnalysis: false
+        script: |
+          "${PROJECT_DIR}/Scripts/build-rust.sh"
+    settings:
+      base:
+        PRODUCT_MODULE_NAME: NcmeshCore
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Sources/CNcmeshVpn"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/../../shared/vpn-core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../../../target/release"
+          - "$(PROJECT_DIR)/../../../../target/debug"
+        OTHER_LDFLAGS:
+          - "-lncmesh_vpn_core"
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - sdk: Security.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: NetworkExtension.framework
+      - sdk: SystemExtensions.framework
+      - sdk: AppKit.framework
+
+  MeshTunnelExtension:
+    type: system-extension
+    platform: macOS
+    sources:
+      - path: Extension/main.swift
+      - path: Extension/PacketTunnelProvider.swift
+    settings:
+      base:
+        INFOPLIST_FILE: Extension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extension/MeshTunnelExtension.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: net.normacore.ncmesh.desktop.tunnel
+        PRODUCT_NAME: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        PRODUCT_MODULE_NAME: MeshTunnelExtension
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Sources/CNcmeshVpn"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/../../shared/vpn-core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../../../target/release"
+          - "$(PROJECT_DIR)/../../../../target/debug"
+        OTHER_LDFLAGS:
+          - "-lncmesh_vpn_core"
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - target: NcmeshCore
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+
+  NcmeshDesktop:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/NcmeshApp
+      - path: AppResources/AppIcon.icns
+        buildPhase: resources
+    settings:
+      base:
+        INFOPLIST_FILE: AppResources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: AppResources/NcmeshDesktop.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: net.normacore.ncmesh.desktop
+        PRODUCT_NAME: NcmeshApp
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Sources/CNcmeshVpn"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/../../shared/vpn-core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/../../../../target/release"
+          - "$(PROJECT_DIR)/../../../../target/debug"
+        OTHER_LDFLAGS:
+          - "-lncmesh_vpn_core"
+          - "-lc++"
+          - "-lresolv"
+    dependencies:
+      - target: NcmeshCore
+      - target: MeshTunnelExtension
+        embed: true
+        codeSign: true
+        copy:
+          destination: productsDirectory
+          subpath: "$(CONTENTS_FOLDER_PATH)/Library/SystemExtensions"
+      - sdk: NetworkExtension.framework
+      - sdk: SystemExtensions.framework
+      - sdk: Security.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreImage.framework

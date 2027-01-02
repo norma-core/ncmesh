@@ -11,6 +11,7 @@ for `make` targets, toolchains, and Frama-C/Tamarin proofs:
 | `src/bin/mesh-relay/` | [src/bin/mesh-relay/AGENTS.md](src/bin/mesh-relay/AGENTS.md) | Relay forwarding, federation trunks, gossip, TCP workers |
 | `src/shared/meshgo/` | [src/shared/meshgo/AGENTS.md](src/shared/meshgo/AGENTS.md) | Pure-Go peer (`CGO_ENABLED=0`), `GOWORK=off`, C11 parity |
 | `src/bindings/` | [src/bindings/AGENTS.md](src/bindings/AGENTS.md) | `mesh-napi` (N-API/libuv), Node wrapper, Python PyO3 binding |
+| `src/clients/` | [src/clients/AGENTS.md](src/clients/AGENTS.md) | `ncmesh-vpn-core` FFI/L3 engine, macOS SwiftUI app & `NEPacketTunnelProvider` SYSX |
 | `src/sim/` | [src/sim/AGENTS.md](src/sim/AGENTS.md) | Isolated Docker and Podman tests, TCP handover, Go path tests |
 
 ## Boundaries & Codegen
